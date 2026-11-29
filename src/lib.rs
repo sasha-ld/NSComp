@@ -489,4 +489,124 @@ mod tests {
             assert_eq!(rebuilt, defl, "NS-Preflate must restore 100% bit-for-bit at level {}!", level);
         }
     }
+
+    #[test]
+    fn wav_pcm24_stereo_roundtrip() {
+        let frames = 8192usize; // 48 КБ stereo 24-bit PCM
+        let mut pcm = Vec::with_capacity(frames * 6);
+        for i in 0..frames {
+            let t = i as f64;
+            let base = (t * 0.045).sin() * 3_200_000.0 + (t * 0.13).cos() * 600_000.0;
+            let side = (t * 0.02).sin() * 120_000.0;
+            let l = (base + side).round() as i32;
+            let r = (base - side).round() as i32;
+            for v in [l, r] {
+                let u = (v as u32) & 0x00FF_FFFF;
+                pcm.push((u & 0xFF) as u8);
+                pcm.push(((u >> 8) & 0xFF) as u8);
+                pcm.push(((u >> 16) & 0xFF) as u8);
+            }
+        }
+        let riff_len = 4 + (8 + 16) + (8 + pcm.len());
+        let mut wav = Vec::with_capacity(8 + riff_len);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(riff_len as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&(48000u32 * 6).to_le_bytes());
+        wav.extend_from_slice(&6u16.to_le_bytes());
+        wav.extend_from_slice(&24u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+
+        let (comp, st) = compress_bytes_with_progress(&wav, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert_eq!(st.precomp, 1, "expected WAV PCM-24 prefilter to activate");
+        assert!(
+            comp.len() < wav.len() * 55 / 100,
+            "expected strong WAV PCM-24 compression: {} -> {}",
+            wav.len(),
+            comp.len()
+        );
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, wav, "WAV PCM-24 must restore 100% bit-for-bit!");
+    }
+
+    #[test]
+    fn bmp_24bit_rgb_with_row_padding_roundtrip() {
+        let w = 129usize; // 129 * 3 = 387 -> +1 байт выравнивания на строку (stride = 388)
+        let h = 64usize;
+        let stride = (w * 3 + 3) & !3;
+        let pix_len = stride * h;
+        let file_len = 54 + pix_len;
+        let mut bmp = Vec::with_capacity(file_len);
+        // BITMAPFILEHEADER (14 bytes)
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(file_len as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        // BITMAPINFOHEADER (40 bytes)
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(h as i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&(pix_len as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        for y in 0..h {
+            for x in 0..w {
+                let g = ((x * 2 + y * 3) & 0xFF) as u8;
+                let b = g.wrapping_add(((x ^ y) & 0x07) as u8);
+                let r = g.wrapping_sub(((x + y) & 0x0F) as u8);
+                bmp.push(b);
+                bmp.push(g);
+                bmp.push(r);
+            }
+            bmp.push((y as u8) ^ 0x5A); // ненулевой байт padding для проверки 100% точности!
+        }
+
+        let (comp, st) = compress_bytes_with_progress(&bmp, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert_eq!(st.precomp, 1, "expected BMP 24-bit prefilter to activate");
+        assert!(
+            comp.len() < bmp.len() * 35 / 100,
+            "expected strong BMP 24-bit compression: {} -> {}",
+            bmp.len(),
+            comp.len()
+        );
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, bmp, "BMP 24-bit must restore 100% bit-for-bit (including row padding)!");
+    }
+
+    #[test]
+    fn test_any_archive_crc32_integrity() {
+        let tmp = std::env::temp_dir().join("nscomp_v22_test_verify");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let f1 = tmp.join("alpha.txt");
+        let f2 = tmp.join("beta.bin");
+        fs::write(&f1, "Проверка целостности NSComp v0.22!\n".repeat(400)).unwrap();
+        fs::write(&f2, (0..8192u32).map(|x| (x * 13) as u8).collect::<Vec<u8>>()).unwrap();
+
+        let arc = tmp.join("verify.nsc");
+        create_nsc_archive(
+            &[f1.clone(), f2.clone()],
+            &arc,
+            CompressMode::Auto,
+            1_048_576,
+            Some("v22_pass"),
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        let (files_ok, bytes_ok) =
+            crate::archive::test_any_archive(&arc, Some("v22_pass"), |_, _, _, _| {}).unwrap();
+        assert_eq!(files_ok, 2);
+        assert_eq!(bytes_ok, fs::metadata(&f1).unwrap().len() + fs::metadata(&f2).unwrap().len());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

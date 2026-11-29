@@ -1200,3 +1200,286 @@ where
 
     Err("Неподдерживаемый формат архива".into())
 }
+
+/// Проверяет целостность архива (распаковка всех блоков и сверка CRC32 каждого файла в памяти без записи на диск).
+pub fn test_any_archive<F>(
+    path: &Path,
+    password: Option<&str>,
+    on_progress: F,
+) -> Result<(usize, u64), String>
+where
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    let mut head = [0u8; 8];
+    let mut f = File::open(path).map_err(|e| format!("Ошибка открытия архива: {}", e))?;
+    let nread = f.read(&mut head).map_err(|e| e.to_string())?;
+
+    // 1. NSCA (Chunked или классический)
+    if nread >= 5 && &head[0..4] == ARCHIVE_MAGIC {
+        let flags = head[4];
+        let encrypted = (flags & FLAG_ENCRYPTED) != 0;
+        let chunked = (flags & FLAG_CHUNKED) != 0;
+
+        if chunked {
+            let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+            let archive_size = meta.len();
+            let mut f = File::open(path).map_err(|e| e.to_string())?;
+            let mut hdr5 = [0u8; 5];
+            f.read_exact(&mut hdr5).map_err(|e| e.to_string())?;
+
+            let (cipher_opt, nonce_base) = if encrypted {
+                let pwd = password
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| "PASSWORD_REQUIRED".to_string())?;
+                let mut salt = [0u8; 16];
+                let mut nbase = [0u8; 12];
+                f.read_exact(&mut salt)
+                    .map_err(|_| "Повреждённый зашифрованный заголовок NSCA".to_string())?;
+                f.read_exact(&mut nbase)
+                    .map_err(|_| "Повреждённый зашифрованный заголовок NSCA".to_string())?;
+                let key = derive_key(pwd, &salt)?;
+                let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
+                (Some(cipher), nbase)
+            } else {
+                (None, [0u8; 12])
+            };
+
+            let mut meta12 = [0u8; 12];
+            f.read_exact(&mut meta12)
+                .map_err(|_| "Повреждённый заголовок NSCA Chunked".to_string())?;
+            let toc_offset = u64::from_le_bytes(meta12[0..8].try_into().unwrap());
+            let chunk_count = u32::from_le_bytes(meta12[8..12].try_into().unwrap());
+            let chunks_start = f.stream_position().map_err(|e| e.to_string())?;
+
+            if toc_offset + 4 > archive_size {
+                return Err("Некорректное смещение оглавления NSCA".into());
+            }
+            f.seek(SeekFrom::Start(toc_offset)).map_err(|e| e.to_string())?;
+            let mut len_buf = [0u8; 4];
+            f.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+            let toc_len = u32::from_le_bytes(len_buf) as usize;
+            if toc_offset + 4 + (toc_len as u64) > archive_size {
+                return Err("Повреждённое оглавление NSCA".into());
+            }
+            let mut toc_buf = vec![0u8; toc_len];
+            f.read_exact(&mut toc_buf).map_err(|e| e.to_string())?;
+
+            let toc_comp = if let Some(ref cipher) = cipher_opt {
+                let nonce_toc = derive_chunk_nonce(&nonce_base, u64::MAX);
+                cipher
+                    .decrypt(Nonce::from_slice(&nonce_toc), toc_buf.as_ref())
+                    .map_err(|_| "Неверный пароль или повреждённый архив".to_string())?
+            } else {
+                toc_buf
+            };
+            let toc_raw = codec::decompress_bytes_with_progress(&toc_comp, |_, _, _, _| {})?;
+            let entries = deserialize_toc(&toc_raw)?;
+            let total_uncomp: usize = entries
+                .iter()
+                .map(|e| e.size)
+                .sum::<u64>()
+                .min(usize::MAX as u64) as usize;
+
+            f.seek(SeekFrom::Start(chunks_start)).map_err(|e| e.to_string())?;
+            let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
+
+            let mut entry_idx = 0usize;
+            let mut cur_rem = 0u64;
+            let mut cur_hasher = Crc32::new();
+            let mut cur_expected_crc = 0u32;
+            let mut cur_path = String::new();
+            let mut verified_files = 0usize;
+            let mut verified_bytes = 0u64;
+            let mut done_so_far = 0usize;
+
+            let advance_dirs_and_empty = |entry_idx: &mut usize, verified_files: &mut usize| {
+                while *entry_idx < entries.len() {
+                    let e = &entries[*entry_idx];
+                    if e.is_dir {
+                        *entry_idx += 1;
+                    } else if e.size == 0 {
+                        *verified_files += 1;
+                        *entry_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            };
+
+            advance_dirs_and_empty(&mut entry_idx, &mut verified_files);
+
+            for cidx in 0..chunk_count {
+                let mut clen_buf = [0u8; 4];
+                reader
+                    .read_exact(&mut clen_buf)
+                    .map_err(|_| format!("Обрезанный чанк #{} в архиве NSCA", cidx))?;
+                let clen = u32::from_le_bytes(clen_buf) as usize;
+                let mut cbuf = vec![0u8; clen];
+                reader
+                    .read_exact(&mut cbuf)
+                    .map_err(|_| format!("Обрезанный чанк #{} в архиве NSCA", cidx))?;
+
+                let comp = if let Some(ref cipher) = cipher_opt {
+                    let nonce = derive_chunk_nonce(&nonce_base, cidx as u64);
+                    cipher
+                        .decrypt(Nonce::from_slice(&nonce), cbuf.as_ref())
+                        .map_err(|_| format!("Ошибка расшифровки чанка #{}", cidx))?
+                } else {
+                    cbuf
+                };
+
+                let base_done = done_so_far;
+                let plain = codec::decompress_bytes_with_progress(&comp, |db, tb, dbytes, _| {
+                    let cur = (base_done + dbytes).min(total_uncomp);
+                    on_progress(db, tb, cur, total_uncomp.max(1));
+                })?;
+                done_so_far = (base_done + plain.len()).min(total_uncomp);
+
+                let mut off = 0usize;
+                while off < plain.len() {
+                    if cur_rem == 0 {
+                        advance_dirs_and_empty(&mut entry_idx, &mut verified_files);
+                        if entry_idx >= entries.len() {
+                            return Err("Лишние байты в потоке данных NSCA".into());
+                        }
+                        let e = &entries[entry_idx];
+                        cur_rem = e.size;
+                        cur_expected_crc = e.crc32;
+                        cur_path = e.path.clone();
+                        cur_hasher = Crc32::new();
+                        entry_idx += 1;
+                    }
+                    let take = (cur_rem as usize).min(plain.len() - off);
+                    cur_hasher.update(&plain[off..off + take]);
+                    cur_rem -= take as u64;
+                    verified_bytes += take as u64;
+                    off += take;
+
+                    if cur_rem == 0 {
+                        let calc = cur_hasher.clone().finalize();
+                        if calc != cur_expected_crc {
+                            return Err(format!(
+                                "Ошибка CRC32 для {}: ожидалось {:08X}, получено {:08X}",
+                                cur_path, cur_expected_crc, calc
+                            ));
+                        }
+                        verified_files += 1;
+                    }
+                }
+            }
+            advance_dirs_and_empty(&mut entry_idx, &mut verified_files);
+            if cur_rem != 0 || entry_idx != entries.len() {
+                return Err("Неожиданный конец архива NSCA при проверке".into());
+            }
+            on_progress(1, 1, total_uncomp, total_uncomp.max(1));
+            return Ok((verified_files, verified_bytes));
+        }
+
+        // Классический (одночанковый) NSCA
+        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        let (entries, data_comp, _) = parse_nsca_parts(&raw, password)?;
+        let solid = codec::decompress_bytes_with_progress(&data_comp, on_progress)?;
+        let mut off = 0usize;
+        let mut verified_files = 0usize;
+        let mut verified_bytes = 0u64;
+        for e in &entries {
+            if e.is_dir {
+                continue;
+            }
+            let sz = e.size as usize;
+            if off + sz > solid.len() {
+                return Err(format!("Повреждён поток данных для {}", e.path));
+            }
+            let mut h = Crc32::new();
+            h.update(&solid[off..off + sz]);
+            let calc = h.finalize();
+            if calc != e.crc32 {
+                return Err(format!(
+                    "Ошибка CRC32 для {}: ожидалось {:08X}, получено {:08X}",
+                    e.path, e.crc32, calc
+                ));
+            }
+            off += sz;
+            verified_files += 1;
+            verified_bytes += e.size;
+        }
+        return Ok((verified_files, verified_bytes));
+    }
+
+    // 2. Сырой одиночный поток NS12 / NS11
+    if nread >= 4 && (&head[0..4] == codec::MAGIC || &head[0..4] == codec::MAGIC_V11) {
+        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        let plain = codec::decompress_bytes_with_progress(&raw, on_progress)?;
+        return Ok((1, plain.len() as u64));
+    }
+
+    // 3. ZIP
+    if nread >= 4 && &head[0..4] == b"PK\x03\x04" {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Ошибка ZIP: {}", e))?;
+        let total = archive.len();
+        let mut verified_files = 0usize;
+        let mut verified_bytes = 0u64;
+        for i in 0..total {
+            let mut entry = match password.filter(|p| !p.is_empty()) {
+                Some(pwd) => archive
+                    .by_index_decrypt(i, pwd.as_bytes())
+                    .map_err(|e| format!("Ошибка расшифровки ZIP: {}", e))?,
+                None => archive.by_index(i).map_err(|e| {
+                    let s = e.to_string();
+                    if s.contains("Password") || s.contains("encrypted") {
+                        "PASSWORD_REQUIRED".into()
+                    } else {
+                        format!("Ошибка ZIP: {}", s)
+                    }
+                })?,
+            };
+            if !entry.is_dir() {
+                let sz = io::copy(&mut entry, &mut io::sink())
+                    .map_err(|e| format!("Ошибка проверки ZIP {}: {}", entry.name(), e))?;
+                verified_files += 1;
+                verified_bytes += sz;
+            }
+            on_progress(i + 1, total, i + 1, total);
+        }
+        return Ok((verified_files, verified_bytes));
+    }
+
+    // 4. TAR.GZ / TGZ / TAR
+    let lower = path.to_string_lossy().to_lowercase();
+    if (nread >= 2 && head[0] == 0x1F && head[1] == 0x8B) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let gz = GzDecoder::new(file);
+        let mut tar = tar::Archive::new(gz);
+        let mut verified_files = 0usize;
+        let mut verified_bytes = 0u64;
+        for entry in tar.entries().map_err(|e| format!("Ошибка TAR.GZ: {}", e))? {
+            let mut entry = entry.map_err(|e| e.to_string())?;
+            if !entry.header().entry_type().is_dir() {
+                let sz = io::copy(&mut entry, &mut io::sink()).map_err(|e| e.to_string())?;
+                verified_files += 1;
+                verified_bytes += sz;
+            }
+        }
+        on_progress(1, 1, 1, 1);
+        return Ok((verified_files, verified_bytes));
+    }
+    if lower.ends_with(".tar") {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut tar = tar::Archive::new(file);
+        let mut verified_files = 0usize;
+        let mut verified_bytes = 0u64;
+        for entry in tar.entries().map_err(|e| format!("Ошибка TAR: {}", e))? {
+            let mut entry = entry.map_err(|e| e.to_string())?;
+            if !entry.header().entry_type().is_dir() {
+                let sz = io::copy(&mut entry, &mut io::sink()).map_err(|e| e.to_string())?;
+                verified_files += 1;
+                verified_bytes += sz;
+            }
+        }
+        on_progress(1, 1, 1, 1);
+        return Ok((verified_files, verified_bytes));
+    }
+
+    Err("Проверка целостности не поддерживается для этого формата".into())
+}

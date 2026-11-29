@@ -487,6 +487,10 @@
       <svg class="lucide" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
       Извлечь
     </button>
+    <button class="tool-btn" id="btnTest" disabled title="Проверить целостность архива и CRC32 всех файлов без распаковки на диск">
+      <svg class="lucide" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+      Проверить
+    </button>
     <button class="tool-btn" id="btnClear" disabled title="Очистить список">
       <svg class="lucide" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
     </button>
@@ -504,7 +508,13 @@
   <!-- Информационная строка -->
   <div class="info-bar">
     <div class="info-path" id="infoPath">Перетащите файлы, папки или архив (.nsc, .zip, .7z, .tar.gz)</div>
-    <div style="display:flex; gap:6px; align-items:center;" id="infoBadges"></div>
+    <div style="display:flex; gap:6px; align-items:center;">
+      <div class="pass-wrap" id="searchWrap" style="display:none; height:26px; padding:0 7px;">
+        <svg class="lucide lucide-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input type="text" id="searchInput" placeholder="Поиск файлов..." style="width:130px; font-size:11.5px;" />
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;" id="infoBadges"></div>
+    </div>
   </div>
 
   <!-- Таблица файлов -->
@@ -598,8 +608,11 @@
     const btnOpenArchive = document.getElementById('btnOpenArchive');
     const btnPack = document.getElementById('btnPack');
     const btnExtract = document.getElementById('btnExtract');
+    const btnTest = document.getElementById('btnTest');
     const btnClear = document.getElementById('btnClear');
     const packPassword = document.getElementById('packPassword');
+    const searchWrap = document.getElementById('searchWrap');
+    const searchInput = document.getElementById('searchInput');
     const infoPath = document.getElementById('infoPath');
     const infoBadges = document.getElementById('infoBadges');
     const mainArea = document.getElementById('mainArea');
@@ -642,6 +655,7 @@
       btnOpenArchive.disabled = state;
       btnPack.disabled = state || viewMode !== 'queue' || queuedPaths.length === 0;
       btnExtract.disabled = state || viewMode !== 'view' || !currentArchive;
+      btnTest.disabled = state || viewMode !== 'view' || !currentArchive;
       btnClear.disabled = state || viewMode === 'empty';
     }
 
@@ -657,10 +671,12 @@
       if (viewMode === 'empty') {
         emptyState.style.display = 'flex';
         fileTable.style.display = 'none';
+        searchWrap.style.display = 'none';
         infoPath.textContent = 'Перетащите файлы, папки или архив (.nsc, .zip, .7z, .tar.gz)';
       } else if (viewMode === 'queue') {
         emptyState.style.display = 'none';
         fileTable.style.display = 'table';
+        searchWrap.style.display = 'none';
         colThird.textContent = 'Тип';
         colFourth.textContent = '';
         infoPath.textContent = `Новый архив .nsc (${queuedPaths.length} объектов)`;
@@ -687,20 +703,27 @@
       } else if (viewMode === 'view' && currentArchive) {
         emptyState.style.display = 'none';
         fileTable.style.display = 'table';
+        searchWrap.style.display = 'inline-flex';
         colThird.textContent = 'Сжатый';
         colFourth.textContent = 'CRC32';
         infoPath.textContent = currentArchive.archive_path;
+
+        const q = (searchInput.value || '').trim().toLowerCase();
+        const filtered = q
+          ? currentArchive.entries.filter(e => e.path.toLowerCase().includes(q))
+          : currentArchive.entries;
 
         const ratio = currentArchive.total_uncompressed > 0
           ? ((currentArchive.archive_size / currentArchive.total_uncompressed) * 100).toFixed(1) + '%'
           : '—';
         infoBadges.innerHTML = `
+          ${q ? `<span class="pill">Найдено: ${filtered.length} / ${currentArchive.entries.length}</span>` : ''}
           <span class="pill">${currentArchive.format}</span>
           ${currentArchive.encrypted ? `<span class="pill lock">${ICO_LOCK} Зашифрован</span>` : ''}
           <span class="pill">${fmtSize(currentArchive.archive_size)} / ${fmtSize(currentArchive.total_uncompressed)} (${ratio})</span>
         `;
 
-        for (const e of currentArchive.entries) {
+        for (const e of filtered) {
           const tr = document.createElement('tr');
           tr.innerHTML = `
             <td><div class="name-cell">${e.is_dir ? ICO_FOLDER : ICO_FILE}<span>${escHtml(e.path)}</span></div></td>
@@ -714,17 +737,20 @@
       setBusy(busy);
     }
 
-    async function loadArchive(path, pwd = null) {
+    async function loadArchive(path, pwd = null, keepStatus = false) {
       setBusy(true);
-      setStatus('Чтение оглавления архива...');
-      btnReveal.style.display = 'none';
+      if (!keepStatus) setStatus('Чтение оглавления архива...');
+      if (!keepStatus) btnReveal.style.display = 'none';
       try {
         const info = await invoke('open_archive_info', { archivePath: path, password: pwd });
         currentArchive = info;
         currentPassword = pwd;
         queuedPaths = [];
+        searchInput.value = '';
         viewMode = 'view';
-        setStatus(`Открыт архив: ${info.entries.length} объектов (${info.format})`, 'ok');
+        if (!keepStatus) {
+          setStatus(`Открыт архив: ${info.entries.length} объектов (${info.format})`, 'ok');
+        }
         barFill.style.width = '100%';
         barFill.className = 'bar-fill done';
         statusPct.textContent = '100%';
@@ -957,7 +983,7 @@
           `Готово: ${res.files_count} файлов → ${fmtSize(res.output_size)} (${res.ratio_percent.toFixed(2)}%, ${res.blocks_summary})`,
           'ok'
         );
-        await loadArchive(res.output_path, pwd ? pwd : null);
+        await loadArchive(res.output_path, pwd ? pwd : null, true);
       } catch (err) {
         setStatus('Ошибка сжатия: ' + String(err), 'err');
         barFill.className = 'bar-fill err';
@@ -1012,6 +1038,37 @@
         setBusy(false);
       }
     };
+
+    btnTest.onclick = async () => {
+      if (!currentArchive || busy) return;
+      setBusy(true);
+      barFill.className = 'bar-fill';
+      barFill.style.width = '0%';
+      setStatus('Проверка целостности архива и CRC32...');
+      try {
+        const res = await invoke('test_archive', {
+          archivePath: currentArchive.archive_path,
+          password: currentPassword
+        });
+        barFill.style.width = '100%';
+        barFill.className = 'bar-fill done';
+        statusPct.textContent = '100%';
+        statusSpeed.textContent = `${res.speed_mb_s.toFixed(1)} МБ/с`;
+        setStatus(
+          `Архив цел (CRC32 OK): проверено ${res.files_count} файлов (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с`,
+          'ok'
+        );
+      } catch (err) {
+        setStatus('Ошибка проверки: ' + String(err), 'err');
+        barFill.className = 'bar-fill err';
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    searchInput.addEventListener('input', () => {
+      if (viewMode === 'view') render();
+    });
 
     btnReveal.onclick = () => {
       if (lastRevealPath) invoke('open_in_explorer', { path: lastRevealPath });

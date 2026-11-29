@@ -256,6 +256,50 @@ async fn extract_archive(
 }
 
 #[tauri::command]
+async fn test_archive(
+    app: AppHandle,
+    archive_path: String,
+    password: Option<String>,
+) -> Result<GuiExtractResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let arc = PathBuf::from(&archive_path);
+        let t0 = Instant::now();
+        emit_progress(&app, "Проверка целостности и CRC32...", 0, 0, 0, 1, t0);
+
+        let app_c = app.clone();
+        let (files_count, bytes_verified) = archive::test_any_archive(
+            &arc,
+            password.as_deref(),
+            move |db, tb, dbytes, tbytes| {
+                emit_progress(&app_c, "Проверка CRC32...", db, tb, dbytes, tbytes, t0);
+            },
+        )?;
+
+        let dt = t0.elapsed().as_secs_f64();
+        let speed = (bytes_verified as f64 / 1_048_576.0) / dt.max(0.0001);
+        emit_progress(
+            &app,
+            "Архив цел (CRC32 OK)",
+            1,
+            1,
+            bytes_verified as usize,
+            bytes_verified.max(1) as usize,
+            t0,
+        );
+
+        Ok(GuiExtractResult {
+            dest_dir: archive_path,
+            files_count,
+            bytes_extracted: bytes_verified,
+            elapsed_ms: dt * 1000.0,
+            speed_mb_s: speed,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока: {}", e))?
+}
+
+#[tauri::command]
 fn open_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -429,6 +473,7 @@ fn main() {
             open_archive_info,
             pack_archive,
             extract_archive,
+            test_archive,
             open_in_explorer,
             minimize_window,
             close_window

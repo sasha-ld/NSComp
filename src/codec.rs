@@ -4771,8 +4771,8 @@ fn png_pixels_decode(enc: &[u8], width: usize, height: usize, color_type: u8) ->
     Ok(raw)
 }
 
-// --- Биективный префильтр WAV PCM-16 (RIFF/WAVE): Stereo Mid/Side + 2nd-order Δ² + ZigZag + Hi/Lo Planar ---
-fn parse_wav_pcm16(data: &[u8], start: usize) -> Option<(usize, usize, u8)> {
+// --- Биективный префильтр WAV PCM-16 / PCM-24 (RIFF/WAVE): Stereo Mid/Side + 2nd-order Δ² + ZigZag + Planar ---
+fn parse_wav_pcm(data: &[u8], start: usize) -> Option<(usize, usize, u8, u8)> {
     let n = data.len();
     if start + 44 > n || &data[start..start + 4] != b"RIFF" || &data[start + 8..start + 12] != b"WAVE" {
         return None;
@@ -4781,6 +4781,7 @@ fn parse_wav_pcm16(data: &[u8], start: usize) -> Option<(usize, usize, u8)> {
     let riff_end = start.saturating_add(8).saturating_add(riff_sz).min(n);
     let mut cp = start + 12;
     let mut channels = 0u8;
+    let mut bps_bytes = 0u8;
     let mut fmt_ok = false;
 
     while cp + 8 <= riff_end {
@@ -4794,17 +4795,18 @@ fn parse_wav_pcm16(data: &[u8], start: usize) -> Option<(usize, usize, u8)> {
             let audio_fmt = u16::from_le_bytes([data[payload_off], data[payload_off + 1]]);
             let ch = u16::from_le_bytes([data[payload_off + 2], data[payload_off + 3]]);
             let bps = u16::from_le_bytes([data[payload_off + 14], data[payload_off + 15]]);
-            if audio_fmt == 1 && (ch == 1 || ch == 2) && bps == 16 {
+            if audio_fmt == 1 && (ch == 1 || ch == 2) && (bps == 16 || bps == 24) {
                 channels = ch as u8;
+                bps_bytes = (bps / 8) as u8;
                 fmt_ok = true;
             } else {
                 return None;
             }
         } else if cid == b"data" && fmt_ok {
-            let frame_sz = (channels as usize) * 2;
+            let frame_sz = (channels as usize) * (bps_bytes as usize);
             let usable = (clen / frame_sz) * frame_sz;
             if usable >= 4096 {
-                return Some((payload_off, usable, channels));
+                return Some((payload_off, usable, channels, bps_bytes));
             }
             return None;
         }
@@ -4812,6 +4814,227 @@ fn parse_wav_pcm16(data: &[u8], start: usize) -> Option<(usize, usize, u8)> {
         cp = payload_off.saturating_add(step);
     }
     None
+}
+
+#[inline]
+fn sext24(v: i32) -> i32 {
+    (v << 8) >> 8
+}
+
+fn wav_pcm24_encode(raw: &[u8], channels: u8) -> Vec<u8> {
+    let ch = channels as usize;
+    let frames = raw.len() / (ch * 3);
+    let mut out = vec![0u8; raw.len()];
+    let mut p1 = [0i32; 2];
+    let mut p2 = [0i32; 2];
+
+    for f in 0..frames {
+        let base = f * ch * 3;
+        let s0 = sext24(
+            (raw[base] as i32) | ((raw[base + 1] as i32) << 8) | ((raw[base + 2] as i32) << 16),
+        );
+        let vals = if ch == 2 {
+            let s1 = sext24(
+                (raw[base + 3] as i32)
+                    | ((raw[base + 4] as i32) << 8)
+                    | ((raw[base + 5] as i32) << 16),
+            );
+            [s0, sext24(s1.wrapping_sub(s0))]
+        } else {
+            [s0, 0]
+        };
+
+        for c in 0..ch {
+            let cur = vals[c];
+            let pred = sext24(p1[c].wrapping_mul(2).wrapping_sub(p2[c]));
+            let res = sext24(cur.wrapping_sub(pred));
+            p2[c] = p1[c];
+            p1[c] = cur;
+            let zz = (((res << 1) ^ (res >> 31)) as u32) & 0x00FF_FFFF;
+            let ch_off = c * frames * 3;
+            out[ch_off + f] = ((zz >> 16) & 0xFF) as u8;
+            out[ch_off + frames + f] = ((zz >> 8) & 0xFF) as u8;
+            out[ch_off + frames * 2 + f] = (zz & 0xFF) as u8;
+        }
+    }
+    out
+}
+
+fn wav_pcm24_decode(enc: &[u8], channels: u8) -> Result<Vec<u8>, String> {
+    let ch = channels as usize;
+    if (ch != 1 && ch != 2) || enc.len() % (ch * 3) != 0 {
+        return Err("Некорректные параметры WAV PCM-24".into());
+    }
+    let frames = enc.len() / (ch * 3);
+    let mut out = vec![0u8; enc.len()];
+    let mut p1 = [0i32; 2];
+    let mut p2 = [0i32; 2];
+
+    for f in 0..frames {
+        let mut vals = [0i32; 2];
+        for c in 0..ch {
+            let ch_off = c * frames * 3;
+            let zz = ((enc[ch_off + f] as u32) << 16)
+                | ((enc[ch_off + frames + f] as u32) << 8)
+                | (enc[ch_off + frames * 2 + f] as u32);
+            let res = sext24(((zz >> 1) as i32) ^ -((zz & 1) as i32));
+            let pred = sext24(p1[c].wrapping_mul(2).wrapping_sub(p2[c]));
+            let cur = sext24(res.wrapping_add(pred));
+            p2[c] = p1[c];
+            p1[c] = cur;
+            vals[c] = cur;
+        }
+        let base = f * ch * 3;
+        let v0 = (vals[0] as u32) & 0x00FF_FFFF;
+        out[base] = (v0 & 0xFF) as u8;
+        out[base + 1] = ((v0 >> 8) & 0xFF) as u8;
+        out[base + 2] = ((v0 >> 16) & 0xFF) as u8;
+        if ch == 2 {
+            let r = (sext24(vals[1].wrapping_add(vals[0])) as u32) & 0x00FF_FFFF;
+            out[base + 3] = (r & 0xFF) as u8;
+            out[base + 4] = ((r >> 8) & 0xFF) as u8;
+            out[base + 5] = ((r >> 16) & 0xFF) as u8;
+        }
+    }
+    Ok(out)
+}
+
+// --- Биективный префильтр BMP (24-bit BGR / 32-bit BGRA BI_RGB): SubtractGreen(u8) + Planar + 2D MED ---
+fn parse_bmp_rgb(data: &[u8], start: usize) -> Option<(usize, usize, u32, u32, u8)> {
+    let n = data.len();
+    if start + 54 > n || data[start] != b'B' || data[start + 1] != b'M' {
+        return None;
+    }
+    let pixel_off = u32::from_le_bytes(data[start + 10..start + 14].try_into().unwrap()) as usize;
+    let dib_size = u32::from_le_bytes(data[start + 14..start + 18].try_into().unwrap());
+    if pixel_off < 54 || pixel_off > 65_536 || dib_size < 40 || dib_size > 124 {
+        return None;
+    }
+    let width_i = i32::from_le_bytes(data[start + 18..start + 22].try_into().unwrap());
+    let height_i = i32::from_le_bytes(data[start + 22..start + 26].try_into().unwrap());
+    let planes = u16::from_le_bytes([data[start + 26], data[start + 27]]);
+    let bpp_bits = u16::from_le_bytes([data[start + 28], data[start + 29]]);
+    let compression = u32::from_le_bytes(data[start + 30..start + 34].try_into().unwrap());
+    if width_i <= 0 || width_i > 32_768 || height_i == 0 || height_i.unsigned_abs() > 32_768 {
+        return None;
+    }
+    if planes != 1 || compression != 0 || (bpp_bits != 24 && bpp_bits != 32) {
+        return None;
+    }
+    let w = width_i as usize;
+    let h = height_i.unsigned_abs() as usize;
+    let bpp = (bpp_bits / 8) as usize;
+    let row_stride = (w.checked_mul(bpp)?.checked_add(3)?) & !3;
+    let data_len = row_stride.checked_mul(h)?;
+    if data_len < 4096 || start.checked_add(pixel_off)?.checked_add(data_len)? > n {
+        return None;
+    }
+    Some((start + pixel_off, data_len, w as u32, h as u32, bpp as u8))
+}
+
+fn bmp_rgb_encode(raw: &[u8], width: usize, height: usize, bpp: usize) -> Vec<u8> {
+    let row_bytes = width * bpp;
+    let row_stride = (row_bytes + 3) & !3;
+    let pad_len = row_stride - row_bytes;
+    let plane_sz = width * height;
+    let mut out = Vec::with_capacity(raw.len());
+
+    // Сохраняем точные байты выравнивания строк (0..3 байта на строку) в начале
+    if pad_len > 0 {
+        for y in 0..height {
+            let off = y * row_stride + row_bytes;
+            out.extend_from_slice(&raw[off..off + pad_len]);
+        }
+    }
+
+    // BGR(A) -> SubtractGreen (G, B-G, R-G, [A]) + Planar + 2D MED
+    let mut plane = vec![0u8; plane_sz];
+    for ch in 0..bpp {
+        for y in 0..height {
+            let src_row = y * row_stride;
+            let dst_row = y * width;
+            for x in 0..width {
+                let p = src_row + x * bpp;
+                let b = raw[p];
+                let g = raw[p + 1];
+                let r = raw[p + 2];
+                plane[dst_row + x] = match ch {
+                    0 => g,
+                    1 => b.wrapping_sub(g),
+                    2 => r.wrapping_sub(g),
+                    _ => raw[p + 3],
+                };
+            }
+        }
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let w = if x > 0 { plane[row + x - 1] } else { 0 };
+                let n = if y > 0 { plane[row - width + x] } else { 0 };
+                let nw = if x > 0 && y > 0 { plane[row - width + x - 1] } else { 0 };
+                out.push(plane[row + x].wrapping_sub(med_pred(w, n, nw)));
+            }
+        }
+    }
+    debug_assert_eq!(out.len(), raw.len());
+    out
+}
+
+fn bmp_rgb_decode(enc: &[u8], width: usize, height: usize, bpp: usize) -> Result<Vec<u8>, String> {
+    if (bpp != 3 && bpp != 4) || width == 0 || height == 0 {
+        return Err("Некорректные параметры BMP".into());
+    }
+    let row_bytes = width.checked_mul(bpp).ok_or("Переполнение BMP")?;
+    let row_stride = (row_bytes.checked_add(3).ok_or("Переполнение BMP")?) & !3;
+    let pad_len = row_stride - row_bytes;
+    let pad_total = pad_len.checked_mul(height).ok_or("Переполнение BMP")?;
+    let plane_sz = width.checked_mul(height).ok_or("Переполнение BMP")?;
+    let expected = plane_sz
+        .checked_mul(bpp)
+        .and_then(|v| v.checked_add(pad_total))
+        .ok_or("Переполнение BMP")?;
+    if enc.len() != expected {
+        return Err("Некорректная длина потока BMP".into());
+    }
+
+    let mut planes = vec![vec![0u8; plane_sz]; bpp];
+    for ch in 0..bpp {
+        let src = &enc[pad_total + ch * plane_sz..pad_total + (ch + 1) * plane_sz];
+        let p = &mut planes[ch];
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let w = if x > 0 { p[row + x - 1] } else { 0 };
+                let n = if y > 0 { p[row - width + x] } else { 0 };
+                let nw = if x > 0 && y > 0 { p[row - width + x - 1] } else { 0 };
+                p[row + x] = src[row + x].wrapping_add(med_pred(w, n, nw));
+            }
+        }
+    }
+
+    let mut out = vec![0u8; expected];
+    for y in 0..height {
+        let dst_row = y * row_stride;
+        let src_row = y * width;
+        for x in 0..width {
+            let idx = src_row + x;
+            let g = planes[0][idx];
+            let db = planes[1][idx];
+            let dr = planes[2][idx];
+            let p = dst_row + x * bpp;
+            out[p] = db.wrapping_add(g);
+            out[p + 1] = g;
+            out[p + 2] = dr.wrapping_add(g);
+            if bpp == 4 {
+                out[p + 3] = planes[3][idx];
+            }
+        }
+        if pad_len > 0 {
+            let po = y * pad_len;
+            out[dst_row + row_bytes..dst_row + row_stride].copy_from_slice(&enc[po..po + pad_len]);
+        }
+    }
+    Ok(out)
 }
 
 fn wav_pcm16_encode(raw: &[u8], channels: u8) -> Vec<u8> {
@@ -4900,6 +5123,7 @@ enum PrecompRec {
     WavPcm {
         lit_len: usize,
         channels: u8,
+        bps_bytes: u8, // 2 = PCM-16 (kind=3), 3 = PCM-24 (kind=8)
         data_len: usize,
     },
     JpegScan {
@@ -4907,6 +5131,13 @@ enum PrecompRec {
         hdr_len: usize,
         payload: Vec<u8>,
         orig_scan_len: usize,
+    },
+    BmpRgb {
+        lit_len: usize,
+        width: u32,
+        height: u32,
+        bpp: u8,
+        data_len: usize,
     },
 }
 
@@ -4993,12 +5224,22 @@ fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) 
         }
 
         if b0 == 0x52 && i + 44 <= n && &data[i..i + 4] == b"RIFF" && &data[i + 8..i + 12] == b"WAVE" {
-            if let Some((data_off, usable, _ch)) = parse_wav_pcm16(data, i) {
+            if let Some((data_off, usable, _ch, _bps)) = parse_wav_pcm(data, i) {
                 hits.push(i);
                 i = data_off + usable;
                 continue;
             }
             i += 4;
+            continue;
+        }
+
+        if b0 == b'B' && i + 54 <= n && data[i + 1] == b'M' {
+            if let Some((data_off, data_len, _, _, _)) = parse_bmp_rgb(data, i) {
+                hits.push(i);
+                i = data_off + data_len;
+                continue;
+            }
+            i += 2;
             continue;
         }
 
@@ -5258,25 +5499,57 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
             continue;
         }
 
-        // 0b. WAV PCM-16 (RIFF/WAVE): Stereo Mid/Side + 2nd-order Δ² + ZigZag + Hi/Lo Planar -> BWT-NS v2
+        // 0b. WAV PCM-16 / PCM-24 (RIFF/WAVE): Stereo Mid/Side + 2nd-order Δ² + ZigZag + Planar -> BWT-NS v2
         if b0 == 0x52 && i + 44 <= n && &data[i..i + 4] == b"RIFF" && &data[i + 8..i + 12] == b"WAVE" {
-            if let Some((data_off, usable, channels)) = parse_wav_pcm16(data, i) {
+            if let Some((data_off, usable, channels, bps_bytes)) = parse_wav_pcm(data, i) {
                 if expanded.capacity() == 0 {
                     expanded.reserve(n);
                 }
                 let lit_len = data_off - lit_start;
                 expanded.extend_from_slice(&data[lit_start..data_off]);
                 let exp_s = expanded.len();
-                let enc = wav_pcm16_encode(&data[data_off..data_off + usable], channels);
+                let enc = if bps_bytes == 3 {
+                    wav_pcm24_encode(&data[data_off..data_off + usable], channels)
+                } else {
+                    wav_pcm16_encode(&data[data_off..data_off + usable], channels)
+                };
                 expanded.extend_from_slice(&enc);
                 exp_ranges.push((exp_s, expanded.len()));
                 has_wav = true;
                 records.push(PrecompRec::WavPcm {
                     lit_len,
                     channels,
+                    bps_bytes,
                     data_len: usable,
                 });
                 lit_start = data_off + usable;
+                cur_min_i = lit_start;
+                continue;
+            }
+            continue;
+        }
+
+        // 0d. BMP 24/32-bit BI_RGB: SubtractGreen(u8) + Planar + 2D MED -> BWT-NS v2
+        if b0 == b'B' && i + 54 <= n && data[i + 1] == b'M' {
+            if let Some((data_off, data_len, w, h, bpp)) = parse_bmp_rgb(data, i) {
+                if expanded.capacity() == 0 {
+                    expanded.reserve(n);
+                }
+                let lit_len = data_off - lit_start;
+                expanded.extend_from_slice(&data[lit_start..data_off]);
+                let exp_s = expanded.len();
+                let enc = bmp_rgb_encode(&data[data_off..data_off + data_len], w as usize, h as usize, bpp as usize);
+                expanded.extend_from_slice(&enc);
+                exp_ranges.push((exp_s, expanded.len()));
+                has_wav = true; // активируем precomp даже при raw_len == comp_len
+                records.push(PrecompRec::BmpRgb {
+                    lit_len,
+                    width: w,
+                    height: h,
+                    bpp,
+                    data_len,
+                });
+                lit_start = data_off + data_len;
                 cur_min_i = lit_start;
                 continue;
             }
@@ -5431,8 +5704,8 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 write_varint(&mut meta, *raw_len);
                 write_varint(&mut meta, *comp_len);
             }
-            PrecompRec::WavPcm { lit_len, channels, data_len } => {
-                meta.push(3u8);
+            PrecompRec::WavPcm { lit_len, channels, bps_bytes, data_len } => {
+                meta.push(if *bps_bytes == 3 { 8u8 } else { 3u8 });
                 write_varint(&mut meta, *lit_len);
                 meta.push(*channels);
                 write_varint(&mut meta, *data_len);
@@ -5444,6 +5717,14 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 write_varint(&mut meta, payload.len());
                 meta.extend_from_slice(payload);
                 write_varint(&mut meta, *orig_scan_len);
+            }
+            PrecompRec::BmpRgb { lit_len, width, height, bpp, data_len } => {
+                meta.push(9u8);
+                write_varint(&mut meta, *lit_len);
+                write_varint(&mut meta, *width as usize);
+                write_varint(&mut meta, *height as usize);
+                meta.push(*bpp);
+                write_varint(&mut meta, *data_len);
             }
         }
     }
@@ -5595,7 +5876,7 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
                 h.update(part);
                 out.extend_from_slice(&h.finalize().to_be_bytes());
             }
-        } else if kind == 3 {
+        } else if kind == 3 || kind == 8 {
             let lit_len = read_varint(meta, &mut mpos)?;
             if mpos >= meta.len() {
                 return Err("Повреждённый заголовок WAV Precomp".into());
@@ -5610,7 +5891,30 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             epos += lit_len;
             let enc_slice = &expanded[epos..epos + data_len];
             epos += data_len;
-            let decoded = wav_pcm16_decode(enc_slice, channels)?;
+            let decoded = if kind == 8 {
+                wav_pcm24_decode(enc_slice, channels)?
+            } else {
+                wav_pcm16_decode(enc_slice, channels)?
+            };
+            out.extend_from_slice(&decoded);
+        } else if kind == 9 {
+            let lit_len = read_varint(meta, &mut mpos)?;
+            let w = read_varint(meta, &mut mpos)?;
+            let h = read_varint(meta, &mut mpos)?;
+            if mpos >= meta.len() {
+                return Err("Повреждённый заголовок BMP Precomp".into());
+            }
+            let bpp = meta[mpos] as usize;
+            mpos += 1;
+            let data_len = read_varint(meta, &mut mpos)?;
+            if epos + lit_len + data_len > expanded.len() {
+                return Err("Неожиданный конец потока BMP Precomp".into());
+            }
+            out.extend_from_slice(&expanded[epos..epos + lit_len]);
+            epos += lit_len;
+            let enc_slice = &expanded[epos..epos + data_len];
+            epos += data_len;
+            let decoded = bmp_rgb_decode(enc_slice, w, h, bpp)?;
             out.extend_from_slice(&decoded);
         } else if kind == 7 {
             let lit_len = read_varint(meta, &mut mpos)?;

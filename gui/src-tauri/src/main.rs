@@ -442,6 +442,29 @@ fn minimize_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn toggle_maximize_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(w) = app.get_webview_window("main") {
+        let is_max = w.is_maximized().unwrap_or(false);
+        if is_max {
+            w.unmaximize().map_err(|e| e.to_string())?;
+            return Ok(false);
+        } else {
+            w.maximize().map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn start_drag_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("main") {
+        w.start_dragging().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn close_window(app: AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("main") {
         w.close().map_err(|e| e.to_string())?;
@@ -456,8 +479,8 @@ fn main() {
             let st = parse_startup_args();
             if st.compact {
                 if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.set_min_size(Some(Size::Logical(LogicalSize::new(400.0, 210.0))));
-                    let _ = w.set_size(Size::Logical(LogicalSize::new(430.0, 224.0)));
+                    let _ = w.set_min_size(Some(Size::Logical(LogicalSize::new(400.0, 236.0))));
+                    let _ = w.set_size(Size::Logical(LogicalSize::new(430.0, 250.0)));
                     let _ = w.set_resizable(false);
                     let title = if st.mode == "pack" {
                         "NSComp — Сжатие..."
@@ -478,6 +501,8 @@ fn main() {
             test_archive,
             open_in_explorer,
             minimize_window,
+            toggle_maximize_window,
+            start_drag_window,
             close_window
         ])
         .run(tauri::generate_context!())

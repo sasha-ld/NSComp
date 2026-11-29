@@ -69,6 +69,282 @@
       color: var(--text);
       font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
       overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    /* Кастомный заголовок окна (frameless titlebar) */
+    #titlebar {
+      height: 34px;
+      min-height: 34px;
+      display: flex;
+      align-items: center;
+      background: var(--subbar);
+      border-bottom: 1px solid var(--border);
+      padding-left: 11px;
+      user-select: none;
+      -webkit-app-region: drag;
+    }
+    .tb-brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      pointer-events: none;
+    }
+    .tb-logo {
+      width: 16px;
+      height: 16px;
+      color: var(--accent);
+    }
+    .tb-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-strong);
+      letter-spacing: 0.2px;
+    }
+    .tb-ver {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--pill-bg);
+      padding: 1px 6px;
+      border-radius: 99px;
+    }
+    .tb-drag {
+      flex: 1;
+      height: 100%;
+    }
+    .tb-controls {
+      display: flex;
+      align-items: stretch;
+      height: 100%;
+      -webkit-app-region: no-drag;
+    }
+    .tb-btn {
+      width: 40px;
+      height: 100%;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .tb-btn:hover {
+      background: var(--panel-hover);
+      color: var(--text-strong);
+    }
+    .tb-btn.tb-close:hover {
+      background: #d9383a;
+      color: #ffffff;
+    }
+    .tb-btn svg {
+      width: 14px;
+      height: 14px;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    body.compact-mode #tbBtnAbout,
+    body.compact-mode #tbBtnMax { display: none; }
+
+    /* Кастомное выпадающее меню пресетов с плавной анимацией */
+    .preset-dd {
+      position: relative;
+      display: inline-flex;
+    }
+    .preset-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .preset-trigger:hover {
+      background: var(--panel-hover);
+    }
+    .preset-dd.open .preset-trigger {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(59, 113, 202, 0.22);
+    }
+    .preset-arrow {
+      width: 14px;
+      height: 14px;
+      color: var(--muted);
+      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .preset-dd.open .preset-arrow {
+      transform: rotate(180deg);
+      color: var(--accent);
+    }
+    .preset-menu {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      min-width: 224px;
+      padding: 5px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.2);
+      z-index: 200;
+      opacity: 0;
+      transform: translateY(-6px) scale(0.97);
+      transform-origin: top right;
+      pointer-events: none;
+      transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .preset-dd.open .preset-menu {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+    }
+    .preset-opt {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 9px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.1s ease;
+    }
+    .preset-opt:hover {
+      background: var(--panel-hover);
+    }
+    .preset-opt.active {
+      background: rgba(59, 113, 202, 0.16);
+    }
+    .preset-opt-main {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .preset-opt-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-strong);
+    }
+    .preset-opt-desc {
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .preset-check {
+      width: 15px;
+      height: 15px;
+      color: var(--accent);
+      opacity: 0;
+      transform: scale(0.7);
+      transition: opacity 0.12s ease, transform 0.15s ease;
+    }
+    .preset-opt.active .preset-check {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    /* Блок «О программе» */
+    .about-modal-bg {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.56);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 300;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s ease;
+    }
+    .about-modal-bg.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .about-card {
+      width: 420px;
+      max-width: calc(100vw - 32px);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 22px 18px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+      transform: scale(0.95) translateY(6px);
+      transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .about-modal-bg.open .about-card {
+      transform: scale(1) translateY(0);
+    }
+    .about-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .about-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: rgba(59, 113, 202, 0.16);
+      border: 1px solid rgba(59, 113, 202, 0.35);
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .about-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text-strong);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .about-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .about-desc {
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--text);
+      margin: 0 0 12px;
+    }
+    .about-grid {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 6px 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--subbar);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+      margin-bottom: 14px;
+    }
+    .about-grid .k { color: var(--muted); font-weight: 600; }
+    .about-grid .v { color: var(--text-strong); }
+    .about-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
     }
 
     svg.lucide {
@@ -355,13 +631,13 @@
     .modal-btn.ok { background: var(--accent); border-color: var(--accent); color: #fff; }
 
     /* Компактное минималистичное окно прогресса (как в WinRAR) */
-    body.compact-mode > *:not(#compactView):not(#passModal) { display: none !important; }
+    body.compact-mode > *:not(#titlebar):not(#compactView):not(#passModal) { display: none !important; }
     #compactView {
       display: none;
       flex-direction: column;
       gap: 10px;
       padding: 12px 14px;
-      height: 100vh;
+      flex: 1;
       background: var(--bg);
       color: var(--text);
     }
@@ -443,6 +719,30 @@
 </head>
 <body>
 
+  <!-- Кастомный заголовок окна -->
+  <div id="titlebar" data-tauri-drag-region>
+    <div class="tb-brand">
+      <svg class="lucide tb-logo" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/></svg>
+      <span class="tb-title">NSComp</span>
+      <span class="tb-ver">v0.27</span>
+    </div>
+    <div class="tb-drag" data-tauri-drag-region></div>
+    <div class="tb-controls">
+      <button class="tb-btn" id="tbBtnAbout" title="О программе NSComp">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+      </button>
+      <button class="tb-btn" id="tbBtnMin" title="Свернуть">
+        <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+      </button>
+      <button class="tb-btn" id="tbBtnMax" title="Развернуть">
+        <svg id="tbMaxIcon" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>
+      </button>
+      <button class="tb-btn tb-close" id="tbBtnClose" title="Закрыть">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+  </div>
+
   <!-- Компактное окно прогресса для запуска из контекстного меню -->
   <div id="compactView">
     <div class="c-box">
@@ -497,12 +797,35 @@
 
     <div class="spacer"></div>
 
-    <div class="pass-wrap" title="Пресет сжатия: Быстрый (жадный LZ), Обычный (баланс), Ультра (максимум 22/22)">
-      <select id="packPreset" style="background:transparent; border:none; color:var(--fg); font-size:12px; outline:none; cursor:pointer; padding:2px 2px;">
-        <option value="fast" style="background:var(--bg2); color:var(--fg);">Быстрый</option>
-        <option value="auto" selected style="background:var(--bg2); color:var(--fg);">Обычный</option>
-        <option value="ultra" style="background:var(--bg2); color:var(--fg);">Ультра</option>
-      </select>
+    <div class="preset-dd" id="presetDropdown">
+      <button type="button" class="preset-trigger" id="presetTrigger" title="Пресет скорости и степени сжатия">
+        <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+        <span id="presetLabel">Обычный</span>
+        <svg class="lucide preset-arrow" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <div class="preset-menu" id="presetMenu">
+        <button type="button" class="preset-opt" data-val="fast" data-label="Быстрый">
+          <span class="preset-opt-main">
+            <span class="preset-opt-name">Быстрый</span>
+            <span class="preset-opt-desc">~45 МБ/с · жадный LZ-DualProb</span>
+          </span>
+          <svg class="lucide preset-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
+        </button>
+        <button type="button" class="preset-opt active" data-val="auto" data-label="Обычный">
+          <span class="preset-opt-main">
+            <span class="preset-opt-name">Обычный</span>
+            <span class="preset-opt-desc">Баланс · BWT-NS v3 + GetOptimum</span>
+          </span>
+          <svg class="lucide preset-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
+        </button>
+        <button type="button" class="preset-opt" data-val="ultra" data-label="Ультра">
+          <span class="preset-opt-main">
+            <span class="preset-opt-name">Ультра</span>
+            <span class="preset-opt-desc">Максимум · head8 + Rep0 (22/22)</span>
+          </span>
+          <svg class="lucide preset-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
+        </button>
+      </div>
     </div>
 
     <div class="pass-wrap" title="Опциональный пароль (шифрует имена файлов и данные, ChaCha20-Poly1305)">
@@ -574,6 +897,34 @@
       <div class="modal-actions">
         <button class="modal-btn" id="btnPassCancel">Отмена</button>
         <button class="modal-btn ok" id="btnPassOk">Открыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модальное окно «О программе» -->
+  <div class="about-modal-bg" id="aboutModal">
+    <div class="about-card">
+      <div class="about-head">
+        <div class="about-icon">
+          <svg class="lucide" style="width:22px;height:22px;" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/></svg>
+        </div>
+        <div>
+          <div class="about-title">NSComp <span class="tb-ver">v0.27.0</span></div>
+          <div class="about-sub">Гибридный архиватор без потерь (NS12 / NSCA Stream)</div>
+        </div>
+      </div>
+      <p class="about-desc">
+        Построен вокруг оригинального пост-BWT преобразования <b>BWT-NS v3</b> (<i>Numbers–Symbols + barrier</i>) в связке с оптимальным DP-движком <b>LZ-DualProb GetOptimum</b>, <b>BCJ-Planar</b> (x86-64 / ARM64) и бит-точными префильтрами.
+      </p>
+      <div class="about-grid">
+        <span class="k">Ядро</span><span class="v">BWT-NS v3 · LZ-DualProb · LRM 8M · DualProb RC</span>
+        <span class="k">Префильтры</span><span class="v">Deflate · GZIP · Zlib · PNG-2D · JPEG SOF0/SOF2 · WAV · BMP · Float32</span>
+        <span class="k">Шифрование</span><span class="v">Argon2id + ChaCha20-Poly1305 (имена и чанки)</span>
+        <span class="k">Форматы</span><span class="v">.nsc (создание/просмотр), .zip · .7z · .tar · .tar.gz</span>
+      </div>
+      <div class="about-foot">
+        <span>© 2026 А. Ксенофонтов · MIT License</span>
+        <button type="button" class="tool-btn primary" id="aboutBtnClose" style="padding:6px 14px;">Закрыть</button>
       </div>
     </div>
   </div>
@@ -977,7 +1328,7 @@
         const res = await invoke('pack_archive', {
           inputs: paths,
           outputPath: outPath,
-          algo: (document.getElementById('packPreset')?.value || 'auto'),
+          algo: currentPreset,
           blockMb: 32,
           password: pwd ? pwd : null
         });
@@ -1125,6 +1476,72 @@
     }).catch(() => {});
 
     render();
+
+    // ===== Кастомный Titlebar, Dropdown пресетов и окно «О программе» =====
+    let currentPreset = 'auto';
+    const presetDropdown = document.getElementById('presetDropdown');
+    const presetTrigger = document.getElementById('presetTrigger');
+    const presetLabel = document.getElementById('presetLabel');
+    const presetOpts = document.querySelectorAll('.preset-opt');
+
+    presetTrigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      presetDropdown.classList.toggle('open');
+    });
+    presetOpts.forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        currentPreset = btn.dataset.val || 'auto';
+        presetLabel.textContent = btn.dataset.label || 'Обычный';
+        presetOpts.forEach((o) => o.classList.toggle('active', o === btn));
+        presetDropdown.classList.remove('open');
+      });
+    });
+    document.addEventListener('click', () => presetDropdown.classList.remove('open'));
+
+    const aboutModal = document.getElementById('aboutModal');
+    const tbBtnAbout = document.getElementById('tbBtnAbout');
+    const aboutBtnClose = document.getElementById('aboutBtnClose');
+    tbBtnAbout.addEventListener('click', () => aboutModal.classList.add('open'));
+    aboutBtnClose.addEventListener('click', () => aboutModal.classList.remove('open'));
+    aboutModal.addEventListener('click', (e) => {
+      if (e.target === aboutModal) aboutModal.classList.remove('open');
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        presetDropdown.classList.remove('open');
+        aboutModal.classList.remove('open');
+      }
+    });
+
+    const titlebar = document.getElementById('titlebar');
+    const tbBtnMin = document.getElementById('tbBtnMin');
+    const tbBtnMax = document.getElementById('tbBtnMax');
+    const tbMaxIcon = document.getElementById('tbMaxIcon');
+    const tbBtnClose = document.getElementById('tbBtnClose');
+
+    const updateMaxIcon = (isMax) => {
+      tbMaxIcon.innerHTML = isMax
+        ? '<rect x="7" y="4" width="12" height="12" rx="1.2"/><path d="M5 8v10a1.5 1.5 0 0 0 1.5 1.5h10"/>'
+        : '<rect x="5" y="5" width="14" height="14" rx="1.5"/>';
+      tbBtnMax.title = isMax ? 'Восстановить' : 'Развернуть';
+    };
+
+    tbBtnMin.addEventListener('click', () => invoke('minimize_window').catch(() => {}));
+    tbBtnMax.addEventListener('click', () => {
+      invoke('toggle_maximize_window').then(updateMaxIcon).catch(() => {});
+    });
+    tbBtnClose.addEventListener('click', () => invoke('close_window').catch(() => {}));
+
+    titlebar.addEventListener('mousedown', (e) => {
+      if (e.button === 0 && !e.target.closest('.tb-controls')) {
+        if (e.detail === 2 && !isCompactMode) {
+          invoke('toggle_maximize_window').then(updateMaxIcon).catch(() => {});
+        } else {
+          invoke('start_drag_window').catch(() => {});
+        }
+      }
+    });
   </script>
 </body>
 </html>

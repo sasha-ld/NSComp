@@ -2127,6 +2127,7 @@ impl BwtNsModel {
         bit
     }
 
+    #[allow(dead_code)]
     fn encode_rank(&mut self, rc: &mut RangeEncoder, rank: usize, el_len: usize, r0_hist: &mut usize) {
         let el_b = sym_len_context(el_len) as usize;
         let is_r0 = rank == 0;
@@ -2231,6 +2232,7 @@ impl BwtNsModel {
     }
 }
 
+#[allow(dead_code)]
 fn encode_bwt_ns_v2_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
     let n = bwt.len();
     let mut mask = [0u8; 32];
@@ -2485,6 +2487,14 @@ fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Re
     let mut rc = RangeDecoder::new(&data[*pos..*pos + rc_len])?;
     *pos += rc_len;
 
+    // BWT-NS v3 (v0.24.0): flags & 0x40 == v3, flags & 0x80 == num_cap=3 (иначе num_cap=5)
+    if (flags & 0x40) != 0 {
+        let num_cap = if (flags & 0x80) != 0 { 3usize } else { 5usize };
+        let bwt = decode_bwt_ns_v3_stream(&mut rc, m, mask, n, num_cap)?;
+        let work = bwt_decode(&bwt, primary);
+        return undo_bwt_prefilters(work, flags & 0x3F, esc, orig_n);
+    }
+
     let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
     for b in 0..256usize {
         if (mask[b >> 3] & (1 << (b & 7))) != 0 {
@@ -2709,7 +2719,703 @@ fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Re
         return Err(format!("Ошибка длины BWT-NS v2 блока: {} != {}", bwt.len(), n));
     }
     let work = bwt_decode(&bwt, primary);
-    undo_bwt_prefilters(work, flags, esc, orig_n)
+    undo_bwt_prefilters(work, flags & 0x3F, esc, orig_n)
+}
+
+// --- BWT-NS v3 (v0.24.0): Order-2 last_after2 + адаптивное дерево rank_bits + mix2 (global + per-char) + cap 3/5 ---
+#[inline]
+fn bwt_ns_v3_ch_class(c: u8) -> usize {
+    match c {
+        0 => 0,
+        b'\n' | b'\r' | b'\t' | b' ' => 1,
+        b'0'..=b'9' => 2,
+        b'a'..=b'z' => 3,
+        b'A'..=b'Z' => 4,
+        b'"' | b',' | b':' | b'{' | b'}' | b'[' | b']' | b'<' | b'>' | b'/' => 5,
+        33..=126 => 6,
+        _ => 7,
+    }
+}
+
+struct BwtNsV3Model {
+    rank0: Vec<DualProb>,         // 6 * 8 * 4 = 192
+    rank1: Vec<DualProb>,         // 6 * 4 * 4 = 96
+    rank2: Vec<DualProb>,         // 6 * 4 = 24
+    rank3: Vec<DualProb>,         // 6 * 4 = 24
+    rank_oct: Vec<[DualProb; 7]>, // 6 * 4 = 24
+    rank_bits: [[DualProb; 128]; 7],
+    has_run_g: Vec<DualProb>,     // 2 * 4 * 8 = 64
+    has_run_ch: Vec<DualProb>,    // 256 * 8 = 2048
+    run_digit: Vec<DualProb>,     // 16 * 8 * 4 = 512
+    run_cont: Vec<DualProb>,      // 16 * 2 * 4 * 2 = 256
+    is_num_g: Vec<DualProb>,      // 2 * 2 * 8 * 6 = 192
+    is_num_ch: Vec<DualProb>,     // 256 * 4 = 1024
+    num_idx_u: Vec<DualProb>,     // 8 * 6 * 8 = 384
+    is_end_dp: [DualProb; 2],
+}
+
+impl BwtNsV3Model {
+    fn new() -> Self {
+        Self {
+            rank0: vec![DualProb::new(2048); 192],
+            rank1: vec![DualProb::new(1536); 96],
+            rank2: vec![DualProb::new(1280); 24],
+            rank3: vec![DualProb::new(1024); 24],
+            rank_oct: vec![[DualProb::new(2048); 7]; 24],
+            rank_bits: [[DualProb::new(2048); 128]; 7],
+            has_run_g: vec![DualProb::new(1024); 64],
+            has_run_ch: vec![DualProb::new(1024); 2048],
+            run_digit: vec![DualProb::new(2048); 512],
+            run_cont: vec![DualProb::new(1024); 256],
+            is_num_g: vec![DualProb::new(2048); 192],
+            is_num_ch: vec![DualProb::new(2048); 1024],
+            num_idx_u: vec![DualProb::new(1536); 384],
+            is_end_dp: [DualProb::new(32); 2],
+        }
+    }
+
+    #[inline]
+    fn enc_dp(rc: &mut RangeEncoder, dp: &mut DualProb, bit: bool) {
+        rc.encode_bit(bit, dp.prob());
+        dp.update(bit);
+    }
+
+    #[inline]
+    fn dec_dp(rc: &mut RangeDecoder, dp: &mut DualProb) -> bool {
+        let bit = rc.decode_bit(dp.prob());
+        dp.update(bit);
+        bit
+    }
+
+    #[inline]
+    fn enc_mix2(rc: &mut RangeEncoder, a: &mut DualProb, b: &mut DualProb, bit: bool) {
+        let p = ((a.prob() as u32 + b.prob() as u32) >> 1).clamp(1, 4095) as u16;
+        rc.encode_bit(bit, p);
+        a.update(bit);
+        b.update(bit);
+    }
+
+    #[inline]
+    fn dec_mix2(rc: &mut RangeDecoder, a: &mut DualProb, b: &mut DualProb) -> bool {
+        let p = ((a.prob() as u32 + b.prob() as u32) >> 1).clamp(1, 4095) as u16;
+        let bit = rc.decode_bit(p);
+        a.update(bit);
+        b.update(bit);
+        bit
+    }
+}
+
+fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
+    let n = bwt.len();
+    let mut mask = [0u8; 32];
+    let mut run_chars = Vec::with_capacity(n / 2 + 1);
+    let mut run_extra = Vec::with_capacity(n / 2 + 1);
+    let mut idx = 0usize;
+    while idx < n {
+        let ch = bwt[idx];
+        mask[(ch >> 3) as usize] |= 1 << (ch & 7);
+        let start = idx;
+        idx += 1;
+        while idx < n && bwt[idx] == ch {
+            idx += 1;
+        }
+        run_chars.push(ch);
+        run_extra.push(idx - start - 1);
+    }
+
+    let m = run_chars.len();
+    let mut next_occ = vec![usize::MAX; m];
+    let mut last_seen = [usize::MAX; 256];
+    for i in (0..m).rev() {
+        let b = run_chars[i] as usize;
+        next_occ[i] = last_seen[b];
+        last_seen[b] = i;
+    }
+
+    let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
+    for b in 0..256usize {
+        if (mask[b >> 3] & (1 << (b & 7))) != 0 {
+            symbols.push((b as u8, -1));
+        }
+    }
+
+    let mut fixed = vec![-1i16; m];
+    let mut numbers: Vec<usize> = Vec::with_capacity(num_cap + 4);
+    let mut free_ptr = 0usize;
+    let mut prev_pos = [-1i32; 256];
+    let mut ewma_gap = [64i32; 256];
+    let mut ewma_run = [0i32; 256];
+    let mut last_after = [[0u8; 2]; 256];
+    let mut last_after2 = vec![[0u8; 2]; 65536];
+    let mut keys = [0u64; 256];
+
+    let mut mdl = BwtNsV3Model::new();
+    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
+    let mut r0_hist = 0usize;
+    let mut run_hist = 0usize;
+    let mut num_hist = 0usize;
+    let mut prev_ch = 0u8;
+    let mut prev2_ch = 0u8;
+
+    for pos in 0..m {
+        let ch = run_chars[pos];
+        let next_pos = next_occ[pos];
+
+        while numbers.len() <= num_cap + 1 && free_ptr < m {
+            numbers.push(free_ptr);
+            free_ptr += 1;
+        }
+
+        let from_sym = fixed[pos] < 0;
+        let pos_i32 = pos as i32;
+
+        if from_sym {
+            numbers.remove(0);
+
+            let la = last_after[prev_ch as usize];
+            let la2 = last_after2[((prev2_ch as usize) << 8) | (prev_ch as usize)];
+            let mut el_len = 0usize;
+            let mut target_sym_idx = 0usize;
+            let mut target_key = 0u64;
+            let mut min_key = u64::MAX;
+
+            for i in (0..symbols.len()).rev() {
+                let (c, bar) = symbols[i];
+                if bar < pos_i32 {
+                    let mut sc = if bar < 0 {
+                        1_000_000_000u64
+                    } else {
+                        ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
+                    };
+                    let mut src = 0u64;
+                    if bar >= 0 && pos > 0 {
+                        if pos > 1 && c == la2[0] {
+                            sc >>= 3;
+                            src = if c == la[0] { 3 } else { 2 };
+                        } else if c == la[0] {
+                            sc >>= 2;
+                            src = 1;
+                        } else if pos > 1 && c == la2[1] {
+                            sc = (sc * 2) / 5;
+                            src = 1;
+                        } else if c == la[1] {
+                            sc = (sc * 2) / 3;
+                        }
+                    }
+                    let k = (sc << 10) | ((3 - src) << 8) | (el_len as u64);
+                    keys[el_len] = k;
+                    if k < min_key {
+                        min_key = k;
+                    }
+                    if c == ch {
+                        target_sym_idx = i;
+                        target_key = k;
+                    }
+                    el_len += 1;
+                }
+            }
+
+            if el_len > 1 {
+                let mut rank = 0usize;
+                for j in 0..el_len {
+                    if keys[j] < target_key {
+                        rank += 1;
+                    }
+                }
+                let el_b = sym_len_context(el_len) as usize;
+                let top_src = (3 - ((min_key >> 8) & 3)) as usize;
+                let rh = r0_hist & 7;
+                let rh2 = r0_hist & 3;
+
+                let is_r0 = rank == 0;
+                BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank0[(el_b * 8 + rh) * 4 + top_src], is_r0);
+                r0_hist = ((r0_hist << 1) | (is_r0 as usize)) & 7;
+                if !is_r0 && el_len > 2 {
+                    let is_r1 = rank == 1;
+                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank1[(el_b * 4 + top_src) * 4 + rh2], is_r1);
+                    if !is_r1 && el_len > 3 {
+                        let is_r2 = rank == 2;
+                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank2[el_b * 4 + top_src], is_r2);
+                        if !is_r2 && el_len > 4 {
+                            let is_r3 = rank == 3;
+                            BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank3[el_b * 4 + top_src], is_r3);
+                            if !is_r3 && el_len > 5 {
+                                let rem = rank - 4;
+                                let max_rem = el_len - 5;
+                                let oct = rank_octave(rem);
+                                let max_oct = rank_octave(max_rem);
+                                let o_ctx = el_b * 4 + rh2;
+                                for o in 0..max_oct {
+                                    let eq = oct == o;
+                                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank_oct[o_ctx][o], eq);
+                                    if eq {
+                                        break;
+                                    }
+                                }
+                                let base = (2usize << oct) - 2;
+                                let bits = oct + 1;
+                                let off = rem - base;
+                                let max_off = (max_rem - base).min((1usize << bits) - 1);
+                                let mut node = 1usize;
+                                let mut lo = 0usize;
+                                let mut hi = (1usize << bits) - 1;
+                                for b in (0..bits).rev() {
+                                    let mid = (lo + hi) >> 1;
+                                    let bit = ((off >> b) & 1) != 0;
+                                    if max_off > mid {
+                                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank_bits[oct][node.min(127)], bit);
+                                    }
+                                    node = (node << 1) | (bit as usize);
+                                    if bit { lo = mid + 1; } else { hi = mid; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            symbols.remove(target_sym_idx);
+            fixed[pos] = ch as i16;
+
+            while numbers.len() <= num_cap + 1 && free_ptr < m {
+                numbers.push(free_ptr);
+                free_ptr += 1;
+            }
+        }
+
+        if pos > 1 {
+            let idx2 = ((prev2_ch as usize) << 8) | (prev_ch as usize);
+            if last_after2[idx2][0] != ch {
+                last_after2[idx2][1] = last_after2[idx2][0];
+                last_after2[idx2][0] = ch;
+            }
+        }
+        if pos > 0 {
+            let p = prev_ch as usize;
+            if last_after[p][0] != ch {
+                last_after[p][1] = last_after[p][0];
+                last_after[p][0] = ch;
+            }
+        }
+        prev2_ch = prev_ch;
+        prev_ch = ch;
+
+        if prev_pos[ch as usize] >= 0 {
+            let g = pos_i32 - prev_pos[ch as usize];
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+        }
+        prev_pos[ch as usize] = pos_i32;
+
+        // 1. Кодирование длины серии extra (mix2 global + per-char)
+        let raw_extra = run_extra[pos];
+        let had_run = raw_extra > 0;
+        let rb = run_bucket(ewma_run[ch as usize]);
+        let run_ctx = ((from_sym as usize) * 4 + rb) * 8 + (run_hist & 7);
+        let ch_ctx = (ch as usize) * 8 + (from_sym as usize) * 4 + (run_hist & 3);
+        BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.has_run_g[run_ctx], &mut mdl.has_run_ch[ch_ctx], had_run);
+        if had_run {
+            let mut extra = raw_extra;
+            let mut depth = 0usize;
+            let cls = bwt_ns_v3_ch_class(ch);
+            loop {
+                let d_bit = if extra % 2 == 1 {
+                    extra = (extra - 1) / 2;
+                    false
+                } else {
+                    extra = (extra - 2) / 2;
+                    true
+                };
+                let d_idx = depth.min(15);
+                BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
+                let cont = extra > 0;
+                BwtNsV3Model::enc_dp(
+                    &mut rc,
+                    &mut mdl.run_cont[((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize)],
+                    cont,
+                );
+                if !cont {
+                    break;
+                }
+                depth += 1;
+            }
+        }
+        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (raw_extra.min(64) as i32) * 16) / 4;
+        run_hist = ((run_hist << 1) | (had_run as usize)) & 7;
+
+        // 2. Кодирование следующего вхождения (numbers vs symbols + barrier)
+        let mut avail_slots = 0usize;
+        let mut found = None;
+        let mut barrier = pos_i32;
+        for (raw_i, &slot) in numbers.iter().enumerate() {
+            if slot == pos + 1 {
+                continue;
+            }
+            if avail_slots > num_cap {
+                break;
+            }
+            if slot == next_pos {
+                found = Some((raw_i, avail_slots));
+            }
+            barrier = slot as i32;
+            avail_slots += 1;
+        }
+
+        let gap_b = gap_bucket(ewma_gap[ch as usize]);
+        let num_ctx = (((from_sym as usize) * 2 + (had_run as usize)) * 8 + (num_hist & 7)) * 6 + gap_b;
+
+        if avail_slots > 0 {
+            let is_num = found.is_some();
+            let n_ch_ctx = (ch as usize) * 4 + (from_sym as usize) * 2 + (had_run as usize);
+            BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.is_num_g[num_ctx], &mut mdl.is_num_ch[n_ch_ctx], is_num);
+            if let Some((raw_i, v_idx)) = found {
+                let sub_ctx = (from_sym as usize) * 4 + (had_run as usize) * 2 + (num_hist & 1);
+                for k in 0..avail_slots - 1 {
+                    let eq = v_idx == k;
+                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx], eq);
+                    if eq {
+                        break;
+                    }
+                }
+                numbers.remove(raw_i);
+                fixed[next_pos] = ch as i16;
+                num_hist = ((num_hist << 1) | 1) & 7;
+            } else {
+                let is_end = next_pos == usize::MAX;
+                BwtNsV3Model::enc_dp(&mut rc, &mut mdl.is_end_dp[from_sym as usize], is_end);
+                if !is_end {
+                    symbols.push((ch, barrier));
+                }
+                num_hist = (num_hist << 1) & 7;
+            }
+        } else {
+            num_hist = (num_hist << 1) & 7;
+        }
+    }
+
+    let rc_bytes = rc.finish();
+    let mut payload = Vec::with_capacity(4 + 5 + 32 + 5 + rc_bytes.len());
+    payload.extend_from_slice(&primary.to_le_bytes());
+    write_varint(&mut payload, m);
+    payload.extend_from_slice(&mask);
+    write_varint(&mut payload, rc_bytes.len());
+    payload.extend_from_slice(&rc_bytes);
+    payload
+}
+
+fn decode_bwt_ns_v3_stream(
+    rc: &mut RangeDecoder,
+    m: usize,
+    mask: &[u8],
+    n: usize,
+    num_cap: usize,
+) -> Result<Vec<u8>, String> {
+    let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
+    for b in 0..256usize {
+        if (mask[b >> 3] & (1 << (b & 7))) != 0 {
+            symbols.push((b as u8, -1));
+        }
+    }
+
+    let mut fixed = vec![-1i16; m];
+    let mut numbers: Vec<usize> = Vec::with_capacity(num_cap + 4);
+    let mut free_ptr = 0usize;
+    let mut prev_pos = [-1i32; 256];
+    let mut ewma_gap = [64i32; 256];
+    let mut ewma_run = [0i32; 256];
+    let mut last_after = [[0u8; 2]; 256];
+    let mut last_after2 = vec![[0u8; 2]; 65536];
+    let mut items = [0u64; 256];
+
+    let mut mdl = BwtNsV3Model::new();
+    let mut r0_hist = 0usize;
+    let mut run_hist = 0usize;
+    let mut num_hist = 0usize;
+    let mut prev_ch = 0u8;
+    let mut prev2_ch = 0u8;
+    let mut bwt = Vec::with_capacity(n);
+
+    for cur_pos in 0..m {
+        while numbers.len() <= num_cap + 1 && free_ptr < m {
+            numbers.push(free_ptr);
+            free_ptr += 1;
+        }
+
+        let from_sym = fixed[cur_pos] < 0;
+        let pos_i32 = cur_pos as i32;
+        let ch: u8 = if !from_sym {
+            fixed[cur_pos] as u8
+        } else {
+            if numbers.is_empty() {
+                return Err("Повреждённый поток BWT-NS v3: пустая очередь numbers".into());
+            }
+            numbers.remove(0);
+
+            let la = last_after[prev_ch as usize];
+            let la2 = last_after2[((prev2_ch as usize) << 8) | (prev_ch as usize)];
+            let mut el_len = 0usize;
+            let mut min_item = u64::MAX;
+
+            for i in (0..symbols.len()).rev() {
+                let (c, bar) = symbols[i];
+                if bar < pos_i32 {
+                    let mut sc = if bar < 0 {
+                        1_000_000_000u64
+                    } else {
+                        ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
+                    };
+                    let mut src = 0u64;
+                    if bar >= 0 && cur_pos > 0 {
+                        if cur_pos > 1 && c == la2[0] {
+                            sc >>= 3;
+                            src = if c == la[0] { 3 } else { 2 };
+                        } else if c == la[0] {
+                            sc >>= 2;
+                            src = 1;
+                        } else if cur_pos > 1 && c == la2[1] {
+                            sc = (sc * 2) / 5;
+                            src = 1;
+                        } else if c == la[1] {
+                            sc = (sc * 2) / 3;
+                        }
+                    }
+                    let it = (sc << 18) | ((3 - src) << 16) | ((el_len as u64) << 8) | (i as u64);
+                    items[el_len] = it;
+                    if it < min_item {
+                        min_item = it;
+                    }
+                    el_len += 1;
+                }
+            }
+
+            if el_len == 0 {
+                return Err("Повреждённый поток BWT-NS v3: пустой список кандидатов".into());
+            }
+
+            let chosen_sym_idx = if el_len == 1 {
+                (items[0] & 0xFF) as usize
+            } else {
+                let el_b = sym_len_context(el_len) as usize;
+                let top_src = (3 - ((min_item >> 16) & 3)) as usize;
+                let rh = r0_hist & 7;
+                let rh2 = r0_hist & 3;
+
+                let is_r0 = BwtNsV3Model::dec_dp(rc, &mut mdl.rank0[(el_b * 8 + rh) * 4 + top_src]);
+                r0_hist = ((r0_hist << 1) | (is_r0 as usize)) & 7;
+                let rank = if is_r0 {
+                    0
+                } else if el_len == 2 || BwtNsV3Model::dec_dp(rc, &mut mdl.rank1[(el_b * 4 + top_src) * 4 + rh2]) {
+                    1
+                } else if el_len == 3 || BwtNsV3Model::dec_dp(rc, &mut mdl.rank2[el_b * 4 + top_src]) {
+                    2
+                } else if el_len == 4 || BwtNsV3Model::dec_dp(rc, &mut mdl.rank3[el_b * 4 + top_src]) {
+                    3
+                } else if el_len == 5 {
+                    4
+                } else {
+                    let max_rem = el_len - 5;
+                    let max_oct = rank_octave(max_rem);
+                    let o_ctx = el_b * 4 + rh2;
+                    let mut oct = max_oct;
+                    for o in 0..max_oct {
+                        if BwtNsV3Model::dec_dp(rc, &mut mdl.rank_oct[o_ctx][o]) {
+                            oct = o;
+                            break;
+                        }
+                    }
+                    let base = (2usize << oct) - 2;
+                    let bits = oct + 1;
+                    let max_off = (max_rem - base).min((1usize << bits) - 1);
+                    let mut node = 1usize;
+                    let mut lo = 0usize;
+                    let mut hi = (1usize << bits) - 1;
+                    let mut off = 0usize;
+                    for b in (0..bits).rev() {
+                        let mid = (lo + hi) >> 1;
+                        let bit = if max_off > mid {
+                            BwtNsV3Model::dec_dp(rc, &mut mdl.rank_bits[oct][node.min(127)])
+                        } else {
+                            false
+                        };
+                        if bit {
+                            off |= 1usize << b;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                        node = (node << 1) | (bit as usize);
+                    }
+                    4 + base + off
+                };
+
+                if rank >= el_len {
+                    return Err("Повреждённый поток BWT-NS v3: ранг вне диапазона".into());
+                }
+
+                let chosen_item = match rank {
+                    0 => min_item,
+                    1 => {
+                        let mut m0 = u64::MAX;
+                        let mut m1 = u64::MAX;
+                        for j in 0..el_len {
+                            let v = items[j];
+                            if v < m0 { m1 = m0; m0 = v; }
+                            else if v < m1 { m1 = v; }
+                        }
+                        m1
+                    }
+                    2 => {
+                        let mut m0 = u64::MAX;
+                        let mut m1 = u64::MAX;
+                        let mut m2 = u64::MAX;
+                        for j in 0..el_len {
+                            let v = items[j];
+                            if v < m0 { m2 = m1; m1 = m0; m0 = v; }
+                            else if v < m1 { m2 = m1; m1 = v; }
+                            else if v < m2 { m2 = v; }
+                        }
+                        m2
+                    }
+                    _ => {
+                        let (_, nth, _) = items[..el_len].select_nth_unstable(rank);
+                        *nth
+                    }
+                };
+                (chosen_item & 0xFF) as usize
+            };
+            let (c, _) = symbols.remove(chosen_sym_idx);
+            fixed[cur_pos] = c as i16;
+
+            while numbers.len() <= num_cap + 1 && free_ptr < m {
+                numbers.push(free_ptr);
+                free_ptr += 1;
+            }
+            c
+        };
+
+        if cur_pos > 1 {
+            let idx2 = ((prev2_ch as usize) << 8) | (prev_ch as usize);
+            if last_after2[idx2][0] != ch {
+                last_after2[idx2][1] = last_after2[idx2][0];
+                last_after2[idx2][0] = ch;
+            }
+        }
+        if cur_pos > 0 {
+            let p = prev_ch as usize;
+            if last_after[p][0] != ch {
+                last_after[p][1] = last_after[p][0];
+                last_after[p][0] = ch;
+            }
+        }
+        prev2_ch = prev_ch;
+        prev_ch = ch;
+
+        if prev_pos[ch as usize] >= 0 {
+            let g = pos_i32 - prev_pos[ch as usize];
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+        }
+        prev_pos[ch as usize] = pos_i32;
+
+        // 1. Декодирование серии extra
+        let rb = run_bucket(ewma_run[ch as usize]);
+        let run_ctx = ((from_sym as usize) * 4 + rb) * 8 + (run_hist & 7);
+        let ch_ctx = (ch as usize) * 8 + (from_sym as usize) * 4 + (run_hist & 3);
+        let had_run = BwtNsV3Model::dec_mix2(rc, &mut mdl.has_run_g[run_ctx], &mut mdl.has_run_ch[ch_ctx]);
+        let mut extra = 0usize;
+        if had_run {
+            let mut weight = 1usize;
+            let mut depth = 0usize;
+            let cls = bwt_ns_v3_ch_class(ch);
+            loop {
+                let d_idx = depth.min(15);
+                let d_bit = BwtNsV3Model::dec_dp(rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb]);
+                let digit = if d_bit { 2usize } else { 1usize };
+                extra = extra.saturating_add(digit.saturating_mul(weight));
+                if bwt.len().saturating_add(extra) >= n {
+                    // Защита от переполнения на битом потоке
+                    if bwt.len().saturating_add(extra) > n {
+                        return Err("Повреждённый поток BWT-NS v3: длина серии превышает размер блока".into());
+                    }
+                }
+                weight = weight.saturating_mul(2);
+                let cont = BwtNsV3Model::dec_dp(
+                    rc,
+                    &mut mdl.run_cont[((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize)],
+                );
+                if !cont {
+                    break;
+                }
+                depth += 1;
+            }
+        }
+        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) / 4;
+        run_hist = ((run_hist << 1) | (had_run as usize)) & 7;
+
+        if bwt.len().saturating_add(extra + 1) > n {
+            return Err("Повреждённый поток BWT-NS v3: переполнение буфера BWT".into());
+        }
+        for _ in 0..=extra {
+            bwt.push(ch);
+        }
+
+        // 2. Декодирование следующего вхождения
+        let mut avail_slots = 0usize;
+        let mut barrier = pos_i32;
+        for &slot in &numbers {
+            if slot == cur_pos + 1 {
+                continue;
+            }
+            if avail_slots > num_cap {
+                break;
+            }
+            barrier = slot as i32;
+            avail_slots += 1;
+        }
+
+        let gap_b = gap_bucket(ewma_gap[ch as usize]);
+        let num_ctx = (((from_sym as usize) * 2 + (had_run as usize)) * 8 + (num_hist & 7)) * 6 + gap_b;
+
+        if avail_slots > 0 {
+            let n_ch_ctx = (ch as usize) * 4 + (from_sym as usize) * 2 + (had_run as usize);
+            let is_num = BwtNsV3Model::dec_mix2(rc, &mut mdl.is_num_g[num_ctx], &mut mdl.is_num_ch[n_ch_ctx]);
+            if is_num {
+                let sub_ctx = (from_sym as usize) * 4 + (had_run as usize) * 2 + (num_hist & 1);
+                let mut target_v = avail_slots - 1;
+                for k in 0..avail_slots - 1 {
+                    if BwtNsV3Model::dec_dp(rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx]) {
+                        target_v = k;
+                        break;
+                    }
+                }
+                let mut v = 0usize;
+                let mut raw_i = 0usize;
+                for (i, &slot) in numbers.iter().enumerate() {
+                    if slot == cur_pos + 1 {
+                        continue;
+                    }
+                    if v == target_v {
+                        raw_i = i;
+                        break;
+                    }
+                    v += 1;
+                }
+                let target = numbers.remove(raw_i);
+                fixed[target] = ch as i16;
+                num_hist = ((num_hist << 1) | 1) & 7;
+            } else {
+                let is_end = BwtNsV3Model::dec_dp(rc, &mut mdl.is_end_dp[from_sym as usize]);
+                if !is_end {
+                    symbols.push((ch, barrier));
+                }
+                num_hist = (num_hist << 1) & 7;
+            }
+        } else {
+            num_hist = (num_hist << 1) & 7;
+        }
+    }
+
+    if bwt.len() != n {
+        return Err(format!("Ошибка длины BWT-NS v3 блока: {} != {}", bwt.len(), n));
+    }
+    Ok(bwt)
 }
 
 // --- Режим 4 (NS12 v0.14): LZ-DualProb (rep0..rep3 + pos&3 + match_byte + align_probs + lazy) ---
@@ -3549,7 +4255,8 @@ fn encode_substream_bwt_ns(data: &[u8]) -> Vec<u8> {
         (data.to_vec(), 0u8, 0u8)
     };
     let (bwt, primary) = bwt_encode(&work);
-    let inner = wrap_filtered_payload(flags, esc, work.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
+    // BWT-NS v3 с num_cap=5 (flags | 0x40, без 0x80) оптимален для бинарных BCJ-Planar подпотоков
+    let inner = wrap_filtered_payload(flags | 0x40, esc, work.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 5));
     if inner.len() < n {
         out.push(1u8); // BWT-NS v2
         write_varint(&mut out, inner.len());
@@ -3865,11 +4572,13 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
             if p.len() < n { wrap_block(n, 2, &p) } else { wrap_block(n, 0, data) }
         }
         CompressMode::BwtNs => {
-            // Максимальный режим: пробуем BWT-NS v2 и LZ-DualProb и берём минимум!
+            // Максимальный режим: пробуем BWT-NS v3 (num_cap=3) и LZ-DualProb и берём минимум!
             let (filtered, flags, esc) = apply_bwt_prefilters(data);
             let (bwt, primary) = bwt_encode(&filtered);
-            let mut best_p = wrap_filtered_payload(flags, esc, filtered.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
-            if (flags & 2) != 0 && n <= 262_144 {
+            let mut best_p = wrap_filtered_payload(flags | 0xC0, esc, filtered.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 3));
+            if (flags & 2) != 0
+                && (n <= 262_144 || ((flags & 0x38) == 0 && n <= 20 * 1024 * 1024 && filtered.len() * 100 >= n * 15))
+            {
                 let raw_flags = flags & 5;
                 let base_buf = if (raw_flags & 4) != 0 {
                     let mut b = data.to_vec();
@@ -3883,7 +4592,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                     data.to_vec()
                 };
                 let (bwt0, prim0) = bwt_encode(&base_buf);
-                let p0 = wrap_filtered_payload(raw_flags, 0, base_buf.len(), &encode_bwt_ns_v2_payload(&bwt0, prim0));
+                let p0 = wrap_filtered_payload(raw_flags | 0xC0, 0, base_buf.len(), &encode_bwt_ns_v3_payload(&bwt0, prim0, 3));
                 if p0.len() < best_p.len() {
                     best_p = p0;
                 }
@@ -3981,12 +4690,12 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                     best_owned = Some(p_lzp);
                 }
 
-                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v2 (DualProb RangeCoder + last_after)
+                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3 (Order-2 + mix2 + cap=3)
                 let (filtered, flags, esc) = apply_bwt_prefilters(data);
                 let (bwt, primary) = bwt_encode(&filtered);
-                let mut p_ns = wrap_filtered_payload(flags, esc, filtered.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
+                let mut p_ns = wrap_filtered_payload(flags | 0xC0, esc, filtered.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 3));
 
-                // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS без Pre-LZP (часто бьёт 7-Zip на JSON/XML!)
+                // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP (часто бьёт 7-Zip на JSON/XML!)
                 if (flags & 2) != 0
                     && (flags & 0x38) == 0
                     && (n <= 262_144 || (n <= 20 * 1024 * 1024 && filtered.len() * 100 >= n * 15))
@@ -4004,7 +4713,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                         data.to_vec()
                     };
                     let (bwt0, prim0) = bwt_encode(&base_buf);
-                    let p_ns0 = wrap_filtered_payload(raw_flags, 0, base_buf.len(), &encode_bwt_ns_v2_payload(&bwt0, prim0));
+                    let p_ns0 = wrap_filtered_payload(raw_flags | 0xC0, 0, base_buf.len(), &encode_bwt_ns_v3_payload(&bwt0, prim0, 3));
                     if p_ns0.len() < p_ns.len() {
                         p_ns = p_ns0;
                     }
@@ -6344,4 +7053,47 @@ where
     }
 
     Ok(restored)
+}
+
+#[cfg(test)]
+mod bwt_ns_v3_tests {
+    use super::*;
+
+    #[test]
+    fn test_bwt_ns_v2_and_v3_roundtrip() {
+        let mut sample = Vec::new();
+        for i in 0..400 {
+            sample.extend_from_slice(
+                format!(
+                    "{{\"id\":{},\"name\":\"item_{}\",\"price\":{:.2},\"tags\":[\"alpha\",\"beta\",\"nscomp\"]}}\n",
+                    i,
+                    i % 37,
+                    (i as f64) * 1.25
+                )
+                .as_bytes(),
+            );
+        }
+        let (bwt, primary) = bwt_encode(&sample);
+
+        // 1. Обратная совместимость с legacy BWT-NS v2 (flags = 0x00)
+        let v2_wrapped = wrap_filtered_payload(0, 0, sample.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
+        let mut p2 = 0usize;
+        let dec_v2 = decompress_block_bwt_ns_v2(&v2_wrapped, &mut p2, sample.len()).unwrap();
+        assert_eq!(dec_v2, sample);
+
+        // 2. BWT-NS v3 cap=3 (flags = 0xC0)
+        let v3_c3 = wrap_filtered_payload(0xC0, 0, sample.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 3));
+        let mut p3 = 0usize;
+        let dec_v3_c3 = decompress_block_bwt_ns_v2(&v3_c3, &mut p3, sample.len()).unwrap();
+        assert_eq!(dec_v3_c3, sample);
+
+        // 3. BWT-NS v3 cap=5 (flags = 0x40)
+        let v3_c5 = wrap_filtered_payload(0x40, 0, sample.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 5));
+        let mut p5 = 0usize;
+        let dec_v3_c5 = decompress_block_bwt_ns_v2(&v3_c5, &mut p5, sample.len()).unwrap();
+        assert_eq!(dec_v3_c5, sample);
+
+        // v3 должен сжимать не хуже v2 на структурированном JSON
+        assert!(v3_c3.len() < v2_wrapped.len(), "v3 ({}) should beat v2 ({})", v3_c3.len(), v2_wrapped.len());
+    }
 }

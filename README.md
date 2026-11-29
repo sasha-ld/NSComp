@@ -5,10 +5,11 @@
 A fast, lossless file archiver in pure Rust built around an original forward-looking post-BWT transform **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** (proposed by **A. Ksenofontov, 2026**) paired with a hybrid **`LZ-DualProb`** binary engine.
 
 ## Key Features
-- **Hybrid `NS12` Compression Engine (`v0.19`, 100% backward-compatible with `NS11`):**
-  - **Text / JSON / Code / Office / PDF / PNG / WAV / Float32 / x86-64 & ARM64 Code → `BWT-NS v2` (`mode = 3`, `mode = 5`, `mode = 6`):**
-    - BWT run-collapsing + `pos + 1` skip + `NUM_CAP = 5` + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]` bonus
-    - **`BCJ-Planar` (`mode = 5` x86-64 & `mode = 6` ARM64)**: bijectively extracts x86-64 `rel32` displacements (`E8/E9`, `0F 80..8F Jcc`, `48/4C 8D RIP-LEA`, `FF 15/25`) and **ARM64 `BL`/`B` (26-bit) + `ADRP` (21-bit)** into planar streams, all compressed with `BWT-NS v2` — beats `7-Zip` even on 385 MB x86-64 DLLs!
+- **Hybrid `NS12` Compression Engine (`v0.24`, 100% backward-compatible with `v0.18–v0.23` and `NS11`):**
+  - **Text / JSON / Code / Office / PDF / PNG / WAV / Float32 / x86-64 & ARM64 Code → `BWT-NS v3` (`mode = 3`, `mode = 5`, `mode = 6`):**
+    - BWT run-collapsing + `pos + 1` skip + tuned `NUM_CAP = 3` (text/XML/JSON) / `5` (`BCJ-Planar` binary) + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + **Order-2 Markov `last_after2[prev2, prev]` + Order-1 `last_after[prev]`** priority scoring
+    - Adaptive binary tree `rank_bits[oct][node]` for tail ranks + dual-context `mix2` (`global + per-char`) for `has_run` and `is_num` + 3-bit `r0_hist`/`run_hist`/`num_hist` + character-class `run_digit`/`run_cont`
+    - **`BCJ-Planar` (`mode = 5` x86-64 & `mode = 6` ARM64)**: bijectively extracts x86-64 `rel32` displacements (`E8/E9`, `0F 80..8F Jcc`, `48/4C 8D RIP-LEA`, `FF 15/25`) and **ARM64 `BL`/`B` (26-bit) + `ADRP` (21-bit)** into planar streams, all compressed with `BWT-NS v3` — beats `7-Zip` by **−6.74 MB (−5.50%)** on a 385 MB x86-64 DLL!
     - **`IEEE-754 Float32-Planar` (`v0.19`)**: bijective `rotate_left(1)` (aligning the full 8-bit exponent into 1 byte) + `Planar(4)` for neural weights, 3D meshes & scientific arrays, plus `Byte-Shuffle (stride 2/4/8/16)` + `Pre-BWT LZP(12)`
   - **Executables / Binaries / PDB → `LZ-DualProb` (`mode = 4`):**
     - UTF-8-safe binary block detector (`is_binary_block`, never false-triggers on Russian/CJK UTF-8 text)
@@ -26,23 +27,23 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
   - Streaming chunked solid packing & extraction (bounded RAM even on multi-GB folders/ISOs) with per-file **CRC32** verification and `< 1 ms` TOC seek
   - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
   - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
-- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.23.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
+- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.24.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
 ## Prior Art & Originality
-`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]`.
+`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Order-2/Order-1 Markov `last_after2[prev2, prev]` / `last_after[prev]`.
 
-## Benchmarks (`v0.23.1` vs `7-Zip -mx=9`, `-b 32`)
+## Benchmarks (`v0.24.0` vs `7-Zip -mx=9`, `-b 32`)
 
-Across a 22-file mixed real-world corpus (`3.10 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.23.1`** beats **`7-Zip`** on **19 / 22 files** and saves **`−268.6 MB` (`−14.18%`)** in total archive size (`1 625.4 MB` vs `1 894.0 MB`):
+Across a 22-file mixed real-world corpus (`3.10 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.24.0`** beats **`7-Zip`** on **20 / 22 files** and saves **`−269.1 MB` (`−14.21%`)** in total archive size (`1 624.9 MB` vs `1 894.0 MB`):
 
-| File | Raw | `7-Zip` | **`NSComp v0.22`** | vs `7-Zip` |
+| File | Raw | `7-Zip` | **`NSComp v0.24`** | vs `7-Zip` |
 |---|---:|---:|---:|---:|
 | `11.json` | 33.97 MB | 431 KB | **155 KB** (`NS`) | **−64.11%** *(2.8× smaller)* |
 | `6.docx` *(PNG-heavy)* | 8.53 MB | 8.24 MB | **5.04 MB** (`PNG-2D NS`) | **−38.78%** *(−3.19 MB!)* |
 | `14.xlsx` | 13.87 MB | 630 KB | **437 KB** (`NS`) | **−30.73%** |
 | `21.jpg` *(9250×13225)* | 39.52 MB | 33.48 MB | **24.85 MB** (`NS-JPEG`) | **−25.77%** *(−8.63 MB!)* |
 | `17.exe` | 1 111.4 MB | 1 104.3 MB | **884.6 MB** (`LRM+PRE`) | **−19.90%** *(−219.8 MB)* |
-| `7.json` | 68.53 MB | 9.54 MB | **7.70 MB** (`NS`) | **−19.28%** |
+| `7.json` | 68.53 MB | 9.54 MB | **7.66 MB** (`NS v3`) | **−19.76%** *(−1.89 MB)* |
 | `5.docx` *(WIC PNG+JPG)* | 4.88 MB | 4.52 MB | **3.71 MB** (`NS-Preflate+JPEG`) | **−17.97%** *(−812 KB)* |
 | `9.json` | 38.44 MB | 2.25 MB | **1.85 MB** (`NS`) | **−17.74%** |
 | `10.json` | 33.78 MB | 2.19 MB | **1.81 MB** (`NS`) | **−17.37%** |
@@ -52,9 +53,12 @@ Across a 22-file mixed real-world corpus (`3.10 GB` total: JSON, PDF, DOCX, XLSX
 | `3.pdf` | 31.27 MB | 29.49 MB | **26.28 MB** (`LZ+PRE+JPEG`) | **−10.90%** *(−3.21 MB)* |
 | `20.jpg` *(6533×4355)* | 12.71 MB | 12.58 MB | **11.35 MB** (`NS-JPEG`) | **−9.78%** *(−1.23 MB)* |
 | `16.exe` | 343.8 MB | 343.7 MB | **312.3 MB** (`LRM+PRE`) | **−9.13%** *(−31.4 MB)* |
-| `8.json` | 17.95 MB | 1.54 MB | **1.43 MB** (`NS`) | **−7.54%** |
-| `19.dll` (x86-64) | 385.8 MB | 122.59 MB | **116.19 MB** (`BCJ-Planar NS`) | **−5.22%** *(−6.40 MB!)* |
+| `8.json` | 17.95 MB | 1.54 MB | **1.42 MB** (`NS v3`) | **−7.85%** |
+| `15.xlsx` | 15.81 MB | 843 KB | **791 KB** (`NS v3`) | **−6.14%** *(−51.7 KB!)* |
+| `19.dll` (x86-64) | 385.8 MB | 122.59 MB | **115.84 MB** (`BCJ-Planar NS v3`) | **−5.50%** *(−6.74 MB!)* |
 | `13.xlsx` | 9.32 MB | 2.64 MB | **2.55 MB** (`NS+PRE`) | **−3.39%** |
+| `2.pdf` | 53.78 MB | 49.73 MB | **49.62 MB** (`NS+PRE+JPEG`) | **−0.21%** |
+| `12.json` | 17.65 MB | **1.55 MB** | 1.66 MB (`NS v3`) | +7.25% |
 | `18.dll` (CUDA) | 781.6 MB | **120.39 MB** | 135.89 MB (`LZ`) | +12.87% |
 
 ## Build & Run

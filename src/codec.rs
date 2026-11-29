@@ -4190,8 +4190,8 @@ fn lrm_decode(literals: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u8>, 
 
 // --- Прозрачный preflate-префильтр Deflate / Zlib (.docx, .xlsx, .pptx, .epub, .jar, .apk, .zip, .pdf, .png) ---
 // Работает с ЛЮБЫМ Deflate-кодером (Office, .NET, Java, zlib, 7-Zip, WinRAR, miniz, Pillow) со 100% побайтовой верификацией!
-fn inflate_zlib_bounds(dec: &mut Decompress, src: &[u8], max_out: usize) -> Option<(usize, usize)> {
-    dec.reset(true);
+fn inflate_bounds(dec: &mut Decompress, zlib_header: bool, src: &[u8], max_out: usize) -> Option<(usize, usize)> {
+    dec.reset(zlib_header);
     let mut out_len = 0usize;
     let mut tmp = [0u8; 16_384];
     loop {
@@ -4219,6 +4219,16 @@ fn inflate_zlib_bounds(dec: &mut Decompress, src: &[u8], max_out: usize) -> Opti
     }
 }
 
+fn safe_preflate(slice: &[u8], cfg: &PreflateConfig) -> Option<(preflate_rs::PreflateStreamChunkResult, preflate_rs::PlainText)> {
+    // Защита от возможных внутренних паник preflate-rs на нестандартных/битых Deflate-потоках (напр. внутри ISO/WIM)
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        preflate_whole_deflate_stream(slice, cfg)
+    })) {
+        Ok(Ok(pair)) => Some(pair),
+        _ => None,
+    }
+}
+
 fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
     let n = data.len();
     if n < 512 {
@@ -4235,6 +4245,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
     let mut total_comp = 0usize;
     let mut total_corr = 0usize;
     let mut zlib_dec = Decompress::new(true);
+    let mut raw_dec = Decompress::new(false);
 
     while i + 8 < n {
         if expanded.len() >= max_expanded {
@@ -4251,36 +4262,41 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
             let extra_len = u16::from_le_bytes([data[i + 28], data[i + 29]]) as usize;
             let data_off = i + 30 + name_len + extra_len;
 
-            if (flags & 1) == 0 && method == 8 && data_off + 16 < n {
+            if (flags & 1) == 0 && method == 8 && data_off + 16 < n && (data[data_off] & 0x06) != 0x06 {
                 let slice = if comp_sz_hdr > 0 && data_off + comp_sz_hdr <= n {
                     &data[data_off..data_off + comp_sz_hdr]
                 } else {
                     &data[data_off..]
                 };
                 let budget = (max_expanded - expanded.len()).min(128 * 1024 * 1024);
-                let cfg = PreflateConfig {
-                    max_chain_length: 4096,
-                    plain_text_limit: budget,
-                    verify_compression: true,
-                };
-                if let Ok((res, pt)) = preflate_whole_deflate_stream(slice, &cfg) {
-                    let raw = pt.text();
-                    let consumed = res.compressed_size;
-                    if raw.len() >= 128
-                        && consumed >= 32
-                        && raw.len() > consumed
-                        && res.corrections.len() < consumed / 2
-                    {
-                        let lit_len = data_off - lit_start;
-                        expanded.extend_from_slice(&data[lit_start..data_off]);
-                        expanded.extend_from_slice(raw);
-                        total_raw += raw.len();
-                        total_comp += consumed;
-                        total_corr += res.corrections.len();
-                        records.push((lit_len, res.corrections, raw.len(), consumed));
-                        lit_start = data_off + consumed;
-                        i = lit_start;
-                        continue;
+                // Быстрая предпроверка валидности Deflate без тяжёлых аллокаций preflate-rs
+                if let Some((raw_sz, infl_consumed)) = inflate_bounds(&mut raw_dec, false, slice, budget) {
+                    if raw_sz >= 128 && infl_consumed >= 32 && raw_sz > infl_consumed {
+                        let cfg = PreflateConfig {
+                            max_chain_length: 4096,
+                            plain_text_limit: budget,
+                            verify_compression: true,
+                        };
+                        if let Some((res, pt)) = safe_preflate(&data[data_off..data_off + infl_consumed], &cfg) {
+                            let raw = pt.text();
+                            let consumed = res.compressed_size;
+                            if consumed == infl_consumed
+                                && raw.len() >= 128
+                                && raw.len() > consumed
+                                && res.corrections.len() < consumed / 2
+                            {
+                                let lit_len = data_off - lit_start;
+                                expanded.extend_from_slice(&data[lit_start..data_off]);
+                                expanded.extend_from_slice(raw);
+                                total_raw += raw.len();
+                                total_comp += consumed;
+                                total_corr += res.corrections.len();
+                                records.push((lit_len, res.corrections, raw.len(), consumed));
+                                lit_start = data_off + consumed;
+                                i = lit_start;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -4295,7 +4311,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
             && (data[i + 2] & 0x06) != 0x06
         {
             let budget = (max_expanded - expanded.len()).min(128 * 1024 * 1024);
-            if let Some((raw_sz, consumed)) = inflate_zlib_bounds(&mut zlib_dec, &data[i..], budget) {
+            if let Some((raw_sz, consumed)) = inflate_bounds(&mut zlib_dec, true, &data[i..], budget) {
                 if raw_sz >= 128 && consumed >= 38 && raw_sz > consumed {
                     let deflate_off = i + 2;
                     let deflate_len = consumed - 6; // 2Б zlib-заголовок + 4Б Adler32 остаются в литералах!
@@ -4304,7 +4320,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                         plain_text_limit: budget,
                         verify_compression: true,
                     };
-                    if let Ok((res, pt)) = preflate_whole_deflate_stream(&data[deflate_off..deflate_off + deflate_len], &cfg) {
+                    if let Some((res, pt)) = safe_preflate(&data[deflate_off..deflate_off + deflate_len], &cfg) {
                         let raw = pt.text();
                         if res.compressed_size == deflate_len && res.corrections.len() < deflate_len / 2 {
                             let lit_len = deflate_off - lit_start;

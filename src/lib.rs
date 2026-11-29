@@ -609,4 +609,44 @@ mod tests {
         assert_eq!(bytes_ok, fs::metadata(&f1).unwrap().len() + fs::metadata(&f2).unwrap().len());
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn archive_rejects_self_overwrite_and_duplicate_names() {
+        let tmp = std::env::temp_dir().join("nscomp_v26_safety_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("left")).unwrap();
+        fs::create_dir_all(tmp.join("right")).unwrap();
+
+        let f_left = tmp.join("left").join("report.txt");
+        let f_right = tmp.join("right").join("report.txt");
+        fs::write(&f_left, b"important left data").unwrap();
+        fs::write(&f_right, b"important right data").unwrap();
+
+        // 1. Запрет перезаписи исходника поверх самого себя
+        let res_self = create_nsc_archive(
+            &[f_left.clone()],
+            &f_left,
+            CompressMode::Auto,
+            1_048_576,
+            None,
+            |_, _, _, _| {},
+        );
+        assert!(res_self.is_err(), "self-overwrite must be rejected");
+        assert_eq!(fs::read(&f_left).unwrap(), b"important left data");
+
+        // 2. Запрет коллизии одноимённых файлов в корне архива
+        let arc_dup = tmp.join("dup.nsc");
+        let res_dup = create_nsc_archive(
+            &[f_left.clone(), f_right.clone()],
+            &arc_dup,
+            CompressMode::Auto,
+            1_048_576,
+            None,
+            |_, _, _, _| {},
+        );
+        assert!(res_dup.is_err(), "duplicate archive entry names must be rejected");
+        assert!(!arc_dup.exists(), "output archive must not be created on name collision");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

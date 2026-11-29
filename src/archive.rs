@@ -180,6 +180,30 @@ fn file_mtime(meta: &fs::Metadata) -> u64 {
 /// Потоково упаковывает произвольный список файлов и папок в solid-архив `.nsc` (формат NSCA Chunked + NS12).
 /// Пиковое потребление ОЗУ ограничено размером solid-чанка (~128 МБ), даже для многогигабайтных папок.
 /// Если передан `password`, шифрует каждый чанк и оглавление (имена файлов скрыты!) с помощью ChaCha20-Poly1305.
+fn canonical_compare_key(p: &Path) -> String {
+    let abs = if p.exists() {
+        fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    } else if let Some(fname) = p.file_name() {
+        let parent = p.parent().filter(|par| !par.as_os_str().is_empty());
+        let base = match parent {
+            Some(par) => fs::canonicalize(par).unwrap_or_else(|_| {
+                std::env::current_dir().map(|c| c.join(par)).unwrap_or_else(|_| par.to_path_buf())
+            }),
+            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        base.join(fname)
+    } else {
+        p.to_path_buf()
+    };
+    let s = abs.to_string_lossy().replace('\\', "/");
+    let trimmed = s.strip_prefix("//?/").unwrap_or(&s);
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn create_nsc_archive<F>(
     inputs: &[PathBuf],
     output_path: &Path,
@@ -195,6 +219,9 @@ where
         return Err("Не выбраны файлы или папки для архивации".into());
     }
 
+    let out_key = canonical_compare_key(output_path);
+    let mut seen_rel: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut files_count = 0usize;
     let mut dirs_count = 0usize;
@@ -205,19 +232,53 @@ where
         if !inp.exists() {
             return Err(format!("Путь не найден: {}", inp.display()));
         }
+        if canonical_compare_key(inp) == out_key {
+            return Err(format!(
+                "Выходной архив совпадает с исходным путём: {}",
+                output_path.display()
+            ));
+        }
         let base_name = inp
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".into());
 
         if inp.is_file() {
+            let rel_key = if cfg!(windows) {
+                base_name.to_ascii_lowercase()
+            } else {
+                base_name.clone()
+            };
+            if !seen_rel.insert(rel_key) {
+                return Err(format!(
+                    "Конфликт имён в архиве: '{}' встречается более одного раза",
+                    base_name
+                ));
+            }
             let meta = fs::metadata(inp).map_err(|e| format!("Ошибка метаданных: {}", e))?;
             collected.push((base_name, inp.clone(), false, file_mtime(&meta), meta.len()));
         } else if inp.is_dir() {
+            let dir_key = if cfg!(windows) {
+                base_name.to_ascii_lowercase()
+            } else {
+                base_name.clone()
+            };
+            if !seen_rel.insert(dir_key) {
+                return Err(format!(
+                    "Конфликт имён в архиве: папка '{}' встречается более одного раза",
+                    base_name
+                ));
+            }
             let meta = fs::metadata(inp).map_err(|e| format!("Ошибка метаданных: {}", e))?;
             collected.push((base_name.clone(), inp.clone(), true, file_mtime(&meta), 0));
             for entry in WalkDir::new(inp).min_depth(1) {
                 let entry = entry.map_err(|e| format!("Ошибка обхода папки: {}", e))?;
+                if canonical_compare_key(entry.path()) == out_key {
+                    return Err(format!(
+                        "Выходной архив совпадает с исходным файлом внутри папки: {}",
+                        output_path.display()
+                    ));
+                }
                 let rel = entry
                     .path()
                     .strip_prefix(inp)
@@ -227,6 +288,17 @@ where
                     base_name,
                     rel.to_string_lossy().replace('\\', "/")
                 );
+                let rel_key = if cfg!(windows) {
+                    rel_str.to_ascii_lowercase()
+                } else {
+                    rel_str.clone()
+                };
+                if !seen_rel.insert(rel_key) {
+                    return Err(format!(
+                        "Конфликт имён в архиве: '{}' встречается более одного раза",
+                        rel_str
+                    ));
+                }
                 let m = entry.metadata().map_err(|e| e.to_string())?;
                 let is_d = entry.file_type().is_dir();
                 collected.push((
@@ -299,7 +371,7 @@ where
     writer.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?; // placeholder toc_offset
     writer.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?; // placeholder chunk_count
 
-    let solid_chunk_target: usize = (block_size.saturating_mul(16)).clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
+    let solid_chunk_target: usize = (block_size.saturating_mul(32)).clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
     let mut solid_buf: Vec<u8> = Vec::with_capacity(solid_chunk_target.min(total_bytes_usize.max(4096)));
     let mut read_buf = vec![0u8; STREAM_BUF_SIZE];
     let mut chunk_count = 0u32;

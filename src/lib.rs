@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod codec;
 pub mod ns_deflate;
+pub mod ns_jpeg;
 
 #[cfg(test)]
 mod tests {

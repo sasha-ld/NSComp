@@ -4902,6 +4902,12 @@ enum PrecompRec {
         channels: u8,
         data_len: usize,
     },
+    JpegScan {
+        lit_len: usize,
+        hdr_len: usize,
+        payload: Vec<u8>,
+        orig_scan_len: usize,
+    },
 }
 
 fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) -> Vec<usize> {
@@ -4973,6 +4979,16 @@ fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) 
                 }
             }
             i += 8;
+            continue;
+        }
+
+        if b0 == 0xFF && i + 16 < n && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
+            if let Some(info) = crate::ns_jpeg::parse_baseline_jpeg(data, i) {
+                hits.push(i);
+                i = info.jpeg_end;
+                continue;
+            }
+            i += 2;
             continue;
         }
 
@@ -5081,6 +5097,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
     let mut total_comp = 0usize;
     let mut total_corr = 0usize;
     let mut has_wav = false;
+    let mut has_jpeg = false;
     let mut zlib_dec = Decompress::new(true);
     let mut raw_dec = Decompress::new(false);
     let mut tmp = [0u8; 16_384];
@@ -5214,6 +5231,33 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
             continue;
         }
 
+        // 0c. Baseline SOF0 JPEG (FF D8 FF): Huffman -> 2D-контекстный DualProb Range Coder (-18%..-25%!)
+        if b0 == 0xFF && i + 16 < n && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
+            if let Some(info) = crate::ns_jpeg::parse_baseline_jpeg(data, i) {
+                let orig_scan = &data[info.scan_start..info.scan_end];
+                if let Some(payload) = crate::ns_jpeg::compress_jpeg_scan(&info, orig_scan) {
+                    if expanded.capacity() == 0 {
+                        expanded.reserve(n.min(4 * 1024 * 1024));
+                    }
+                    let lit_len = info.scan_start - lit_start;
+                    let hdr_len = info.scan_start - i;
+                    expanded.extend_from_slice(&data[lit_start..info.scan_start]);
+                    has_jpeg = true;
+                    total_corr += payload.len();
+                    records.push(PrecompRec::JpegScan {
+                        lit_len,
+                        hdr_len,
+                        payload,
+                        orig_scan_len: orig_scan.len(),
+                    });
+                    lit_start = info.scan_end;
+                    cur_min_i = info.jpeg_end;
+                    continue;
+                }
+            }
+            continue;
+        }
+
         // 0b. WAV PCM-16 (RIFF/WAVE): Stereo Mid/Side + 2nd-order Δ² + ZigZag + Hi/Lo Planar -> BWT-NS v2
         if b0 == 0x52 && i + 44 <= n && &data[i..i + 4] == b"RIFF" && &data[i + 8..i + 12] == b"WAVE" {
             if let Some((data_off, usable, channels)) = parse_wav_pcm16(data, i) {
@@ -5334,7 +5378,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
         }
     }
 
-    if records.is_empty() || (!has_wav && (total_raw < 1024 || total_raw <= total_comp + total_corr)) {
+    if records.is_empty() || (!has_wav && !has_jpeg && (total_raw < 1024 || total_raw <= total_comp + total_corr)) {
         return None;
     }
 
@@ -5392,6 +5436,14 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 write_varint(&mut meta, *lit_len);
                 meta.push(*channels);
                 write_varint(&mut meta, *data_len);
+            }
+            PrecompRec::JpegScan { lit_len, hdr_len, payload, orig_scan_len } => {
+                meta.push(7u8);
+                write_varint(&mut meta, *lit_len);
+                write_varint(&mut meta, *hdr_len);
+                write_varint(&mut meta, payload.len());
+                meta.extend_from_slice(payload);
+                write_varint(&mut meta, *orig_scan_len);
             }
         }
     }
@@ -5560,6 +5612,36 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             epos += data_len;
             let decoded = wav_pcm16_decode(enc_slice, channels)?;
             out.extend_from_slice(&decoded);
+        } else if kind == 7 {
+            let lit_len = read_varint(meta, &mut mpos)?;
+            let hdr_len = read_varint(meta, &mut mpos)?;
+            let payload_len = read_varint(meta, &mut mpos)?;
+            if mpos + payload_len > meta.len() {
+                return Err("Повреждённый поток NS-JPEG".into());
+            }
+            let payload = &meta[mpos..mpos + payload_len];
+            mpos += payload_len;
+            let expected_scan_len = read_varint(meta, &mut mpos)?;
+
+            if epos + lit_len > expanded.len() {
+                return Err("Неожиданный конец литералов NS-JPEG".into());
+            }
+            out.extend_from_slice(&expanded[epos..epos + lit_len]);
+            epos += lit_len;
+            if hdr_len > out.len() {
+                return Err("Некорректная длина заголовка NS-JPEG".into());
+            }
+            let hdr_slice = &out[out.len() - hdr_len..];
+            let info = crate::ns_jpeg::parse_baseline_jpeg_header_only(hdr_slice)?;
+            let scan = crate::ns_jpeg::decompress_jpeg_scan(&info, payload)?;
+            if scan.len() != expected_scan_len {
+                return Err(format!(
+                    "Ошибка длины восстановления NS-JPEG: {} != {}",
+                    scan.len(),
+                    expected_scan_len
+                ));
+            }
+            out.extend_from_slice(&scan);
         } else {
             return Err(format!("Неизвестный тип записи Precomp: {}", kind));
         }

@@ -15,8 +15,9 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
     - Extended bijective x86-64 filter (`E8/E9` + `0F 80..8F Jcc` + `48/4C 8D RIP-LEA` + `FF 15/25`)
     - 4-slot repeat distance cache (`rep0..rep3` + 1-byte `rep0_short`), `pos & 3` alignment contexts, `match_byte` literal tree, `hash3 + hash4` chains with adaptive depth, `align_probs` LSB-first distance bits, and 1-step lazy matching
   - **Shared 64-bit Adaptive Binary Range Coder (`DualProb`)** (`>> 4` fast + `>> 7` slow, 0 bytes of frequency tables)
-  - **Transparent `Deflate / Zlib / Multi-Chunk PNG / WAV PCM-16` Precomp (`v0.15`–`v0.19`, `preflate-rs`):**
+  - **Transparent `Deflate / Zlib / Multi-Chunk PNG / WAV PCM-16` Precomp (`v0.15`–`v0.20`, `preflate-rs` + universal `NS-Preflate`):**
     - Automatically unpacks `Deflate` (`PK\x03\x04`: `.docx`, `.xlsx`, `.pptx`, `.epub`, `.jar`, `.apk`, `.zip`), `Zlib` (`78 01/5E/9C/DA`: `.pdf`, `zlib`), **multi-chunk `PNG` (`\x89PNG`)**, and **`WAV PCM-16` (`RIFF/WAVE`)** streams into the solid `LRM + BWT-NS` pipeline with **100% bit-for-bit verified reconstruction**
+    - **Universal Bit-Exact `NS-Preflate` (`v0.20`, `src/ns_deflate.rs`)**: pure-Rust RFC-1951 dissector + `DualProb` LZ77 predictor fallback for streams unsupported by `preflate-rs` (Windows WIC, `zlib-ng min_len=3`, `libdeflate`, `zopfli`, `oxipng`) — unlocks all 7 WIC PNGs inside `5.docx` (`4.88 MB → 3.72 MB`, **−23.9%**)
     - **Bijective 2D PNG Image Transform (`v0.18`)**: stitches multi-`IDAT` chunks, removes PNG scanline filters (preserving exact filter bytes), applies lossless `SubtractGreen (u8) + Planar + 2D MED` into `BWT-NS v2` (**−38%..−47%** beyond PNG / `7-Zip`!)
     - **Bijective WAV PCM-16 Audio Transform (`v0.19`)**: exact `RIFF/WAVE` chunk parsing + Stereo Mid/Side + 2nd-order `Δ²` predictor + ZigZag + `Hi/Lo` planar into `BWT-NS v2`
     - Multi-threaded candidate scanner + SWAR 8-byte/cycle **Long-Range Matcher (`LRM`)** + lock-free `AtomicUsize` **work-stealing** + pipelined background chunk writer
@@ -24,7 +25,7 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
   - Streaming chunked solid packing & extraction (bounded RAM even on multi-GB folders/ISOs) with per-file **CRC32** verification and `< 1 ms` TOC seek
   - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
   - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
-- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.19.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
+- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.20.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
 ## Prior Art & Originality
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]`.

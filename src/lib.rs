@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod codec;
+pub mod ns_deflate;
 
 #[cfg(test)]
 mod tests {
@@ -455,5 +456,36 @@ mod tests {
         );
         let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
         assert_eq!(dec, raw, "ARM64 BCJ-Planar must restore 100% bit-for-bit!");
+    }
+
+    #[test]
+    fn ns_deflate_universal_roundtrip() {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut payload = Vec::with_capacity(65_536);
+        for i in 0..2048usize {
+            payload.extend_from_slice(
+                format!("row={:04};val={};msg=universal_deflate_test_stream\n", i, (i * 37) % 1000).as_bytes(),
+            );
+        }
+        for level in [1u32, 6, 9] {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(level));
+            enc.write_all(&payload).unwrap();
+            let defl = enc.finish().unwrap();
+            let (raw, corr) = crate::ns_deflate::preflate_universal_res(&defl, 16 * 1024 * 1024)
+                .unwrap_or_else(|e| panic!("ns_deflate::preflate_universal failed at level {}: {}", level, e));
+            assert_eq!(raw, payload);
+            assert!(
+                corr.len() < defl.len() * 35 / 100,
+                "expected compact NS-Preflate corr at level {}: defl={}, corr={}",
+                level,
+                defl.len(),
+                corr.len()
+            );
+            let rebuilt = crate::ns_deflate::reconstruct_universal(&raw, &corr).unwrap();
+            assert_eq!(rebuilt, defl, "NS-Preflate must restore 100% bit-for-bit at level {}!", level);
+        }
     }
 }

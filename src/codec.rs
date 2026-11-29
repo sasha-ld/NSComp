@@ -4561,6 +4561,25 @@ fn safe_preflate(slice: &[u8], cfg: &PreflateConfig) -> Option<(preflate_rs::Pre
     }
 }
 
+/// Пробует сначала быстрый preflate-rs, а если он вернул None (Windows WIC, zlib-ng min_len=3, zopfli, libdeflate),
+/// переключается на собственный универсальный бит-точный NS-Preflate (`is_universal = true`).
+fn preflate_any(slice: &[u8], cfg: &PreflateConfig) -> Option<(Vec<u8>, Vec<u8>, bool)> {
+    if let Some((res, pt)) = safe_preflate(slice, cfg) {
+        let raw = pt.text();
+        if res.compressed_size == slice.len()
+            && raw.len() >= 128
+            && raw.len() > slice.len()
+            && res.corrections.len() < slice.len() / 2
+        {
+            return Some((raw.to_vec(), res.corrections, false));
+        }
+    }
+    if let Some((raw, corr)) = crate::ns_deflate::preflate_universal(slice, cfg.plain_text_limit) {
+        return Some((raw, corr, true));
+    }
+    None
+}
+
 // --- Биективный префильтр пикселей PNG: Unfilter -> SubtractGreen (u8) -> Planar -> 2D MED ---
 #[inline]
 fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
@@ -4865,6 +4884,7 @@ enum PrecompRec {
         corr: Vec<u8>,
         raw_len: usize,
         comp_len: usize,
+        universal: bool,
     },
     PngIdat {
         lit_len: usize,
@@ -4875,6 +4895,7 @@ enum PrecompRec {
         raw_len: usize,
         comp_len: usize,
         pixel_meta: Option<(u32, u32, u8)>, // (width, height, color_type) если применён SubtractGreen+Planar+MED
+        universal: bool,
     },
     WavPcm {
         lit_len: usize,
@@ -5140,53 +5161,51 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                                 plain_text_limit: budget,
                                 verify_compression: true,
                             };
-                            if let Some((res, pt)) = safe_preflate(&idat_concat[2..2 + deflate_len], &cfg) {
-                                let raw = pt.text();
-                                if res.compressed_size == deflate_len && res.corrections.len() < deflate_len / 2 {
-                                    let istart = idat_start.unwrap();
-                                    let zlib_hdr = [idat_concat[0], idat_concat[1]];
-                                    let adler32: [u8; 4] = idat_concat[consumed - 4..consumed].try_into().unwrap();
+                            if let Some((raw, corr, universal)) = preflate_any(&idat_concat[2..2 + deflate_len], &cfg) {
+                                let istart = idat_start.unwrap();
+                                let zlib_hdr = [idat_concat[0], idat_concat[1]];
+                                let adler32: [u8; 4] = idat_concat[consumed - 4..consumed].try_into().unwrap();
 
-                                    let (payload_bytes, pixel_meta) = if compression == 0
-                                        && filter_method == 0
-                                        && bit_depth == 8
-                                        && interlace == 0
-                                        && png_bpp(color_type) > 0
-                                    {
-                                        if let Some(enc_px) = png_pixels_encode(raw, width as usize, height as usize, color_type) {
-                                            (enc_px, Some((width, height, color_type)))
-                                        } else {
-                                            (raw.to_vec(), None)
-                                        }
+                                let (payload_bytes, pixel_meta) = if compression == 0
+                                    && filter_method == 0
+                                    && bit_depth == 8
+                                    && interlace == 0
+                                    && png_bpp(color_type) > 0
+                                {
+                                    if let Some(enc_px) = png_pixels_encode(&raw, width as usize, height as usize, color_type) {
+                                        (enc_px, Some((width, height, color_type)))
                                     } else {
-                                        (raw.to_vec(), None)
-                                    };
-
-                                    if expanded.capacity() == 0 {
-                                        expanded.reserve(n);
+                                        (raw, None)
                                     }
-                                    let lit_len = istart - lit_start;
-                                    expanded.extend_from_slice(&data[lit_start..istart]);
-                                    let exp_s = expanded.len();
-                                    expanded.extend_from_slice(&payload_bytes);
-                                    exp_ranges.push((exp_s, expanded.len()));
-                                    total_raw += payload_bytes.len();
-                                    total_comp += deflate_len;
-                                    total_corr += res.corrections.len();
-                                    records.push(PrecompRec::PngIdat {
-                                        lit_len,
-                                        zlib_hdr,
-                                        adler32,
-                                        idat_lens,
-                                        corr: res.corrections,
-                                        raw_len: payload_bytes.len(),
-                                        comp_len: deflate_len,
-                                        pixel_meta,
-                                    });
-                                    lit_start = idat_end;
-                                    cur_min_i = idat_end;
-                                    continue;
+                                } else {
+                                    (raw, None)
+                                };
+
+                                if expanded.capacity() == 0 {
+                                    expanded.reserve(n);
                                 }
+                                let lit_len = istart - lit_start;
+                                expanded.extend_from_slice(&data[lit_start..istart]);
+                                let exp_s = expanded.len();
+                                expanded.extend_from_slice(&payload_bytes);
+                                exp_ranges.push((exp_s, expanded.len()));
+                                total_raw += payload_bytes.len();
+                                total_comp += deflate_len;
+                                total_corr += corr.len();
+                                records.push(PrecompRec::PngIdat {
+                                    lit_len,
+                                    zlib_hdr,
+                                    adler32,
+                                    idat_lens,
+                                    corr,
+                                    raw_len: payload_bytes.len(),
+                                    comp_len: deflate_len,
+                                    pixel_meta,
+                                    universal,
+                                });
+                                lit_start = idat_end;
+                                cur_min_i = idat_end;
+                                continue;
                             }
                         }
                     }
@@ -5243,35 +5262,28 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                             plain_text_limit: budget,
                             verify_compression: true,
                         };
-                        if let Some((res, pt)) = safe_preflate(&data[data_off..data_off + infl_consumed], &cfg) {
-                            let raw = pt.text();
-                            let consumed = res.compressed_size;
-                            if consumed == infl_consumed
-                                && raw.len() >= 128
-                                && raw.len() > consumed
-                                && res.corrections.len() < consumed / 2
-                            {
-                                if expanded.capacity() == 0 {
-                                    expanded.reserve(n);
-                                }
-                                let lit_len = data_off - lit_start;
-                                expanded.extend_from_slice(&data[lit_start..data_off]);
-                                let exp_s = expanded.len();
-                                expanded.extend_from_slice(raw);
-                                exp_ranges.push((exp_s, expanded.len()));
-                                total_raw += raw.len();
-                                total_comp += consumed;
-                                total_corr += res.corrections.len();
-                                records.push(PrecompRec::Deflate {
-                                    lit_len,
-                                    corr: res.corrections,
-                                    raw_len: raw.len(),
-                                    comp_len: consumed,
-                                });
-                                lit_start = data_off + consumed;
-                                cur_min_i = lit_start;
-                                continue;
+                        if let Some((raw, corr, universal)) = preflate_any(&data[data_off..data_off + infl_consumed], &cfg) {
+                            if expanded.capacity() == 0 {
+                                expanded.reserve(n);
                             }
+                            let lit_len = data_off - lit_start;
+                            expanded.extend_from_slice(&data[lit_start..data_off]);
+                            let exp_s = expanded.len();
+                            expanded.extend_from_slice(&raw);
+                            exp_ranges.push((exp_s, expanded.len()));
+                            total_raw += raw.len();
+                            total_comp += infl_consumed;
+                            total_corr += corr.len();
+                            records.push(PrecompRec::Deflate {
+                                lit_len,
+                                corr,
+                                raw_len: raw.len(),
+                                comp_len: infl_consumed,
+                                universal,
+                            });
+                            lit_start = data_off + infl_consumed;
+                            cur_min_i = lit_start;
+                            continue;
                         }
                     }
                 }
@@ -5294,30 +5306,28 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                         plain_text_limit: budget,
                         verify_compression: true,
                     };
-                    if let Some((res, pt)) = safe_preflate(&data[deflate_off..deflate_off + deflate_len], &cfg) {
-                        let raw = pt.text();
-                        if res.compressed_size == deflate_len && res.corrections.len() < deflate_len / 2 {
-                            if expanded.capacity() == 0 {
-                                expanded.reserve(n);
-                            }
-                            let lit_len = deflate_off - lit_start;
-                            expanded.extend_from_slice(&data[lit_start..deflate_off]);
-                            let exp_s = expanded.len();
-                            expanded.extend_from_slice(raw);
-                            exp_ranges.push((exp_s, expanded.len()));
-                            total_raw += raw.len();
-                            total_comp += deflate_len;
-                            total_corr += res.corrections.len();
-                            records.push(PrecompRec::Deflate {
-                                lit_len,
-                                corr: res.corrections,
-                                raw_len: raw.len(),
-                                comp_len: deflate_len,
-                            });
-                            lit_start = deflate_off + deflate_len;
-                            cur_min_i = lit_start + 4;
-                            continue;
+                    if let Some((raw, corr, universal)) = preflate_any(&data[deflate_off..deflate_off + deflate_len], &cfg) {
+                        if expanded.capacity() == 0 {
+                            expanded.reserve(n);
                         }
+                        let lit_len = deflate_off - lit_start;
+                        expanded.extend_from_slice(&data[lit_start..deflate_off]);
+                        let exp_s = expanded.len();
+                        expanded.extend_from_slice(&raw);
+                        exp_ranges.push((exp_s, expanded.len()));
+                        total_raw += raw.len();
+                        total_comp += deflate_len;
+                        total_corr += corr.len();
+                        records.push(PrecompRec::Deflate {
+                            lit_len,
+                            corr,
+                            raw_len: raw.len(),
+                            comp_len: deflate_len,
+                            universal,
+                        });
+                        lit_start = deflate_off + deflate_len;
+                        cur_min_i = lit_start + 4;
+                        continue;
                     }
                 }
             }
@@ -5334,8 +5344,8 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
     write_varint(&mut meta, records.len());
     for rec in &records {
         match rec {
-            PrecompRec::Deflate { lit_len, corr, raw_len, comp_len } => {
-                meta.push(0u8);
+            PrecompRec::Deflate { lit_len, corr, raw_len, comp_len, universal } => {
+                meta.push(if *universal { 4u8 } else { 0u8 });
                 write_varint(&mut meta, *lit_len);
                 write_varint(&mut meta, corr.len());
                 meta.extend_from_slice(corr);
@@ -5351,8 +5361,15 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 raw_len,
                 comp_len,
                 pixel_meta,
+                universal,
             } => {
-                meta.push(if pixel_meta.is_some() { 2u8 } else { 1u8 });
+                let kind = match (*universal, pixel_meta.is_some()) {
+                    (false, false) => 1u8,
+                    (false, true) => 2u8,
+                    (true, false) => 5u8,
+                    (true, true) => 6u8,
+                };
+                meta.push(kind);
                 write_varint(&mut meta, *lit_len);
                 meta.extend_from_slice(zlib_hdr);
                 meta.extend_from_slice(adler32);
@@ -5395,7 +5412,7 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
         let kind = meta[mpos];
         mpos += 1;
 
-        if kind == 0 {
+        if kind == 0 || kind == 4 {
             let lit_len = read_varint(meta, &mut mpos)?;
             let corr_len = read_varint(meta, &mut mpos)?;
             if mpos + corr_len > meta.len() {
@@ -5415,8 +5432,12 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             let raw_slice = &expanded[epos..epos + raw_len];
             epos += raw_len;
 
-            let re = recreate_whole_deflate_stream(raw_slice, corr)
-                .map_err(|e| format!("Ошибка восстановления Deflate (Preflate): {:?}", e))?;
+            let re = if kind == 4 {
+                crate::ns_deflate::reconstruct_universal(raw_slice, corr)?
+            } else {
+                recreate_whole_deflate_stream(raw_slice, corr)
+                    .map_err(|e| format!("Ошибка восстановления Deflate (Preflate): {:?}", e))?
+            };
             if re.len() != expected_comp_len {
                 return Err(format!(
                     "Ошибка длины восстановления Deflate: {} != {}",
@@ -5425,7 +5446,7 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
                 ));
             }
             out.extend_from_slice(&re);
-        } else if kind == 1 || kind == 2 {
+        } else if kind == 1 || kind == 2 || kind == 5 || kind == 6 {
             let lit_len = read_varint(meta, &mut mpos)?;
             if mpos + 6 > meta.len() {
                 return Err("Повреждённый заголовок PNG Precomp".into());
@@ -5448,7 +5469,7 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
                 idat_lens.push(cl);
             }
 
-            let pixel_meta = if kind == 2 {
+            let pixel_meta = if kind == 2 || kind == 6 {
                 let w = read_varint(meta, &mut mpos)?;
                 let h = read_varint(meta, &mut mpos)?;
                 if mpos >= meta.len() {
@@ -5489,8 +5510,12 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
                 None => exp_slice,
             };
 
-            let re = recreate_whole_deflate_stream(raw_slice, corr)
-                .map_err(|e| format!("Ошибка восстановления PNG Deflate: {:?}", e))?;
+            let re = if kind == 5 || kind == 6 {
+                crate::ns_deflate::reconstruct_universal(raw_slice, corr)?
+            } else {
+                recreate_whole_deflate_stream(raw_slice, corr)
+                    .map_err(|e| format!("Ошибка восстановления PNG Deflate: {:?}", e))?
+            };
             if re.len() != expected_comp_len {
                 return Err(format!(
                     "Ошибка длины PNG Deflate: {} != {}",

@@ -1300,6 +1300,9 @@ pub fn decompress_jpeg_scan(info: &JpegHeaderInfo, payload: &[u8]) -> Result<Vec
     let eof_pnb = payload[p];
     let eof_pbits = payload[p + 1];
     p += 2;
+    if eof_pnb > 7 {
+        return Err("Некорректный eof_pnb NS-JPEG".into());
+    }
     let rst_cnt = read_varint(payload, &mut p)?;
     if p >= payload.len() {
         return Err("Повреждённый флаг RST NS-JPEG".into());
@@ -1317,6 +1320,9 @@ pub fn decompress_jpeg_scan(info: &JpegHeaderInfo, payload: &[u8]) -> Result<Vec
         for _ in 0..rst_cnt {
             let pnb = payload[p];
             p += 1;
+            if pnb > 7 {
+                return Err("Некорректный RST pnb NS-JPEG".into());
+            }
             let pbits = if pnb == 0 { 0 } else { (1u8 << pnb) - 1 };
             rst_pads.push((pnb, pbits, 0u8));
         }
@@ -2106,16 +2112,17 @@ fn encode_prog_scan(
                         let abs_cur = blk[k].unsigned_abs() >> scan.al;
                         if abs_cur == 0 {
                             zrun += 1;
-                        } else if abs_cur == 1 {
-                            flush_eob(&mut bw_out, &mut eobrun, &mut ref_bits)?;
-                            while zrun >= 16 {
+                            if zrun == 16 {
+                                flush_eob(&mut bw_out, &mut eobrun, &mut ref_bits)?;
                                 ac_tbl.encode(&mut bw_out, 0xF0)?;
                                 for &b in &blk_ref {
                                     bw_out.write_bits(b as u32, 1);
                                 }
                                 blk_ref.clear();
-                                zrun -= 16;
+                                zrun = 0;
                             }
+                        } else if abs_cur == 1 {
+                            flush_eob(&mut bw_out, &mut eobrun, &mut ref_bits)?;
                             ac_tbl.encode(&mut bw_out, (zrun << 4) | 1)?;
                             bw_out.write_bits(if blk[k] > 0 { 1 } else { 0 }, 1);
                             for &b in &blk_ref {
@@ -2462,6 +2469,9 @@ pub fn decompress_prog_jpeg(first_hdr: &[u8], payload: &[u8]) -> Result<Vec<u8>,
         let epnb = payload[p];
         let epbits = payload[p + 1];
         p += 2;
+        if epnb > 7 {
+            return Err("Некорректный epnb SOF2".into());
+        }
         let rst_cnt = read_varint(payload, &mut p)?;
         if rst_cnt > payload.len() || p >= payload.len() {
             return Err("Некорректный RST SOF2".into());

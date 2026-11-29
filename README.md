@@ -31,9 +31,9 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
 ## Prior Art & Originality
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]`.
 
-## Benchmarks (`v0.22.0` vs `7-Zip -mx=9`, `-b 32`)
+## Benchmarks (`v0.23.1` vs `7-Zip -mx=9`, `-b 32`)
 
-Across a 22-file mixed real-world corpus (`3.10 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.22.0`** beats **`7-Zip`** on **18 / 22 files** and saves **`−268.2 MB` (`−14.16%`)** in total archive size (`1 625.8 MB` vs `1 894.0 MB`):
+Across a 22-file mixed real-world corpus (`3.10 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.23.1`** beats **`7-Zip`** on **19 / 22 files** and saves **`−268.6 MB` (`−14.18%`)** in total archive size (`1 625.4 MB` vs `1 894.0 MB`):
 
 | File | Raw | `7-Zip` | **`NSComp v0.22`** | vs `7-Zip` |
 |---|---:|---:|---:|---:|

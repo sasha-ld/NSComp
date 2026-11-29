@@ -6123,9 +6123,14 @@ where
     let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
 
+    let is_pdf_stream = input.len() >= 8
+        && input[..input.len().min(1024)].windows(5).any(|w| w == b"%PDF-");
     let has_precomp_global = precomp_meta.is_some();
     let lrm_active = lrm_owned.is_some();
     let block_has_precomp = |idx: usize, len: usize| -> bool {
+        if is_pdf_stream {
+            return true;
+        }
         if !has_precomp_global {
             return false;
         }

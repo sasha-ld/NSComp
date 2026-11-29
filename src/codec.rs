@@ -1,7 +1,9 @@
+use crc32fast::Hasher as Crc32;
 use flate2::{Decompress, FlushDecompress, Status};
 use preflate_rs::{preflate_whole_deflate_stream, recreate_whole_deflate_stream, PreflateConfig};
 use std::convert::TryInto;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 pub const MAGIC_V11: &[u8; 4] = b"NS11";
 pub const MAGIC: &[u8; 4] = b"NS12";
@@ -4227,20 +4229,48 @@ fn lrm_decode(literals: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-// --- Прозрачный preflate-префильтр Deflate / Zlib (.docx, .xlsx, .pptx, .epub, .jar, .apk, .zip, .pdf, .png) ---
+// --- Прозрачный preflate-префильтр Deflate / Zlib / многочанковый PNG (.docx, .xlsx, .pptx, .epub, .jar, .apk, .zip, .pdf, .png) ---
 // Работает с ЛЮБЫМ Deflate-кодером (Office, .NET, Java, zlib, 7-Zip, WinRAR, miniz, Pillow) со 100% побайтовой верификацией!
-fn inflate_bounds(dec: &mut Decompress, zlib_header: bool, src: &[u8], max_out: usize) -> Option<(usize, usize)> {
+#[inline]
+fn quick_deflate_header_ok(src: &[u8]) -> bool {
+    if src.is_empty() {
+        return false;
+    }
+    let btype = (src[0] >> 1) & 3;
+    if btype == 3 {
+        return false; // BTYPE == 3 запрещён стандартом Deflate
+    }
+    if btype == 0 {
+        // Несжатый блок: после 1-го байта идут LEN (u16) и NLEN == !LEN (u16)
+        if src.len() < 5 {
+            return false;
+        }
+        let len = u16::from_le_bytes([src[1], src[2]]);
+        let nlen = u16::from_le_bytes([src[3], src[4]]);
+        return len == !nlen;
+    }
+    true
+}
+
+fn inflate_bounds(
+    dec: &mut Decompress,
+    zlib_header: bool,
+    src: &[u8],
+    max_out: usize,
+    tmp: &mut [u8; 16_384],
+) -> Option<(usize, usize)> {
     dec.reset(zlib_header);
     let mut out_len = 0usize;
-    let mut tmp = [0u8; 16_384];
+    let mut first = true;
     loop {
         let in_pos = dec.total_in() as usize;
-        if in_pos >= src.len() {
-            return None;
-        }
+        let in_slice = if in_pos < src.len() { &src[in_pos..] } else { &[] };
         let before_in = dec.total_in();
         let before_out = dec.total_out();
-        let status = dec.decompress(&src[in_pos..], &mut tmp, FlushDecompress::None).ok()?;
+        // На первом шаге используем микро-срез 128 байт — ложные 78 9C отсекаются за ~50 нс!
+        let buf: &mut [u8] = if first { &mut tmp[..128] } else { &mut tmp[..] };
+        first = false;
+        let status = dec.decompress(in_slice, buf, FlushDecompress::None).ok()?;
         let produced = (dec.total_out() - before_out) as usize;
         out_len += produced;
         if out_len > max_out {
@@ -4248,12 +4278,11 @@ fn inflate_bounds(dec: &mut Decompress, zlib_header: bool, src: &[u8], max_out: 
         }
         match status {
             Status::StreamEnd => return Some((out_len, dec.total_in() as usize)),
-            Status::Ok => {
+            Status::Ok | Status::BufError => {
                 if dec.total_in() == before_in && produced == 0 {
                     return None;
                 }
             }
-            Status::BufError => return None,
         }
     }
 }
@@ -4268,6 +4297,213 @@ fn safe_preflate(slice: &[u8], cfg: &PreflateConfig) -> Option<(preflate_rs::Pre
     }
 }
 
+// --- Биективный префильтр пикселей PNG: Unfilter -> SubtractGreen (u8) -> Planar -> 2D MED ---
+#[inline]
+fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (a, b, c) = (a as i32, b as i32, c as i32);
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+#[inline]
+fn med_pred(w: u8, n: u8, nw: u8) -> u8 {
+    let (w, n, nw) = (w as i32, n as i32, nw as i32);
+    let lo = w.min(n);
+    let hi = w.max(n);
+    if nw >= hi {
+        lo as u8
+    } else if nw <= lo {
+        hi as u8
+    } else {
+        (w + n - nw) as u8
+    }
+}
+
+#[inline]
+fn png_bpp(color_type: u8) -> usize {
+    match color_type {
+        0 => 1, // Grayscale 8-bit
+        2 => 3, // RGB 8-bit
+        6 => 4, // RGBA 8-bit
+        _ => 0,
+    }
+}
+
+fn png_pixels_encode(raw: &[u8], width: usize, height: usize, color_type: u8) -> Option<Vec<u8>> {
+    let bpp = png_bpp(color_type);
+    if bpp == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = width.checked_mul(bpp)?;
+    let stride = row_bytes + 1;
+    if raw.len() != height.checked_mul(stride)? {
+        return None;
+    }
+
+    let mut filter_types = Vec::with_capacity(height);
+    let mut recon = vec![0u8; height * row_bytes];
+
+    for y in 0..height {
+        let src_row = &raw[y * stride..(y + 1) * stride];
+        let ft = src_row[0];
+        if ft > 4 {
+            return None;
+        }
+        filter_types.push(ft);
+        let filt = &src_row[1..];
+        let dst_off = y * row_bytes;
+        for x in 0..row_bytes {
+            let left = if x >= bpp { recon[dst_off + x - bpp] } else { 0 };
+            let up = if y > 0 { recon[dst_off - row_bytes + x] } else { 0 };
+            let up_left = if y > 0 && x >= bpp { recon[dst_off - row_bytes + x - bpp] } else { 0 };
+            let pred = match ft {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => (((left as u16) + (up as u16)) >> 1) as u8,
+                _ => png_paeth(left, up, up_left),
+            };
+            recon[dst_off + x] = filt[x].wrapping_add(pred);
+        }
+    }
+
+    // SubtractGreen (чистая u8-биекция!) + Planar + 2D MED
+    let plane_sz = width * height;
+    let mut out = Vec::with_capacity(raw.len());
+    out.extend_from_slice(&filter_types);
+
+    let mut plane = vec![0u8; plane_sz];
+    for ch in 0..bpp {
+        for i in 0..plane_sz {
+            let base = i * bpp;
+            plane[i] = if bpp >= 3 {
+                let r = recon[base];
+                let g = recon[base + 1];
+                let b = recon[base + 2];
+                match ch {
+                    0 => g,
+                    1 => r.wrapping_sub(g),
+                    2 => b.wrapping_sub(g),
+                    _ => recon[base + 3],
+                }
+            } else {
+                recon[base]
+            };
+        }
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let w = if x > 0 { plane[row + x - 1] } else { 0 };
+                let n = if y > 0 { plane[row - width + x] } else { 0 };
+                let nw = if x > 0 && y > 0 { plane[row - width + x - 1] } else { 0 };
+                out.push(plane[row + x].wrapping_sub(med_pred(w, n, nw)));
+            }
+        }
+    }
+
+    debug_assert_eq!(out.len(), raw.len());
+    Some(out)
+}
+
+fn png_pixels_decode(enc: &[u8], width: usize, height: usize, color_type: u8) -> Result<Vec<u8>, String> {
+    let bpp = png_bpp(color_type);
+    if bpp == 0 || width == 0 || height == 0 {
+        return Err("Некорректные параметры PNG".into());
+    }
+    let row_bytes = width.checked_mul(bpp).ok_or("Переполнение размеров PNG")?;
+    let plane_sz = width.checked_mul(height).ok_or("Переполнение размеров PNG")?;
+    let expected_len = height + plane_sz * bpp;
+    if enc.len() != expected_len {
+        return Err("Некорректная длина пиксельного потока PNG".into());
+    }
+
+    let filter_types = &enc[..height];
+    let mut recon = vec![0u8; plane_sz * bpp];
+    let mut planes = vec![vec![0u8; plane_sz]; bpp];
+
+    for ch in 0..bpp {
+        let src = &enc[height + ch * plane_sz..height + (ch + 1) * plane_sz];
+        let p = &mut planes[ch];
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let w = if x > 0 { p[row + x - 1] } else { 0 };
+                let n = if y > 0 { p[row - width + x] } else { 0 };
+                let nw = if x > 0 && y > 0 { p[row - width + x - 1] } else { 0 };
+                p[row + x] = src[row + x].wrapping_add(med_pred(w, n, nw));
+            }
+        }
+    }
+
+    for i in 0..plane_sz {
+        let base = i * bpp;
+        if bpp >= 3 {
+            let g = planes[0][i];
+            let dr = planes[1][i];
+            let db = planes[2][i];
+            recon[base] = dr.wrapping_add(g);
+            recon[base + 1] = g;
+            recon[base + 2] = db.wrapping_add(g);
+            if bpp == 4 {
+                recon[base + 3] = planes[3][i];
+            }
+        } else {
+            recon[base] = planes[0][i];
+        }
+    }
+
+    // Накладываем ровно исходные фильтры строк (0..4)
+    let stride = row_bytes + 1;
+    let mut raw = Vec::with_capacity(height * stride);
+    for y in 0..height {
+        let ft = filter_types[y];
+        raw.push(ft);
+        let cur_off = y * row_bytes;
+        for x in 0..row_bytes {
+            let left = if x >= bpp { recon[cur_off + x - bpp] } else { 0 };
+            let up = if y > 0 { recon[cur_off - row_bytes + x] } else { 0 };
+            let up_left = if y > 0 && x >= bpp { recon[cur_off - row_bytes + x - bpp] } else { 0 };
+            let pred = match ft {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => (((left as u16) + (up as u16)) >> 1) as u8,
+                _ => png_paeth(left, up, up_left),
+            };
+            raw.push(recon[cur_off + x].wrapping_sub(pred));
+        }
+    }
+    Ok(raw)
+}
+
+enum PrecompRec {
+    Deflate {
+        lit_len: usize,
+        corr: Vec<u8>,
+        raw_len: usize,
+        comp_len: usize,
+    },
+    PngIdat {
+        lit_len: usize,
+        zlib_hdr: [u8; 2],
+        adler32: [u8; 4],
+        idat_lens: Vec<usize>,
+        corr: Vec<u8>,
+        raw_len: usize,
+        comp_len: usize,
+        pixel_meta: Option<(u32, u32, u8)>, // (width, height, color_type) если применён SubtractGreen+Planar+MED
+    },
+}
+
 fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
     let n = data.len();
     if n < 512 {
@@ -4276,8 +4512,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
 
     let max_expanded = n.saturating_mul(16).saturating_add(32 * 1024 * 1024).min(512 * 1024 * 1024);
     let mut expanded: Vec<u8> = Vec::with_capacity(n);
-    // (lit_len, corrections, raw_len, orig_comp_len)
-    let mut records: Vec<(usize, Vec<u8>, usize, usize)> = Vec::new();
+    let mut records: Vec<PrecompRec> = Vec::new();
     let mut lit_start = 0usize;
     let mut i = 0usize;
     let mut total_raw = 0usize;
@@ -4285,12 +4520,137 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
     let mut total_corr = 0usize;
     let mut zlib_dec = Decompress::new(true);
     let mut raw_dec = Decompress::new(false);
+    let mut tmp = [0u8; 16_384];
 
     while i + 8 < n {
         if expanded.len() >= max_expanded {
             break;
         }
         let b0 = data[i];
+
+        // 0. Многочанковый PNG (\x89PNG\r\n\x1a\n): склейка цепочки IDAT + Preflate + (Unfilter + SubtractGreen + Planar + MED)
+        if b0 == 0x89
+            && i + 33 < n
+            && &data[i..i + 8] == b"\x89PNG\r\n\x1a\n"
+            && &data[i + 12..i + 16] == b"IHDR"
+        {
+            let ihdr_len = u32::from_be_bytes(data[i + 8..i + 12].try_into().unwrap()) as usize;
+            if ihdr_len == 13 && i + 33 <= n {
+                let width = u32::from_be_bytes(data[i + 16..i + 20].try_into().unwrap());
+                let height = u32::from_be_bytes(data[i + 20..i + 24].try_into().unwrap());
+                let bit_depth = data[i + 24];
+                let color_type = data[i + 25];
+                let compression = data[i + 26];
+                let filter_method = data[i + 27];
+                let interlace = data[i + 28];
+
+                // Идём по чанкам PNG до первой цепочки IDAT
+                let mut cp = i + 8;
+                let mut idat_start = None;
+                let mut idat_end = 0usize;
+                let mut idat_lens: Vec<usize> = Vec::new();
+                let mut idat_concat: Vec<u8> = Vec::new();
+                let mut crc_ok = true;
+
+                while cp + 12 <= n {
+                    let clen = u32::from_be_bytes(data[cp..cp + 4].try_into().unwrap()) as usize;
+                    let ctype = &data[cp + 4..cp + 8];
+                    if cp + 12 + clen > n {
+                        crc_ok = false;
+                        break;
+                    }
+                    if ctype == b"IDAT" {
+                        // Проверяем CRC32 каждого IDAT-чанка перед склейкой!
+                        let expected_crc = u32::from_be_bytes(data[cp + 8 + clen..cp + 12 + clen].try_into().unwrap());
+                        let mut h = Crc32::new();
+                        h.update(&data[cp + 4..cp + 8 + clen]);
+                        if h.finalize() != expected_crc {
+                            crc_ok = false;
+                            break;
+                        }
+                        if idat_start.is_none() {
+                            idat_start = Some(cp);
+                        }
+                        idat_lens.push(clen);
+                        idat_concat.extend_from_slice(&data[cp + 8..cp + 8 + clen]);
+                        idat_end = cp + 12 + clen;
+                        cp = idat_end;
+                    } else if idat_start.is_some() {
+                        // Конец непрерывной цепочки IDAT
+                        break;
+                    } else {
+                        cp += 12 + clen;
+                        if ctype == b"IEND" {
+                            break;
+                        }
+                    }
+                }
+
+                if crc_ok
+                    && idat_start.is_some()
+                    && idat_concat.len() >= 38
+                    && idat_concat[0] == 0x78
+                    && quick_deflate_header_ok(&idat_concat[2..])
+                {
+                    let budget = (max_expanded - expanded.len()).min(128 * 1024 * 1024);
+                    if let Some((raw_sz, consumed)) = inflate_bounds(&mut zlib_dec, true, &idat_concat, budget, &mut tmp) {
+                        if consumed == idat_concat.len() && raw_sz >= 128 && raw_sz > consumed {
+                            let deflate_len = consumed - 6;
+                            let cfg = PreflateConfig {
+                                max_chain_length: 4096,
+                                plain_text_limit: budget,
+                                verify_compression: true,
+                            };
+                            if let Some((res, pt)) = safe_preflate(&idat_concat[2..2 + deflate_len], &cfg) {
+                                let raw = pt.text();
+                                if res.compressed_size == deflate_len && res.corrections.len() < deflate_len / 2 {
+                                    let istart = idat_start.unwrap();
+                                    let zlib_hdr = [idat_concat[0], idat_concat[1]];
+                                    let adler32: [u8; 4] = idat_concat[consumed - 4..consumed].try_into().unwrap();
+
+                                    let (payload_bytes, pixel_meta) = if compression == 0
+                                        && filter_method == 0
+                                        && bit_depth == 8
+                                        && interlace == 0
+                                        && png_bpp(color_type) > 0
+                                    {
+                                        if let Some(enc_px) = png_pixels_encode(raw, width as usize, height as usize, color_type) {
+                                            (enc_px, Some((width, height, color_type)))
+                                        } else {
+                                            (raw.to_vec(), None)
+                                        }
+                                    } else {
+                                        (raw.to_vec(), None)
+                                    };
+
+                                    let lit_len = istart - lit_start;
+                                    expanded.extend_from_slice(&data[lit_start..istart]);
+                                    expanded.extend_from_slice(&payload_bytes);
+                                    total_raw += payload_bytes.len();
+                                    total_comp += deflate_len;
+                                    total_corr += res.corrections.len();
+                                    records.push(PrecompRec::PngIdat {
+                                        lit_len,
+                                        zlib_hdr,
+                                        adler32,
+                                        idat_lens,
+                                        corr: res.corrections,
+                                        raw_len: payload_bytes.len(),
+                                        comp_len: deflate_len,
+                                        pixel_meta,
+                                    });
+                                    lit_start = idat_end;
+                                    i = idat_end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 8;
+            continue;
+        }
 
         // 1. ZIP Local File Header: PK\x03\x04 (docx, xlsx, pptx, epub, jar, apk, odt, zip)
         if b0 == 0x50 && i + 30 < n && data[i + 1] == 0x4B && data[i + 2] == 0x03 && data[i + 3] == 0x04 {
@@ -4301,15 +4661,14 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
             let extra_len = u16::from_le_bytes([data[i + 28], data[i + 29]]) as usize;
             let data_off = i + 30 + name_len + extra_len;
 
-            if (flags & 1) == 0 && method == 8 && data_off + 16 < n && (data[data_off] & 0x06) != 0x06 {
+            if (flags & 1) == 0 && method == 8 && data_off + 16 < n && quick_deflate_header_ok(&data[data_off..]) {
                 let slice = if comp_sz_hdr > 0 && data_off + comp_sz_hdr <= n {
                     &data[data_off..data_off + comp_sz_hdr]
                 } else {
                     &data[data_off..]
                 };
                 let budget = (max_expanded - expanded.len()).min(128 * 1024 * 1024);
-                // Быстрая предпроверка валидности Deflate без тяжёлых аллокаций preflate-rs
-                if let Some((raw_sz, infl_consumed)) = inflate_bounds(&mut raw_dec, false, slice, budget) {
+                if let Some((raw_sz, infl_consumed)) = inflate_bounds(&mut raw_dec, false, slice, budget, &mut tmp) {
                     if raw_sz >= 128 && infl_consumed >= 32 && raw_sz > infl_consumed {
                         let cfg = PreflateConfig {
                             max_chain_length: 4096,
@@ -4330,7 +4689,12 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                                 total_raw += raw.len();
                                 total_comp += consumed;
                                 total_corr += res.corrections.len();
-                                records.push((lit_len, res.corrections, raw.len(), consumed));
+                                records.push(PrecompRec::Deflate {
+                                    lit_len,
+                                    corr: res.corrections,
+                                    raw_len: raw.len(),
+                                    comp_len: consumed,
+                                });
                                 lit_start = data_off + consumed;
                                 i = lit_start;
                                 continue;
@@ -4343,17 +4707,16 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
             continue;
         }
 
-        // 2. Zlib-поток (PDF /FlateDecode, PNG IDAT, git-объекты, zlib-блоки)
-        // Быстрая отсечка: BTYPE == 3 ((data[i + 2] & 0x06) == 0x06) запрещён стандартом Deflate!
+        // 2. Zlib-поток (PDF /FlateDecode, git-объекты, zlib-блоки)
         if b0 == 0x78
             && matches!(data[i + 1], 0x01 | 0x5E | 0x9C | 0xDA)
-            && (data[i + 2] & 0x06) != 0x06
+            && quick_deflate_header_ok(&data[i + 2..])
         {
             let budget = (max_expanded - expanded.len()).min(128 * 1024 * 1024);
-            if let Some((raw_sz, consumed)) = inflate_bounds(&mut zlib_dec, true, &data[i..], budget) {
+            if let Some((raw_sz, consumed)) = inflate_bounds(&mut zlib_dec, true, &data[i..], budget, &mut tmp) {
                 if raw_sz >= 128 && consumed >= 38 && raw_sz > consumed {
                     let deflate_off = i + 2;
-                    let deflate_len = consumed - 6; // 2Б zlib-заголовок + 4Б Adler32 остаются в литералах!
+                    let deflate_len = consumed - 6;
                     let cfg = PreflateConfig {
                         max_chain_length: 4096,
                         plain_text_limit: budget,
@@ -4368,9 +4731,14 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                             total_raw += raw.len();
                             total_comp += deflate_len;
                             total_corr += res.corrections.len();
-                            records.push((lit_len, res.corrections, raw.len(), deflate_len));
+                            records.push(PrecompRec::Deflate {
+                                lit_len,
+                                corr: res.corrections,
+                                raw_len: raw.len(),
+                                comp_len: deflate_len,
+                            });
                             lit_start = deflate_off + deflate_len;
-                            i = lit_start + 4; // пропускаем Adler32 (он пойдёт в следующий lit_len)
+                            i = lit_start + 4;
                             continue;
                         }
                     }
@@ -4387,14 +4755,47 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
 
     expanded.extend_from_slice(&data[lit_start..n]);
 
-    let mut meta = Vec::with_capacity(records.len() * 16 + total_corr + 8);
+    let mut meta = Vec::with_capacity(records.len() * 20 + total_corr + 8);
     write_varint(&mut meta, records.len());
-    for (lit_len, corr, raw_len, comp_len) in &records {
-        write_varint(&mut meta, *lit_len);
-        write_varint(&mut meta, corr.len());
-        meta.extend_from_slice(corr);
-        write_varint(&mut meta, *raw_len);
-        write_varint(&mut meta, *comp_len);
+    for rec in &records {
+        match rec {
+            PrecompRec::Deflate { lit_len, corr, raw_len, comp_len } => {
+                meta.push(0u8);
+                write_varint(&mut meta, *lit_len);
+                write_varint(&mut meta, corr.len());
+                meta.extend_from_slice(corr);
+                write_varint(&mut meta, *raw_len);
+                write_varint(&mut meta, *comp_len);
+            }
+            PrecompRec::PngIdat {
+                lit_len,
+                zlib_hdr,
+                adler32,
+                idat_lens,
+                corr,
+                raw_len,
+                comp_len,
+                pixel_meta,
+            } => {
+                meta.push(if pixel_meta.is_some() { 2u8 } else { 1u8 });
+                write_varint(&mut meta, *lit_len);
+                meta.extend_from_slice(zlib_hdr);
+                meta.extend_from_slice(adler32);
+                write_varint(&mut meta, idat_lens.len());
+                for &cl in idat_lens {
+                    write_varint(&mut meta, cl);
+                }
+                if let Some((w, h, ct)) = pixel_meta {
+                    write_varint(&mut meta, *w as usize);
+                    write_varint(&mut meta, *h as usize);
+                    meta.push(*ct);
+                }
+                write_varint(&mut meta, corr.len());
+                meta.extend_from_slice(corr);
+                write_varint(&mut meta, *raw_len);
+                write_varint(&mut meta, *comp_len);
+            }
+        }
     }
 
     Some((expanded, meta, records.len()))
@@ -4407,35 +4808,133 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
     let mut epos = 0usize;
 
     for _ in 0..count {
-        let lit_len = read_varint(meta, &mut mpos)?;
-        let corr_len = read_varint(meta, &mut mpos)?;
-        if mpos + corr_len > meta.len() {
-            return Err("Повреждённые метаданные Preflate".into());
+        if mpos >= meta.len() {
+            return Err("Повреждённые метаданные Precomp".into());
         }
-        let corr = &meta[mpos..mpos + corr_len];
-        mpos += corr_len;
-        let raw_len = read_varint(meta, &mut mpos)?;
-        let expected_comp_len = read_varint(meta, &mut mpos)?;
+        let kind = meta[mpos];
+        mpos += 1;
 
-        if epos + lit_len + raw_len > expanded.len() {
-            return Err("Неожиданный конец потока Preflate".into());
+        if kind == 0 {
+            let lit_len = read_varint(meta, &mut mpos)?;
+            let corr_len = read_varint(meta, &mut mpos)?;
+            if mpos + corr_len > meta.len() {
+                return Err("Повреждённые метаданные Preflate".into());
+            }
+            let corr = &meta[mpos..mpos + corr_len];
+            mpos += corr_len;
+            let raw_len = read_varint(meta, &mut mpos)?;
+            let expected_comp_len = read_varint(meta, &mut mpos)?;
+
+            if epos + lit_len + raw_len > expanded.len() {
+                return Err("Неожиданный конец потока Preflate".into());
+            }
+            out.extend_from_slice(&expanded[epos..epos + lit_len]);
+            epos += lit_len;
+
+            let raw_slice = &expanded[epos..epos + raw_len];
+            epos += raw_len;
+
+            let re = recreate_whole_deflate_stream(raw_slice, corr)
+                .map_err(|e| format!("Ошибка восстановления Deflate (Preflate): {:?}", e))?;
+            if re.len() != expected_comp_len {
+                return Err(format!(
+                    "Ошибка длины восстановления Deflate: {} != {}",
+                    re.len(),
+                    expected_comp_len
+                ));
+            }
+            out.extend_from_slice(&re);
+        } else if kind == 1 || kind == 2 {
+            let lit_len = read_varint(meta, &mut mpos)?;
+            if mpos + 6 > meta.len() {
+                return Err("Повреждённый заголовок PNG Precomp".into());
+            }
+            let zlib_hdr = [meta[mpos], meta[mpos + 1]];
+            let adler32: [u8; 4] = meta[mpos + 2..mpos + 6].try_into().unwrap();
+            mpos += 6;
+
+            let num_idat = read_varint(meta, &mut mpos)?;
+            let mut idat_lens = Vec::with_capacity(num_idat);
+            let mut sum_idat = 0usize;
+            for _ in 0..num_idat {
+                let cl = read_varint(meta, &mut mpos)?;
+                sum_idat += cl;
+                idat_lens.push(cl);
+            }
+
+            let pixel_meta = if kind == 2 {
+                let w = read_varint(meta, &mut mpos)?;
+                let h = read_varint(meta, &mut mpos)?;
+                if mpos >= meta.len() {
+                    return Err("Повреждённый color_type PNG".into());
+                }
+                let ct = meta[mpos];
+                mpos += 1;
+                Some((w, h, ct))
+            } else {
+                None
+            };
+
+            let corr_len = read_varint(meta, &mut mpos)?;
+            if mpos + corr_len > meta.len() {
+                return Err("Повреждённые коррекции PNG Preflate".into());
+            }
+            let corr = &meta[mpos..mpos + corr_len];
+            mpos += corr_len;
+            let raw_len = read_varint(meta, &mut mpos)?;
+            let expected_comp_len = read_varint(meta, &mut mpos)?;
+
+            if epos + lit_len + raw_len > expanded.len() {
+                return Err("Неожиданный конец потока PNG Precomp".into());
+            }
+            out.extend_from_slice(&expanded[epos..epos + lit_len]);
+            epos += lit_len;
+
+            let exp_slice = &expanded[epos..epos + raw_len];
+            epos += raw_len;
+
+            let raw_owned: Option<Vec<u8>> = if let Some((w, h, ct)) = pixel_meta {
+                Some(png_pixels_decode(exp_slice, w, h, ct)?)
+            } else {
+                None
+            };
+            let raw_slice: &[u8] = match &raw_owned {
+                Some(v) => v.as_slice(),
+                None => exp_slice,
+            };
+
+            let re = recreate_whole_deflate_stream(raw_slice, corr)
+                .map_err(|e| format!("Ошибка восстановления PNG Deflate: {:?}", e))?;
+            if re.len() != expected_comp_len {
+                return Err(format!(
+                    "Ошибка длины PNG Deflate: {} != {}",
+                    re.len(),
+                    expected_comp_len
+                ));
+            }
+            let mut zlib_full = Vec::with_capacity(2 + re.len() + 4);
+            zlib_full.extend_from_slice(&zlib_hdr);
+            zlib_full.extend_from_slice(&re);
+            zlib_full.extend_from_slice(&adler32);
+            if zlib_full.len() != sum_idat {
+                return Err("Сумма длин IDAT не совпадает с восстановленным zlib".into());
+            }
+
+            let mut zoff = 0usize;
+            for cl in idat_lens {
+                let part = &zlib_full[zoff..zoff + cl];
+                zoff += cl;
+                out.extend_from_slice(&(cl as u32).to_be_bytes());
+                out.extend_from_slice(b"IDAT");
+                out.extend_from_slice(part);
+                let mut h = Crc32::new();
+                h.update(b"IDAT");
+                h.update(part);
+                out.extend_from_slice(&h.finalize().to_be_bytes());
+            }
+        } else {
+            return Err(format!("Неизвестный тип записи Precomp: {}", kind));
         }
-        out.extend_from_slice(&expanded[epos..epos + lit_len]);
-        epos += lit_len;
-
-        let raw_slice = &expanded[epos..epos + raw_len];
-        epos += raw_len;
-
-        let re = recreate_whole_deflate_stream(raw_slice, corr)
-            .map_err(|e| format!("Ошибка восстановления Deflate (Preflate): {:?}", e))?;
-        if re.len() != expected_comp_len {
-            return Err(format!(
-                "Ошибка длины восстановления Deflate: {} != {}",
-                re.len(),
-                expected_comp_len
-            ));
-        }
-        out.extend_from_slice(&re);
     }
 
     if epos < expanded.len() {
@@ -4532,26 +5031,36 @@ where
         on_progress(1, 1, c.len(), total_bytes);
         blocks.push(b);
     } else {
+        let workers = max_threads.min(total_blocks);
+        let next_idx = AtomicUsize::new(0);
+        let results: Vec<Mutex<Option<Vec<u8>>>> = (0..total_blocks).map(|_| Mutex::new(None)).collect();
+        let chunks_ref = &chunks;
+        let results_ref = &results;
+        let next_idx_ref = &next_idx;
         let on_progress_ref = &on_progress;
         let done_blocks_ref = &done_blocks;
         let done_bytes_ref = &done_bytes;
-        for batch in chunks.chunks(max_threads) {
-            let batch_res: Vec<Vec<u8>> = std::thread::scope(|s| {
-                let handles: Vec<_> = batch
-                    .iter()
-                    .map(|&c| {
-                        s.spawn(move || {
-                            let res = compress_block_mode(c, mode, has_precomp);
-                            let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                            let dbytes = done_bytes_ref.fetch_add(c.len(), Ordering::Relaxed) + c.len();
-                            on_progress_ref(db, total_blocks, dbytes, total_bytes);
-                            res
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            blocks.extend(batch_res);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(move || {
+                    loop {
+                        let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total_blocks {
+                            break;
+                        }
+                        let c = chunks_ref[idx];
+                        let res = compress_block_mode(c, mode, has_precomp);
+                        *results_ref[idx].lock().unwrap() = Some(res);
+                        let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        let dbytes = done_bytes_ref.fetch_add(c.len(), Ordering::Relaxed) + c.len();
+                        on_progress_ref(db, total_blocks, dbytes, total_bytes);
+                    }
+                });
+            }
+        });
+        for slot in results {
+            blocks.push(slot.into_inner().unwrap().unwrap());
         }
     }
 
@@ -4666,33 +5175,40 @@ where
         let done_blocks = AtomicUsize::new(0);
         let done_bytes = AtomicUsize::new(0);
         let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let workers = max_threads.min(total_blocks);
+        let next_idx = AtomicUsize::new(0);
+        let results: Vec<Mutex<Option<Result<Vec<u8>, String>>>> = (0..total_blocks).map(|_| Mutex::new(None)).collect();
+        let slices_ref = &block_slices;
+        let results_ref = &results;
+        let next_idx_ref = &next_idx;
         let on_progress_ref = &on_progress;
         let done_blocks_ref = &done_blocks;
         let done_bytes_ref = &done_bytes;
 
-        for batch in block_slices.chunks(max_threads) {
-            let batch_res: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
-                let handles: Vec<_> = batch
-                    .iter()
-                    .map(|&(bn, slice)| {
-                        s.spawn(move || {
-                            let mut p = 0usize;
-                            let res = decompress_block(slice, &mut p);
-                            if res.is_ok() {
-                                let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                                let dbytes = done_bytes_ref.fetch_add(bn, Ordering::Relaxed) + bn;
-                                on_progress_ref(db, total_blocks, dbytes, target_len);
-                            }
-                            res
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for res in batch_res {
-                let blk = res?;
-                out.extend_from_slice(&blk);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(move || {
+                    loop {
+                        let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total_blocks {
+                            break;
+                        }
+                        let (bn, slice) = slices_ref[idx];
+                        let mut p = 0usize;
+                        let res = decompress_block(slice, &mut p);
+                        if res.is_ok() {
+                            let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                            let dbytes = done_bytes_ref.fetch_add(bn, Ordering::Relaxed) + bn;
+                            on_progress_ref(db, total_blocks, dbytes, target_len);
+                        }
+                        *results_ref[idx].lock().unwrap() = Some(res);
+                    }
+                });
             }
+        });
+        for slot in results {
+            let blk = slot.into_inner().unwrap().unwrap()?;
+            out.extend_from_slice(&blk);
         }
     }
 

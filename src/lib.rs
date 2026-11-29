@@ -229,4 +229,95 @@ mod tests {
         let dec_pdf = decompress_bytes_with_progress(&comp_pdf, |_, _, _, _| {}).unwrap();
         assert_eq!(dec_pdf, pdf_like, "PDF/Zlib must restore 100% bit-for-bit!");
     }
+
+    #[test]
+    fn multi_idat_png_subtract_green_planar_med_roundtrip() {
+        use crc32fast::Hasher as Crc32;
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let w = 128usize;
+        let h = 128usize;
+        let bpp = 4usize; // RGBA 8-bit
+        let row_bytes = w * bpp;
+        let mut pixels = vec![0u8; h * row_bytes];
+        for y in 0..h {
+            for x in 0..w {
+                let g = ((x * 2 + y) & 0xFF) as u8;
+                let r = g.wrapping_add(((x ^ y) & 0x0F) as u8);
+                let b = g.wrapping_sub(((x + y * 3) & 0x07) as u8);
+                let a = 255u8;
+                let off = y * row_bytes + x * bpp;
+                pixels[off] = r;
+                pixels[off + 1] = g;
+                pixels[off + 2] = b;
+                pixels[off + 3] = a;
+            }
+        }
+        // Накладываем реальные PNG-фильтры 0..4 (None/Sub/Up/Average/Paeth) как настоящий PNG-кодер!
+        let mut raw = Vec::with_capacity(h * (1 + row_bytes));
+        for y in 0..h {
+            let ft = (y % 5) as u8;
+            raw.push(ft);
+            let cur = y * row_bytes;
+            for x in 0..row_bytes {
+                let left = if x >= bpp { pixels[cur + x - bpp] } else { 0 };
+                let up = if y > 0 { pixels[cur - row_bytes + x] } else { 0 };
+                let ul = if y > 0 && x >= bpp { pixels[cur - row_bytes + x - bpp] } else { 0 };
+                let pred = match ft {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => (((left as u16) + (up as u16)) >> 1) as u8,
+                    _ => {
+                        let (a, b, c) = (left as i32, up as i32, ul as i32);
+                        let p = a + b - c;
+                        let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+                        if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { ul }
+                    }
+                };
+                raw.push(pixels[cur + x].wrapping_sub(pred));
+            }
+        }
+        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::new(6));
+        zenc.write_all(&raw).unwrap();
+        let zdata = zenc.finish().unwrap();
+
+        let push_chunk = |out: &mut Vec<u8>, ctype: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(body);
+            let mut h = Crc32::new();
+            h.update(ctype);
+            h.update(body);
+            out.extend_from_slice(&h.finalize().to_be_bytes());
+        };
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, non-interlaced
+        push_chunk(&mut png, b"IHDR", &ihdr);
+
+        // Режем zlib на 4 отдельных IDAT-чанка!
+        let part_sz = (zdata.len() + 3) / 4;
+        for chunk in zdata.chunks(part_sz) {
+            push_chunk(&mut png, b"IDAT", chunk);
+        }
+        push_chunk(&mut png, b"IEND", &[]);
+
+        let (comp, st) = compress_bytes_with_progress(&png, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert_eq!(st.precomp, 1, "expected multi-IDAT PNG to be stitched & preflated");
+        assert!(
+            comp.len() < png.len() * 80 / 100,
+            "expected strong compression over multi-IDAT PNG: {} -> {}",
+            png.len(),
+            comp.len()
+        );
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, png, "multi-IDAT PNG must restore 100% bit-for-bit!");
+    }
 }

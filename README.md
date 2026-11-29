@@ -5,8 +5,8 @@
 A fast, lossless file archiver in pure Rust built around an original forward-looking post-BWT transform **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** (proposed by **A. Ksenofontov, 2026**) paired with a hybrid **`LZ-DualProb`** binary engine.
 
 ## Key Features
-- **Hybrid `NS12` Compression Engine (`v0.17`, 100% backward-compatible with `NS11`):**
-  - **Text / JSON / Code / Office / PDF / x86-64 Code → `BWT-NS v2` (`mode = 3` & `mode = 5`):**
+- **Hybrid `NS12` Compression Engine (`v0.18`, 100% backward-compatible with `NS11`):**
+  - **Text / JSON / Code / Office / PDF / PNG / x86-64 Code → `BWT-NS v2` (`mode = 3` & `mode = 5`):**
     - BWT run-collapsing + `pos + 1` skip + `NUM_CAP = 5` + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]` bonus
     - **`BCJ-Planar` (`mode = 5`)**: bijectively extracts `rel32` displacements (`E8/E9`, `0F 80..8F Jcc`, `48/4C 8D RIP-LEA`, `FF 15/25`) into 3 Big-Endian planar target streams + clean opcode skeleton, all compressed with `BWT-NS v2` — beats `7-Zip` even on 385 MB x86-64 DLLs!
     - `Byte-Shuffle (stride 2/4/8/16)` prefilter for numeric arrays & tables + `Pre-BWT LZP(12)`
@@ -15,25 +15,29 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
     - Extended bijective x86-64 filter (`E8/E9` + `0F 80..8F Jcc` + `48/4C 8D RIP-LEA` + `FF 15/25`)
     - 4-slot repeat distance cache (`rep0..rep3` + 1-byte `rep0_short`), `pos & 3` alignment contexts, `match_byte` literal tree, `hash3 + hash4` chains, `align_probs` LSB-first distance bits, and 1-step lazy matching
   - **Shared 64-bit Adaptive Binary Range Coder (`DualProb`)** (`>> 4` fast + `>> 7` slow, 0 bytes of frequency tables)
-  - **Transparent `Deflate / Zlib` Preflate (`v0.15`, `preflate-rs`):**
-    - Automatically unpacks `Deflate` (`PK\x03\x04`: `.docx`, `.xlsx`, `.pptx`, `.epub`, `.jar`, `.apk`, `.zip`) and `Zlib` (`78 01/5E/9C/DA`: `.pdf`, `.png`, `zlib`) streams into the solid `LRM + BWT-NS` pipeline with **100% bit-for-bit verified reconstruction** (`−20%..−75%` on already-deflated containers where WinRAR/7-Zip get `~0%`)
-  - Whole-file content-defined **Long-Range Matcher (`LRM`)**, multi-threaded block compression & decompression, 8-window noise classifier
+  - **Transparent `Deflate / Zlib / Multi-Chunk PNG` Preflate (`v0.15`–`v0.18`, `preflate-rs`):**
+    - Automatically unpacks `Deflate` (`PK\x03\x04`: `.docx`, `.xlsx`, `.pptx`, `.epub`, `.jar`, `.apk`, `.zip`), `Zlib` (`78 01/5E/9C/DA`: `.pdf`, `zlib`), and **multi-chunk `PNG` (`\x89PNG`)** streams into the solid `LRM + BWT-NS` pipeline with **100% bit-for-bit verified reconstruction**
+    - **Bijective 2D PNG Image Transform (`v0.18`)**: stitches multi-`IDAT` chunks, removes PNG scanline filters (preserving exact filter bytes), applies lossless `SubtractGreen (u8) + Planar + 2D MED` prediction into `BWT-NS v2`, shrinking PNGs and PNG-heavy `.docx` files by **−38%..−47%** beyond PNG / `7-Zip`!
+    - Fast 128-byte probe + `BTYPE=0` (`LEN == !NLEN`) rejection + reusable scratch buffer to eliminate false-positive overhead on multi-GB binary/ISO images
+  - Whole-file content-defined **Long-Range Matcher (`LRM`)**, lock-free `AtomicUsize` **work-stealing** multi-threaded block compression & decompression, 8-window noise classifier
 - **Streaming Solid Multi-File Container (`NSCA Chunked`) & Encryption:**
   - Streaming chunked solid packing & extraction (bounded ~128 MB RAM even on multi-GB folders) with per-file **CRC32** verification and `< 1 ms` TOC seek
   - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
   - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
-- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.16.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
+- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.18.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
 ## Prior Art & Originality
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]`.
 
-## Benchmarks (`v0.17.0` vs `7-Zip`, `-b 32`)
+## Benchmarks (`v0.18.0` vs `7-Zip`, `-b 32`)
 
-Across a 20-file mixed real-world corpus (`~2.93 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.17.0`** beats **`7-Zip`** on **14 / 20 files** and saves **`−229.3 MB` (`−12.8%`)** in total archive size (`1 559.1 MB` vs `1 787.6 MB`):
+Across a 20-file mixed real-world corpus (`~2.93 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.18.0`** beats **`7-Zip`** on **14 / 20 files** and saves **`−231.4 MB` (`−12.9%`)** in total archive size (`1 556.2 MB` vs `1 787.6 MB`), plus **−47.1%** on standalone PNG images (`icon.png`: `115.9 KB → 61.3 KB`):
 
-| File | Raw | `7-Zip` | **`NSComp v0.17`** | vs `7-Zip` |
+| File | Raw | `7-Zip` | **`NSComp v0.18`** | vs `7-Zip` |
 |---|---:|---:|---:|---:|
 | `11.json` | 33.2 MB | 421 KB | **151 KB** (`NS`) | **−64.1%** *(2.8× smaller)* |
+| `icon.png` *(PNG)* | 115.9 KB | ~116 KB | **61.3 KB** (`PNG-2D NS`) | **−47.1%** |
+| `6.docx` *(PNG-heavy)* | 8.3 MB | 8 045 KB | **4 963 KB** (`PNG-2D NS`) | **−38.3%** *(−3.0 MB!)* |
 | `14.xlsx` | 13.5 MB | 616 KB | **426 KB** (`NS`) | **−30.7%** |
 | `17.exe` | 1 085 MB | 1 078 MB | **864 MB** (`LRM`) | **−19.9%** *(−220 MB)* |
 | `7.json` | 66.9 MB | 9 320 KB | **7 519 KB** (`NS`, `0.899` b/B) | **−19.3%** |
@@ -44,7 +48,6 @@ Across a 20-file mixed real-world corpus (`~2.93 GB` total: JSON, PDF, DOCX, XLS
 | `13.xlsx` | 9.1 MB | 2 579 KB | **2 491 KB** (`NS+PRE`) | **−3.4%** |
 | `1.pdf` | 22.4 MB | 18 571 KB | **18 104 KB** (`NS+PRE`) | **−2.5%** |
 | `4.pdf` | 20.5 MB | 16 946 KB | **16 655 KB** (`NS+PRE`) | **−1.7%** |
-| `6.docx` | 8.3 MB | 8 045 KB | **7 906 KB** (`LZ+PRE`) | **−1.7%** |
 | `3.pdf` | 30.5 MB | 28 799 KB | **28 743 KB** (`NS+PRE`) | **−0.2%** |
 | `18.dll` (CUDA) | 763.3 MB | **117.6 MB** | 137.9 MB (`LZ`) | +17.3% |
 

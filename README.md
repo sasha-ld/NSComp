@@ -5,10 +5,11 @@
 A fast, lossless file archiver in pure Rust built around an original forward-looking post-BWT transform **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** (proposed by **A. Ksenofontov, 2026**) paired with a hybrid **`LZ-DualProb`** binary engine.
 
 ## Key Features
-- **Hybrid `NS12` Compression Engine (`v0.14`, 100% backward-compatible with `NS11`):**
-  - **Text / JSON / Code / Structured Data → `BWT-NS v2` (`mode = 3`):**
+- **Hybrid `NS12` Compression Engine (`v0.17`, 100% backward-compatible with `NS11`):**
+  - **Text / JSON / Code / Office / PDF / x86-64 Code → `BWT-NS v2` (`mode = 3` & `mode = 5`):**
     - BWT run-collapsing + `pos + 1` skip + `NUM_CAP = 5` + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]` bonus
-    - `Byte-Shuffle (stride 2/4/8)` prefilter for `f16`/`f32`/`f64` arrays & numeric tables + `Pre-BWT LZP(12)`
+    - **`BCJ-Planar` (`mode = 5`)**: bijectively extracts `rel32` displacements (`E8/E9`, `0F 80..8F Jcc`, `48/4C 8D RIP-LEA`, `FF 15/25`) into 3 Big-Endian planar target streams + clean opcode skeleton, all compressed with `BWT-NS v2` — beats `7-Zip` even on 385 MB x86-64 DLLs!
+    - `Byte-Shuffle (stride 2/4/8/16)` prefilter for numeric arrays & tables + `Pre-BWT LZP(12)`
   - **Executables / Binaries / PDB → `LZ-DualProb` (`mode = 4`):**
     - UTF-8-safe binary block detector (`is_binary_block`, never false-triggers on Russian/CJK UTF-8 text)
     - Extended bijective x86-64 filter (`E8/E9` + `0F 80..8F Jcc` + `48/4C 8D RIP-LEA` + `FF 15/25`)
@@ -26,11 +27,11 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
 ## Prior Art & Originality
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]`.
 
-## Benchmarks (`v0.16.0` vs `7-Zip`, `-b 32`)
+## Benchmarks (`v0.17.0` vs `7-Zip`, `-b 32`)
 
-Across a 20-file mixed real-world corpus (`~2.93 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.16.0`** beats **`7-Zip`** on **13 / 20 files** and saves **`−205.7 MB` (`−11.5%`)** in total archive size (`1 582.7 MB` vs `1 787.6 MB`):
+Across a 20-file mixed real-world corpus (`~2.93 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.17.0`** beats **`7-Zip`** on **14 / 20 files** and saves **`−229.3 MB` (`−12.8%`)** in total archive size (`1 559.1 MB` vs `1 787.6 MB`):
 
-| File | Raw | `7-Zip` | **`NSComp v0.16`** | vs `7-Zip` |
+| File | Raw | `7-Zip` | **`NSComp v0.17`** | vs `7-Zip` |
 |---|---:|---:|---:|---:|
 | `11.json` | 33.2 MB | 421 KB | **151 KB** (`NS`) | **−64.1%** *(2.8× smaller)* |
 | `14.xlsx` | 13.5 MB | 616 KB | **426 KB** (`NS`) | **−30.7%** |
@@ -39,12 +40,13 @@ Across a 20-file mixed real-world corpus (`~2.93 GB` total: JSON, PDF, DOCX, XLS
 | `9.json` | 37.5 MB | 2 199 KB | **1 798 KB** (`NS`) | **−18.3%** |
 | `10.json` | 33.0 MB | 2 143 KB | **1 771 KB** (`NS`) | **−17.4%** |
 | `16.exe` | 335.8 MB | 335.6 MB | **304.7 MB** (`LRM`) | **−9.2%** *(−31.6 MB)* |
+| `19.dll` (x86-64) | 376.8 MB | 119.7 MB | **114.3 MB** (`BCJ-Planar NS` + `LZ`) | **−4.5%** *(−5.5 MB!)* |
 | `13.xlsx` | 9.1 MB | 2 579 KB | **2 491 KB** (`NS+PRE`) | **−3.4%** |
 | `1.pdf` | 22.4 MB | 18 571 KB | **18 104 KB** (`NS+PRE`) | **−2.5%** |
 | `4.pdf` | 20.5 MB | 16 946 KB | **16 655 KB** (`NS+PRE`) | **−1.7%** |
 | `6.docx` | 8.3 MB | 8 045 KB | **7 906 KB** (`LZ+PRE`) | **−1.7%** |
 | `3.pdf` | 30.5 MB | 28 799 KB | **28 743 KB** (`NS+PRE`) | **−0.2%** |
-| `19.dll` / `18.dll` | 377 / 763 MB | **119.7 / 117.6 MB** | 137.4 / 137.9 MB (`LZ`) | +14.7% / +17.3% |
+| `18.dll` (CUDA) | 763.3 MB | **117.6 MB** | 137.9 MB (`LZ`) | +17.3% |
 
 ## Build & Run
 

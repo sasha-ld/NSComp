@@ -3225,6 +3225,261 @@ fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result
     Ok(out)
 }
 
+// --- Режим 5 (NS12 v0.17): BCJ-Planar + 100% BWT-NS v2 (бьёт 7-Zip -mx=9 на x86-64 коде!) ---
+fn bcj_planar_encode(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let len = data.len();
+    let mut main_stm = Vec::with_capacity(len);
+    let mut calls: Vec<u32> = Vec::with_capacity(len / 32);
+    let mut jumps: Vec<u32> = Vec::with_capacity(len / 32);
+    let mut datas: Vec<u32> = Vec::with_capacity(len / 32);
+
+    let mut i = 0usize;
+    while i < len {
+        let b0 = data[i];
+        if b0 == 0xE8 && i + 5 <= len {
+            let v = u32::from_le_bytes(data[i + 1..i + 5].try_into().unwrap());
+            main_stm.push(b0);
+            calls.push(v.wrapping_add(i as u32));
+            i += 5;
+        } else if b0 == 0xE9 && i + 5 <= len {
+            let v = u32::from_le_bytes(data[i + 1..i + 5].try_into().unwrap());
+            main_stm.push(b0);
+            jumps.push(v.wrapping_add(i as u32));
+            i += 5;
+        } else if b0 == 0x0F && i + 6 <= len && (0x80..=0x8F).contains(&data[i + 1]) {
+            let v = u32::from_le_bytes(data[i + 2..i + 6].try_into().unwrap());
+            main_stm.push(b0);
+            main_stm.push(data[i + 1]);
+            jumps.push(v.wrapping_add(i as u32));
+            i += 6;
+        } else if (b0 == 0x48 || b0 == 0x4C)
+            && i + 7 <= len
+            && data[i + 1] == 0x8D
+            && (data[i + 2] & 0xC7) == 0x05
+        {
+            let v = u32::from_le_bytes(data[i + 3..i + 7].try_into().unwrap());
+            main_stm.push(b0);
+            main_stm.push(0x8D);
+            main_stm.push(data[i + 2]);
+            datas.push(v.wrapping_add(i as u32));
+            i += 7;
+        } else if b0 == 0xFF && i + 6 <= len && (data[i + 1] == 0x15 || data[i + 1] == 0x25) {
+            let v = u32::from_le_bytes(data[i + 2..i + 6].try_into().unwrap());
+            main_stm.push(b0);
+            main_stm.push(data[i + 1]);
+            datas.push(v.wrapping_add(i as u32));
+            i += 6;
+        } else {
+            main_stm.push(b0);
+            i += 1;
+        }
+    }
+
+    let to_planar_be = |arr: &[u32]| -> Vec<u8> {
+        let k = arr.len();
+        let mut out = Vec::with_capacity(k * 4);
+        for &v in arr { out.push((v >> 24) as u8); }
+        for &v in arr { out.push((v >> 16) as u8); }
+        for &v in arr { out.push((v >> 8) as u8); }
+        for &v in arr { out.push(v as u8); }
+        out
+    };
+
+    (main_stm, to_planar_be(&calls), to_planar_be(&jumps), to_planar_be(&datas))
+}
+
+fn bcj_planar_decode(
+    main_stm: &[u8],
+    call_p: &[u8],
+    jump_p: &[u8],
+    data_p: &[u8],
+    orig_n: usize,
+) -> Result<Vec<u8>, String> {
+    if call_p.len() % 4 != 0 || jump_p.len() % 4 != 0 || data_p.len() % 4 != 0 {
+        return Err("Некорректная длина planar-потока BCJ".into());
+    }
+    let from_planar_be = |p: &[u8]| -> Vec<u32> {
+        let k = p.len() / 4;
+        let mut arr = Vec::with_capacity(k);
+        for idx in 0..k {
+            let v = ((p[idx] as u32) << 24)
+                | ((p[k + idx] as u32) << 16)
+                | ((p[2 * k + idx] as u32) << 8)
+                | (p[3 * k + idx] as u32);
+            arr.push(v);
+        }
+        arr
+    };
+
+    let calls = from_planar_be(call_p);
+    let jumps = from_planar_be(jump_p);
+    let datas = from_planar_be(data_p);
+
+    let mut out = Vec::with_capacity(orig_n);
+    let mut mp = 0usize;
+    let mut cp = 0usize;
+    let mut jp = 0usize;
+    let mut dp = 0usize;
+
+    while mp < main_stm.len() {
+        let i = out.len();
+        let b0 = main_stm[mp];
+        if b0 == 0xE8 && i + 5 <= orig_n {
+            if cp >= calls.len() {
+                return Err("Нехватка call_targets в BCJ-Planar".into());
+            }
+            let rel = calls[cp].wrapping_sub(i as u32);
+            cp += 1;
+            out.push(b0);
+            out.extend_from_slice(&rel.to_le_bytes());
+            mp += 1;
+        } else if b0 == 0xE9 && i + 5 <= orig_n {
+            if jp >= jumps.len() {
+                return Err("Нехватка jump_targets в BCJ-Planar".into());
+            }
+            let rel = jumps[jp].wrapping_sub(i as u32);
+            jp += 1;
+            out.push(b0);
+            out.extend_from_slice(&rel.to_le_bytes());
+            mp += 1;
+        } else if b0 == 0x0F
+            && i + 6 <= orig_n
+            && mp + 1 < main_stm.len()
+            && (0x80..=0x8F).contains(&main_stm[mp + 1])
+        {
+            if jp >= jumps.len() {
+                return Err("Нехватка jump_targets (Jcc) в BCJ-Planar".into());
+            }
+            let rel = jumps[jp].wrapping_sub(i as u32);
+            jp += 1;
+            out.push(b0);
+            out.push(main_stm[mp + 1]);
+            out.extend_from_slice(&rel.to_le_bytes());
+            mp += 2;
+        } else if (b0 == 0x48 || b0 == 0x4C)
+            && i + 7 <= orig_n
+            && mp + 2 < main_stm.len()
+            && main_stm[mp + 1] == 0x8D
+            && (main_stm[mp + 2] & 0xC7) == 0x05
+        {
+            if dp >= datas.len() {
+                return Err("Нехватка data_targets (LEA) в BCJ-Planar".into());
+            }
+            let rel = datas[dp].wrapping_sub(i as u32);
+            dp += 1;
+            out.push(b0);
+            out.push(0x8D);
+            out.push(main_stm[mp + 2]);
+            out.extend_from_slice(&rel.to_le_bytes());
+            mp += 3;
+        } else if b0 == 0xFF
+            && i + 6 <= orig_n
+            && mp + 1 < main_stm.len()
+            && (main_stm[mp + 1] == 0x15 || main_stm[mp + 1] == 0x25)
+        {
+            if dp >= datas.len() {
+                return Err("Нехватка data_targets (FF) в BCJ-Planar".into());
+            }
+            let rel = datas[dp].wrapping_sub(i as u32);
+            dp += 1;
+            out.push(b0);
+            out.push(main_stm[mp + 1]);
+            out.extend_from_slice(&rel.to_le_bytes());
+            mp += 2;
+        } else {
+            out.push(b0);
+            mp += 1;
+        }
+    }
+
+    if out.len() != orig_n {
+        return Err(format!("Ошибка длины BCJ-Planar: {} != {}", out.len(), orig_n));
+    }
+    Ok(out)
+}
+
+fn encode_substream_bwt_ns(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let mut out = Vec::new();
+    write_varint(&mut out, n);
+    if n == 0 {
+        return out;
+    }
+    if n < 256 {
+        out.push(0u8); // RAW
+        out.extend_from_slice(data);
+        return out;
+    }
+    let (work, flags, esc) = if let Some((lzp_buf, e)) = pre_lzp_encode(data) {
+        (lzp_buf, 2u8, e)
+    } else {
+        (data.to_vec(), 0u8, 0u8)
+    };
+    let (bwt, primary) = bwt_encode(&work);
+    let inner = wrap_filtered_payload(flags, esc, work.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
+    if inner.len() < n {
+        out.push(1u8); // BWT-NS v2
+        write_varint(&mut out, inner.len());
+        out.extend_from_slice(&inner);
+    } else {
+        out.push(0u8); // RAW
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+fn decode_substream_bwt_ns(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
+    let n = read_varint(data, pos)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if *pos >= data.len() {
+        return Err("Неожиданный конец подпотока BCJ-Planar".into());
+    }
+    let sub_mode = data[*pos];
+    *pos += 1;
+    if sub_mode == 0 {
+        if *pos + n > data.len() {
+            return Err("Неожиданный конец RAW-подпотока BCJ-Planar".into());
+        }
+        let out = data[*pos..*pos + n].to_vec();
+        *pos += n;
+        Ok(out)
+    } else if sub_mode == 1 {
+        let comp_len = read_varint(data, pos)?;
+        if *pos + comp_len > data.len() {
+            return Err("Повреждённый BWT-NS подпоток BCJ-Planar".into());
+        }
+        let mut p = *pos;
+        *pos += comp_len;
+        decompress_block_bwt_ns_v2(data, &mut p, n)
+    } else {
+        Err(format!("Неизвестный режим подпотока BCJ-Planar: {}", sub_mode))
+    }
+}
+
+fn encode_bcj_planar_bwt_ns_payload(data: &[u8]) -> Vec<u8> {
+    let (main_stm, call_p, jump_p, data_p) = bcj_planar_encode(data);
+    let c0 = encode_substream_bwt_ns(&main_stm);
+    let c1 = encode_substream_bwt_ns(&call_p);
+    let c2 = encode_substream_bwt_ns(&jump_p);
+    let c3 = encode_substream_bwt_ns(&data_p);
+    let mut payload = Vec::with_capacity(c0.len() + c1.len() + c2.len() + c3.len());
+    payload.extend_from_slice(&c0);
+    payload.extend_from_slice(&c1);
+    payload.extend_from_slice(&c2);
+    payload.extend_from_slice(&c3);
+    payload
+}
+
+fn decompress_block_bcj_planar(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    let main_stm = decode_substream_bwt_ns(data, pos)?;
+    let call_p = decode_substream_bwt_ns(data, pos)?;
+    let jump_p = decode_substream_bwt_ns(data, pos)?;
+    let data_p = decode_substream_bwt_ns(data, pos)?;
+    bcj_planar_decode(&main_stm, &call_p, &jump_p, &data_p, orig_n)
+}
+
 // --- Режим 2: быстрый LZP (4-байтный мультипликативный хеш на u32) + rANS ---
 #[inline]
 fn lzp_hash4(data: &[u8], i: usize) -> usize {
@@ -3392,6 +3647,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
             }
 
             let is_bin = is_binary_block(data);
+            let is_x64 = is_bin && e8e9_should_apply(data);
 
             // На бинарных блоках (exe/dll/pdb/таблицы) запускаем LZ-DualProb (mode = 4)
             let p_lz_dp = if is_bin {
@@ -3400,12 +3656,18 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 None
             };
 
-            // На больших бинарных блоках (> 512 КБ) без Byte-Shuffle сразу используем LZ-DualProb без траты времени на BWT!
-            // Исключение: если срабатывает Byte-Shuffle (например, массивы f32/PCM), пробуем и BWT-NS v2.
+            // На x86-64 коде дополнительно запускаем BCJ-Planar + 100% BWT-NS v2 (mode = 5) — бьёт 7-Zip -mx=9 на крупных DLL!
+            let p_bcj_ns = if is_x64 {
+                Some(encode_bcj_planar_bwt_ns_payload(data))
+            } else {
+                None
+            };
+
+            // На обычных бинарных блоках (> 512 КБ) без x64/Precomp/Byte-Shuffle сразу берём LZ-DualProb без траты времени на BWT!
             let run_bwt = !is_bin
-                || n <= 524_288
-                || (has_precomp && !e8e9_should_apply(data))
-                || (!e8e9_should_apply(data) && choose_byte_shuffle_stride(data) > 1);
+                || (n <= 524_288 && !is_x64)
+                || (has_precomp && !is_x64)
+                || (!is_x64 && choose_byte_shuffle_stride(data) > 1);
 
             let mut best_mode = 0u8;
             let mut best_len = n;
@@ -3416,6 +3678,13 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                     best_mode = 4;
                     best_len = p_lz.len();
                     best_owned = Some(p_lz);
+                }
+            }
+            if let Some(p_bcj) = p_bcj_ns {
+                if p_bcj.len() < best_len {
+                    best_mode = 5;
+                    best_len = p_bcj.len();
+                    best_owned = Some(p_bcj);
                 }
             }
 
@@ -3516,6 +3785,9 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     }
     if mode == 4 {
         return decompress_block_lz_dp(data, pos, n);
+    }
+    if mode == 5 {
+        return decompress_block_bcj_planar(data, pos, n);
     }
     if mode != 1 {
         return Err(format!("Неизвестный режим блока: {}", mode));
@@ -4231,7 +4503,7 @@ where
     for block in blocks {
         match block[8] {
             0 => stats.raw += 1,
-            1 | 3 => stats.bwt_ns += 1,
+            1 | 3 | 5 => stats.bwt_ns += 1,
             2 => stats.lzp += 1,
             4 => stats.lz += 1,
             _ => {}

@@ -1,6 +1,6 @@
 [package]
 name = "nscomp"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 description = "Lossless file archiver built around the custom numbers+symbols (BWT-NS) transform, SA-IS BWT, LRM, Pre-LZP, E8/E9, segmented rANS-14, solid multi-file container, and ChaCha20-Poly1305 encryption"
 license = "MIT"

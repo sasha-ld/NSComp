@@ -3945,11 +3945,13 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 None
             };
 
-            // На обычных бинарных блоках (> 512 КБ) без x64/ARM64/Precomp/Float32/Byte-Shuffle сразу берём LZ-DualProb без траты времени на BWT!
+            // На обычных бинарных блоках (> 512 КБ) без x64/ARM64/Precomp/PDF/Float32/Byte-Shuffle сразу берём LZ-DualProb без траты времени на BWT!
             let is_arch = is_x64 || is_arm64;
+            let is_pdf = n >= 8 && data[..n.min(64)].windows(5).any(|w| w == b"%PDF-");
             let run_bwt = !is_bin
                 || (n <= 524_288 && !is_arch)
                 || (has_precomp && !is_arch)
+                || (is_pdf && !is_arch)
                 || (!is_arch && (is_float32_block(data) || choose_byte_shuffle_stride(data) > 1));
 
             let mut best_mode = 0u8;
@@ -3984,8 +3986,11 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 let (bwt, primary) = bwt_encode(&filtered);
                 let mut p_ns = wrap_filtered_payload(flags, esc, filtered.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
 
-                // На небольших блоках (<= 256 КБ) с Pre-LZP также проверяем без Pre-LZP -> 0 регрессий на коде/текстах!
-                if (flags & 2) != 0 && n <= 262_144 {
+                // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS без Pre-LZP (часто бьёт 7-Zip на JSON/XML!)
+                if (flags & 2) != 0
+                    && (flags & 0x38) == 0
+                    && (n <= 262_144 || (n <= 20 * 1024 * 1024 && filtered.len() * 100 >= n * 15))
+                {
                     let raw_flags = flags & 5;
                     let base_buf = if (raw_flags & 4) != 0 {
                         let mut b = data.to_vec();
@@ -5139,6 +5144,12 @@ enum PrecompRec {
         bpp: u8,
         data_len: usize,
     },
+    ProgJpeg {
+        lit_len: usize,
+        hdr_len: usize,
+        payload: Vec<u8>,
+        orig_body_len: usize,
+    },
 }
 
 fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) -> Vec<usize> {
@@ -5217,6 +5228,11 @@ fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) 
             if let Some(info) = crate::ns_jpeg::parse_baseline_jpeg(data, i) {
                 hits.push(i);
                 i = info.jpeg_end;
+                continue;
+            }
+            if let Some(pinfo) = crate::ns_jpeg::parse_progressive_jpeg(data, i) {
+                hits.push(i);
+                i = pinfo.jpeg_end;
                 continue;
             }
             i += 2;
@@ -5472,7 +5488,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
             continue;
         }
 
-        // 0c. Baseline SOF0 JPEG (FF D8 FF): Huffman -> 2D-контекстный DualProb Range Coder (-18%..-25%!)
+        // 0c. Baseline SOF0 & Progressive SOF2 JPEG (FF D8 FF): Huffman -> 2D-контекстный DualProb Range Coder
         if b0 == 0xFF && i + 16 < n && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
             if let Some(info) = crate::ns_jpeg::parse_baseline_jpeg(data, i) {
                 let orig_scan = &data[info.scan_start..info.scan_end];
@@ -5494,6 +5510,33 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                     lit_start = info.scan_end;
                     cur_min_i = info.jpeg_end;
                     continue;
+                }
+            } else if let Some(pinfo) = crate::ns_jpeg::parse_progressive_jpeg(data, i) {
+                if let Some(payload) = crate::ns_jpeg::compress_prog_jpeg(&pinfo, data) {
+                    let hdr_slice = &data[i..pinfo.first_scan_start];
+                    let orig_body = &data[pinfo.first_scan_start..pinfo.eoi_pos];
+                    // Строгая 100% побайтовая самопроверка Progressive SOF2 перед принятием!
+                    if let Ok(rebuilt) = crate::ns_jpeg::decompress_prog_jpeg(hdr_slice, &payload) {
+                        if rebuilt == orig_body {
+                            if expanded.capacity() == 0 {
+                                expanded.reserve(n.min(4 * 1024 * 1024));
+                            }
+                            let lit_len = pinfo.first_scan_start - lit_start;
+                            let hdr_len = pinfo.first_scan_start - i;
+                            expanded.extend_from_slice(&data[lit_start..pinfo.first_scan_start]);
+                            has_jpeg = true;
+                            total_corr += payload.len();
+                            records.push(PrecompRec::ProgJpeg {
+                                lit_len,
+                                hdr_len,
+                                payload,
+                                orig_body_len: orig_body.len(),
+                            });
+                            lit_start = pinfo.eoi_pos;
+                            cur_min_i = pinfo.jpeg_end;
+                            continue;
+                        }
+                    }
                 }
             }
             continue;
@@ -5726,6 +5769,14 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 meta.push(*bpp);
                 write_varint(&mut meta, *data_len);
             }
+            PrecompRec::ProgJpeg { lit_len, hdr_len, payload, orig_body_len } => {
+                meta.push(10u8);
+                write_varint(&mut meta, *lit_len);
+                write_varint(&mut meta, *hdr_len);
+                write_varint(&mut meta, payload.len());
+                meta.extend_from_slice(payload);
+                write_varint(&mut meta, *orig_body_len);
+            }
         }
     }
 
@@ -5946,6 +5997,35 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
                 ));
             }
             out.extend_from_slice(&scan);
+        } else if kind == 10 {
+            let lit_len = read_varint(meta, &mut mpos)?;
+            let hdr_len = read_varint(meta, &mut mpos)?;
+            let payload_len = read_varint(meta, &mut mpos)?;
+            if mpos + payload_len > meta.len() {
+                return Err("Повреждённый поток Progressive NS-JPEG".into());
+            }
+            let payload = &meta[mpos..mpos + payload_len];
+            mpos += payload_len;
+            let expected_body_len = read_varint(meta, &mut mpos)?;
+
+            if epos + lit_len > expanded.len() {
+                return Err("Неожиданный конец литералов Progressive NS-JPEG".into());
+            }
+            out.extend_from_slice(&expanded[epos..epos + lit_len]);
+            epos += lit_len;
+            if hdr_len > out.len() {
+                return Err("Некорректная длина заголовка Progressive NS-JPEG".into());
+            }
+            let hdr_slice = &out[out.len() - hdr_len..];
+            let body = crate::ns_jpeg::decompress_prog_jpeg(hdr_slice, payload)?;
+            if body.len() != expected_body_len {
+                return Err(format!(
+                    "Ошибка длины восстановления Progressive NS-JPEG: {} != {}",
+                    body.len(),
+                    expected_body_len
+                ));
+            }
+            out.extend_from_slice(&body);
         } else {
             return Err(format!("Неизвестный тип записи Precomp: {}", kind));
         }

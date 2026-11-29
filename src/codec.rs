@@ -2610,7 +2610,7 @@ fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Re
 const LZ_MAX_LEN: usize = 273;
 const LZ_HASH3_BITS: usize = 16;
 const LZ_HASH3_SIZE: usize = 1 << LZ_HASH3_BITS;
-const LZ_HASH4_BITS: usize = 20;
+const LZ_HASH4_BITS: usize = 22;
 const LZ_HASH4_SIZE: usize = 1 << LZ_HASH4_BITS;
 
 #[inline]
@@ -2655,18 +2655,18 @@ fn lz_state_short_rep(s: usize) -> usize {
 struct LzLenCoder {
     choice: DualProb,
     choice2: DualProb,
-    low: [[DualProb; 8]; 4],
-    mid: [[DualProb; 8]; 4],
+    low: Vec<[DualProb; 8]>,
+    mid: Vec<[DualProb; 8]>,
     high: [DualProb; 256],
 }
 
 impl LzLenCoder {
-    fn new() -> Self {
+    fn new(num_pos_states: usize) -> Self {
         Self {
             choice: DualProb::new(2048),
             choice2: DualProb::new(2048),
-            low: [[DualProb::new(2048); 8]; 4],
-            mid: [[DualProb::new(2048); 8]; 4],
+            low: vec![[DualProb::new(2048); 8]; num_pos_states],
+            mid: vec![[DualProb::new(2048); 8]; num_pos_states],
             high: [DualProb::new(2048); 256],
         }
     }
@@ -2720,10 +2720,11 @@ impl LzLenCoder {
 }
 
 struct LzDpModel {
-    is_match: [DualProb; 48],     // state(12) * pos_state(4)
+    pos_states: usize,
+    is_match: Vec<DualProb>,     // state(12) * pos_states (4 или 16)
     is_rep: [DualProb; 12],
     is_rep0: [DualProb; 12],
-    is_rep0_long: [DualProb; 48], // state(12) * pos_state(4)
+    is_rep0_long: Vec<DualProb>, // state(12) * pos_states
     is_rep1: [DualProb; 12],
     is_rep2: [DualProb; 12],
     lit_probs: Vec<[DualProb; 0x300]>, // 16 контекстов (lp=2, lc=2): ((pos & 3) << 2) | (prev_byte >> 6)
@@ -2735,17 +2736,18 @@ struct LzDpModel {
 }
 
 impl LzDpModel {
-    fn new() -> Self {
+    fn new(pos_states: usize) -> Self {
         Self {
-            is_match: [DualProb::new(1024); 48],
+            pos_states,
+            is_match: vec![DualProb::new(1024); 12 * pos_states],
             is_rep: [DualProb::new(1024); 12],
             is_rep0: [DualProb::new(2048); 12],
-            is_rep0_long: [DualProb::new(1536); 48],
+            is_rep0_long: vec![DualProb::new(1536); 12 * pos_states],
             is_rep1: [DualProb::new(1536); 12],
             is_rep2: [DualProb::new(1536); 12],
             lit_probs: vec![[DualProb::new(2048); 0x300]; 16],
-            match_len: LzLenCoder::new(),
-            rep_len: LzLenCoder::new(),
+            match_len: LzLenCoder::new(pos_states),
+            rep_len: LzLenCoder::new(pos_states),
             pos_slot: [[DualProb::new(2048); 64]; 4],
             spec_pos: [[DualProb::new(2048); 32]; 10],
             align_probs: [DualProb::new(2048); 16],
@@ -2996,7 +2998,7 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
     let owned_buf: Option<Vec<u8>> = if e8e9_should_apply(raw_data) {
         let mut b = raw_data.to_vec();
         x64_filter_pass(&mut b, true);
-        lz_flags = 1;
+        lz_flags |= 1;
         Some(b)
     } else {
         None
@@ -3007,11 +3009,27 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
     };
 
     let n = data.len();
+    // Для 128-битного GPU-кода (CUDA SASS) и 16-байтных таблиц включаем 16 позиционных состояний (pos & 15)
+    let pos_states = if (lz_flags & 1) == 0 && n >= 65_536 {
+        let sl = n.min(16_384);
+        let off = (n - sl) / 2;
+        let sample = &data[off..off + sl];
+        if stride_delta_entropy(sample, 16) + 0.35 < stride_delta_entropy(sample, 4) {
+            lz_flags |= 2;
+            16usize
+        } else {
+            4usize
+        }
+    } else {
+        4usize
+    };
+    let pos_mask = pos_states - 1;
+
     let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
     let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
     let mut prev = vec![u32::MAX; n];
 
-    let mut model = LzDpModel::new();
+    let mut model = LzDpModel::new(pos_states);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut reps = [1usize; 4];
     let mut state = 0usize;
@@ -3029,7 +3047,7 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
     };
 
     while pos < n {
-        let pos_state = pos & 3;
+        let pos_state = pos & pos_mask;
         let cand = lz_find_best(data, pos, &head3, &head4, &prev, &reps);
         insert_pos(pos, &mut head3, &mut head4, &mut prev);
 
@@ -3051,23 +3069,23 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
         }
 
         if !use_match {
-            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * 4 + pos_state], false);
+            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * model.pos_states + pos_state], false);
             let prev_byte = if pos == 0 { 0 } else { data[pos - 1] };
             let match_byte = if state >= 7 { data[pos - reps[0]] } else { 0 };
-            model.encode_lit(&mut rc, data[pos], prev_byte, pos_state, state, match_byte);
+            model.encode_lit(&mut rc, data[pos], prev_byte, pos & 3, state, match_byte);
             state = lz_state_lit(state);
             pos += 1;
         } else {
-            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * 4 + pos_state], true);
+            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * model.pos_states + pos_state], true);
             if let Some(r_idx) = cand.rep_idx {
                 BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
                 if r_idx == 0 {
                     BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
                     if cand.len == 1 {
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * 4 + pos_state], false);
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * model.pos_states + pos_state], false);
                         state = lz_state_short_rep(state);
                     } else {
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * 4 + pos_state], true);
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * model.pos_states + pos_state], true);
                         model.rep_len.encode(&mut rc, cand.len, pos_state);
                         state = lz_state_rep(state);
                     }
@@ -3137,15 +3155,17 @@ fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result
     let mut rc = RangeDecoder::new(&data[*pos..*pos + rc_len])?;
     *pos += rc_len;
 
-    let mut model = LzDpModel::new();
+    let pos_states = if (lz_flags & 2) != 0 { 16usize } else { 4usize };
+    let pos_mask = pos_states - 1;
+    let mut model = LzDpModel::new(pos_states);
     let mut out = Vec::with_capacity(orig_n);
     let mut reps = [1usize; 4];
     let mut state = 0usize;
 
     while out.len() < orig_n {
         let cur_pos = out.len();
-        let pos_state = cur_pos & 3;
-        if !BwtNsModel::dec_bit(&mut rc, &mut model.is_match[state * 4 + pos_state]) {
+        let pos_state = cur_pos & pos_mask;
+        if !BwtNsModel::dec_bit(&mut rc, &mut model.is_match[state * model.pos_states + pos_state]) {
             let prev_byte = if cur_pos == 0 { 0 } else { out[cur_pos - 1] };
             let match_byte = if state >= 7 {
                 if reps[0] == 0 || reps[0] > cur_pos {
@@ -3155,13 +3175,13 @@ fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result
             } else {
                 0
             };
-            let b = model.decode_lit(&mut rc, prev_byte, pos_state, state, match_byte);
+            let b = model.decode_lit(&mut rc, prev_byte, cur_pos & 3, state, match_byte);
             out.push(b);
             state = lz_state_lit(state);
         } else {
             let (dist, len) = if BwtNsModel::dec_bit(&mut rc, &mut model.is_rep[state]) {
                 if BwtNsModel::dec_bit(&mut rc, &mut model.is_rep0[state]) {
-                    if !BwtNsModel::dec_bit(&mut rc, &mut model.is_rep0_long[state * 4 + pos_state]) {
+                    if !BwtNsModel::dec_bit(&mut rc, &mut model.is_rep0_long[state * model.pos_states + pos_state]) {
                         state = lz_state_short_rep(state);
                         (reps[0], 1usize)
                     } else {
@@ -3392,8 +3412,8 @@ fn bcj_planar_decode(
         }
     }
 
-    if out.len() != orig_n {
-        return Err(format!("Ошибка длины BCJ-Planar: {} != {}", out.len(), orig_n));
+    if out.len() != orig_n || cp != calls.len() || jp != jumps.len() || dp != datas.len() {
+        return Err(format!("Ошибка целостности BCJ-Planar: {} != {}", out.len(), orig_n));
     }
     Ok(out)
 }
@@ -3428,8 +3448,11 @@ fn encode_substream_bwt_ns(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_substream_bwt_ns(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
+fn decode_substream_bwt_ns(data: &[u8], pos: &mut usize, max_n: usize) -> Result<Vec<u8>, String> {
     let n = read_varint(data, pos)?;
+    if n > max_n {
+        return Err("Некорректный размер подпотока BCJ-Planar".into());
+    }
     if n == 0 {
         return Ok(Vec::new());
     }
@@ -3473,10 +3496,10 @@ fn encode_bcj_planar_bwt_ns_payload(data: &[u8]) -> Vec<u8> {
 }
 
 fn decompress_block_bcj_planar(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
-    let main_stm = decode_substream_bwt_ns(data, pos)?;
-    let call_p = decode_substream_bwt_ns(data, pos)?;
-    let jump_p = decode_substream_bwt_ns(data, pos)?;
-    let data_p = decode_substream_bwt_ns(data, pos)?;
+    let main_stm = decode_substream_bwt_ns(data, pos, orig_n)?;
+    let call_p = decode_substream_bwt_ns(data, pos, orig_n)?;
+    let jump_p = decode_substream_bwt_ns(data, pos, orig_n)?;
+    let data_p = decode_substream_bwt_ns(data, pos, orig_n)?;
     bcj_planar_decode(&main_stm, &call_p, &jump_p, &data_p, orig_n)
 }
 
@@ -3628,12 +3651,24 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 }
             }
             let p_lz = encode_lz_dp_payload(data);
-            if p_lz.len() < best_p.len() && p_lz.len() < n {
-                wrap_block(n, 4, &p_lz)
-            } else if best_p.len() < n {
-                wrap_block(n, 3, &best_p)
-            } else {
-                wrap_block(n, 0, data)
+            let mut best_mode = if best_p.len() < n { 3u8 } else { 0u8 };
+            let mut best_len = if best_mode == 3 { best_p.len() } else { n };
+            let mut best_buf: Option<Vec<u8>> = if best_mode == 3 { Some(best_p) } else { None };
+            if p_lz.len() < best_len {
+                best_mode = 4;
+                best_len = p_lz.len();
+                best_buf = Some(p_lz);
+            }
+            if e8e9_should_apply(data) {
+                let p_bcj = encode_bcj_planar_bwt_ns_payload(data);
+                if p_bcj.len() < best_len {
+                    best_mode = 5;
+                    best_buf = Some(p_bcj);
+                }
+            }
+            match best_buf {
+                Some(ref buf) => wrap_block(n, best_mode, buf),
+                None => wrap_block(n, 0, data),
             }
         }
         CompressMode::Auto => {
@@ -4098,7 +4133,7 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
         if prev != u32::MAX {
             let p = prev as usize;
-            if data[p..p + 8] == data[i..i + 8] {
+            if p < i && data[p..p + 8] == data[i..i + 8] {
                 // Расширяем назад (не залезая за lit_start и за 0)
                 let mut m_start = i;
                 let mut p_start = p;
@@ -4113,8 +4148,12 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
                     m_end += 1;
                     p_end += 1;
                 }
-                let mlen = m_end - m_start;
-                if mlen >= LRM_MIN_MATCH {
+                let raw_mlen = m_end - m_start;
+                // Сохраняем 16-байтную фазу выравнивания (pos % 16) для GPU/SIMD/структур,
+                // строго гарантируя m_end > i (чтобы курсор i никогда не откатывался назад!)
+                let mlen = raw_mlen & !15;
+                if mlen >= LRM_MIN_MATCH && m_start + mlen > i {
+                    m_end = m_start + mlen;
                     let lit_len = m_start - lit_start;
                     let dist = m_start - p_start;
                     literals.extend_from_slice(&data[lit_start..m_start]);

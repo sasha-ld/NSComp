@@ -320,4 +320,140 @@ mod tests {
         let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
         assert_eq!(dec, png, "multi-IDAT PNG must restore 100% bit-for-bit!");
     }
+
+    #[test]
+    fn wav_pcm16_stereo_mid_side_delta2_roundtrip() {
+        let frames = 16_384usize; // 64 КБ stereo 16-bit PCM
+        let mut pcm = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let t = i as f64;
+            let base = (t * 0.0628).sin() * 14000.0 + (t * 0.19).cos() * 4000.0;
+            let side = (t * 0.0314).sin() * 900.0;
+            let l = (base + side).round() as i16;
+            let r = (base - side).round() as i16;
+            pcm.extend_from_slice(&l.to_le_bytes());
+            pcm.extend_from_slice(&r.to_le_bytes());
+        }
+        let info_chunk = b"NSComp v0.19 test"; // 17 байт -> 1 байт RIFF padding!
+        let riff_payload_len = 4 + (8 + 16) + (8 + info_chunk.len() + 1) + (8 + pcm.len());
+        let mut wav = Vec::with_capacity(8 + riff_payload_len);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(riff_payload_len as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        // fmt chunk (16 bytes, PCM=1, stereo=2, 44100 Hz, 16-bit)
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&(44100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        // JUNK chunk с нечётной длиной (проверка RIFF 2-byte alignment)
+        wav.extend_from_slice(b"JUNK");
+        wav.extend_from_slice(&(info_chunk.len() as u32).to_le_bytes());
+        wav.extend_from_slice(info_chunk);
+        wav.push(0u8);
+        // data chunk
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+
+        let (comp, st) = compress_bytes_with_progress(&wav, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert_eq!(st.precomp, 1, "expected WAV PCM-16 prefilter to activate");
+        assert!(
+            comp.len() < wav.len() * 45 / 100,
+            "expected strong WAV PCM-16 compression: {} -> {}",
+            wav.len(),
+            comp.len()
+        );
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, wav, "WAV PCM-16 must restore 100% bit-for-bit!");
+    }
+
+    #[test]
+    fn float32_planar_weights_roundtrip() {
+        let count = 16_384usize;
+        let mut raw = Vec::with_capacity(count * 4 + 3);
+        let mut x: u32 = 0x1234_5678;
+        for i in 0..count {
+            let val: f32 = match i {
+                0 => 0.0f32,
+                1 => -0.0f32,
+                2 => f32::INFINITY,
+                3 => f32::NEG_INFINITY,
+                4 => f32::NAN,
+                _ => {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let t = i as f32;
+                    let noise = (((x >> 24) as f32) / 255.0 - 0.5) * 0.002;
+                    (t * 0.025).sin() * 0.45 + (t * 0.071).cos() * 0.12 + noise
+                }
+            };
+            raw.extend_from_slice(&val.to_le_bytes());
+        }
+        // Нечётный хвост 3 байта для проверки 100% обратимости на любой длине
+        raw.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+
+        let (comp, st) = compress_bytes_with_progress(&raw, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert!(st.bwt_ns >= 1, "expected Float32-Planar BWT-NS to win");
+        assert!(
+            comp.len() < raw.len() * 78 / 100,
+            "expected strong Float32-Planar compression: {} -> {}",
+            raw.len(),
+            comp.len()
+        );
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, raw, "Float32-Planar must restore 100% bit-for-bit (including NaN/-0.0/tail)!");
+    }
+
+    #[test]
+    fn arm64_bcj_planar_roundtrip() {
+        let insns = 8192usize; // 32 КБ синтетического AArch64-кода
+        let mut raw = Vec::with_capacity(insns * 4 + 2);
+        let targets: [u32; 4] = [64, 512, 2048, 4096];
+        let pages: [u32; 4] = [1, 2, 3, 5];
+        for idx in 0..insns {
+            let w: u32 = match idx % 16 {
+                0 => 0xA9BF_7BFD, // STP x29, x30, [sp, #-16]!
+                1 => 0x9100_03FD, // MOV x29, sp
+                2 | 6 | 10 => {
+                    // BL target (PC-relative imm26)
+                    let t = targets[(idx / 4) % targets.len()];
+                    let imm26 = t.wrapping_sub(idx as u32) & 0x03FF_FFFF;
+                    0x9400_0000 | imm26
+                }
+                3 | 9 => {
+                    // ADRP x0, page (PC-relative imm21)
+                    let p = pages[(idx / 3) % pages.len()];
+                    let pc_page = (idx as u32) >> 10;
+                    let imm21 = p.wrapping_sub(pc_page) & 0x001F_FFFF;
+                    0x9000_0000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5)
+                }
+                13 => {
+                    // B target
+                    let t = targets[idx % targets.len()];
+                    let imm26 = t.wrapping_sub(idx as u32) & 0x03FF_FFFF;
+                    0x1400_0000 | imm26
+                }
+                14 => 0xA8C1_7BFD, // LDP x29, x30, [sp], #16
+                15 => 0xD65F_03C0, // RET
+                _ => 0xAA00_03E0 | (((idx as u32) & 7) << 16) | ((idx as u32) & 7), // MOV Xd, Xm
+            };
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        // Нечётный хвост 2 байта
+        raw.extend_from_slice(&[0x42, 0x99]);
+
+        let (comp, st) = compress_bytes_with_progress(&raw, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert!(st.bwt_ns >= 1, "expected ARM64 BCJ-Planar (mode 6) BWT-NS to win");
+        assert!(
+            comp.len() < raw.len() * 15 / 100,
+            "expected huge ARM64 BCJ-Planar compression: {} -> {}",
+            raw.len(),
+            comp.len()
+        );
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, raw, "ARM64 BCJ-Planar must restore 100% bit-for-bit!");
+    }
 }

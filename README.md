@@ -5,26 +5,26 @@
 A fast, lossless file archiver in pure Rust built around an original forward-looking post-BWT transform **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** (proposed by **A. Ksenofontov, 2026**) paired with a hybrid **`LZ-DualProb`** binary engine.
 
 ## Key Features
-- **Hybrid `NS12` Compression Engine (`v0.18`, 100% backward-compatible with `NS11`):**
-  - **Text / JSON / Code / Office / PDF / PNG / x86-64 Code → `BWT-NS v2` (`mode = 3` & `mode = 5`):**
+- **Hybrid `NS12` Compression Engine (`v0.19`, 100% backward-compatible with `NS11`):**
+  - **Text / JSON / Code / Office / PDF / PNG / WAV / Float32 / x86-64 & ARM64 Code → `BWT-NS v2` (`mode = 3`, `mode = 5`, `mode = 6`):**
     - BWT run-collapsing + `pos + 1` skip + `NUM_CAP = 5` + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]` bonus
-    - **`BCJ-Planar` (`mode = 5`)**: bijectively extracts `rel32` displacements (`E8/E9`, `0F 80..8F Jcc`, `48/4C 8D RIP-LEA`, `FF 15/25`) into 3 Big-Endian planar target streams + clean opcode skeleton, all compressed with `BWT-NS v2` — beats `7-Zip` even on 385 MB x86-64 DLLs!
-    - `Byte-Shuffle (stride 2/4/8/16)` prefilter for numeric arrays & tables + `Pre-BWT LZP(12)`
+    - **`BCJ-Planar` (`mode = 5` x86-64 & `mode = 6` ARM64)**: bijectively extracts x86-64 `rel32` displacements (`E8/E9`, `0F 80..8F Jcc`, `48/4C 8D RIP-LEA`, `FF 15/25`) and **ARM64 `BL`/`B` (26-bit) + `ADRP` (21-bit)** into planar streams, all compressed with `BWT-NS v2` — beats `7-Zip` even on 385 MB x86-64 DLLs!
+    - **`IEEE-754 Float32-Planar` (`v0.19`)**: bijective `rotate_left(1)` (aligning the full 8-bit exponent into 1 byte) + `Planar(4)` for neural weights, 3D meshes & scientific arrays, plus `Byte-Shuffle (stride 2/4/8/16)` + `Pre-BWT LZP(12)`
   - **Executables / Binaries / PDB → `LZ-DualProb` (`mode = 4`):**
     - UTF-8-safe binary block detector (`is_binary_block`, never false-triggers on Russian/CJK UTF-8 text)
     - Extended bijective x86-64 filter (`E8/E9` + `0F 80..8F Jcc` + `48/4C 8D RIP-LEA` + `FF 15/25`)
-    - 4-slot repeat distance cache (`rep0..rep3` + 1-byte `rep0_short`), `pos & 3` alignment contexts, `match_byte` literal tree, `hash3 + hash4` chains, `align_probs` LSB-first distance bits, and 1-step lazy matching
+    - 4-slot repeat distance cache (`rep0..rep3` + 1-byte `rep0_short`), `pos & 3` alignment contexts, `match_byte` literal tree, `hash3 + hash4` chains with adaptive depth, `align_probs` LSB-first distance bits, and 1-step lazy matching
   - **Shared 64-bit Adaptive Binary Range Coder (`DualProb`)** (`>> 4` fast + `>> 7` slow, 0 bytes of frequency tables)
-  - **Transparent `Deflate / Zlib / Multi-Chunk PNG` Preflate (`v0.15`–`v0.18`, `preflate-rs`):**
-    - Automatically unpacks `Deflate` (`PK\x03\x04`: `.docx`, `.xlsx`, `.pptx`, `.epub`, `.jar`, `.apk`, `.zip`), `Zlib` (`78 01/5E/9C/DA`: `.pdf`, `zlib`), and **multi-chunk `PNG` (`\x89PNG`)** streams into the solid `LRM + BWT-NS` pipeline with **100% bit-for-bit verified reconstruction**
-    - **Bijective 2D PNG Image Transform (`v0.18`)**: stitches multi-`IDAT` chunks, removes PNG scanline filters (preserving exact filter bytes), applies lossless `SubtractGreen (u8) + Planar + 2D MED` prediction into `BWT-NS v2`, shrinking PNGs and PNG-heavy `.docx` files by **−38%..−47%** beyond PNG / `7-Zip`!
-    - Fast 128-byte probe + `BTYPE=0` (`LEN == !NLEN`) rejection + reusable scratch buffer to eliminate false-positive overhead on multi-GB binary/ISO images
-  - Whole-file content-defined **Long-Range Matcher (`LRM`)**, lock-free `AtomicUsize` **work-stealing** multi-threaded block compression & decompression, 8-window noise classifier
+  - **Transparent `Deflate / Zlib / Multi-Chunk PNG / WAV PCM-16` Precomp (`v0.15`–`v0.19`, `preflate-rs`):**
+    - Automatically unpacks `Deflate` (`PK\x03\x04`: `.docx`, `.xlsx`, `.pptx`, `.epub`, `.jar`, `.apk`, `.zip`), `Zlib` (`78 01/5E/9C/DA`: `.pdf`, `zlib`), **multi-chunk `PNG` (`\x89PNG`)**, and **`WAV PCM-16` (`RIFF/WAVE`)** streams into the solid `LRM + BWT-NS` pipeline with **100% bit-for-bit verified reconstruction**
+    - **Bijective 2D PNG Image Transform (`v0.18`)**: stitches multi-`IDAT` chunks, removes PNG scanline filters (preserving exact filter bytes), applies lossless `SubtractGreen (u8) + Planar + 2D MED` into `BWT-NS v2` (**−38%..−47%** beyond PNG / `7-Zip`!)
+    - **Bijective WAV PCM-16 Audio Transform (`v0.19`)**: exact `RIFF/WAVE` chunk parsing + Stereo Mid/Side + 2nd-order `Δ²` predictor + ZigZag + `Hi/Lo` planar into `BWT-NS v2`
+    - Multi-threaded candidate scanner + SWAR 8-byte/cycle **Long-Range Matcher (`LRM`)** + lock-free `AtomicUsize` **work-stealing** + pipelined background chunk writer
 - **Streaming Solid Multi-File Container (`NSCA Chunked`) & Encryption:**
-  - Streaming chunked solid packing & extraction (bounded ~128 MB RAM even on multi-GB folders) with per-file **CRC32** verification and `< 1 ms` TOC seek
+  - Streaming chunked solid packing & extraction (bounded RAM even on multi-GB folders/ISOs) with per-file **CRC32** verification and `< 1 ms` TOC seek
   - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
   - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
-- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.18.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
+- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.19.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
 ## Prior Art & Originality
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]`.

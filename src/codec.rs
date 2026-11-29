@@ -432,6 +432,86 @@ fn byte_shuffle_decode(data: &[u8], stride: usize) -> Vec<u8> {
     out
 }
 
+// --- Биективный префильтр IEEE-754 Float32: rotate_left(1) совмещает всю 8-битную экспоненту в 1 байт + Planar(4) ---
+fn is_float32_block(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 4096 {
+        return false;
+    }
+    let sl = (n.min(16_384)) & !3;
+    let off = ((n - sl) / 2) & !3;
+    let sample = &data[off..off + sl];
+    let count = sl / 4;
+    if count < 512 {
+        return false;
+    }
+
+    let mut plausible = 0usize;
+    let mut non_zero = 0usize;
+    let mut cnt_rot_b3 = [0u32; 256];
+    for i in 0..count {
+        let v = u32::from_le_bytes(sample[i * 4..i * 4 + 4].try_into().unwrap());
+        let exp = (v >> 23) & 0xFF;
+        if v == 0 || v == 0x8000_0000 {
+            plausible += 1;
+        } else if (105..=145).contains(&exp) {
+            plausible += 1;
+            non_zero += 1;
+        }
+        cnt_rot_b3[(v.rotate_left(1) >> 24) as usize] += 1;
+    }
+
+    if plausible * 100 < count * 75 || non_zero * 4 < count {
+        return false;
+    }
+    let cf = count as f64;
+    let mut h_rot = 0.0f64;
+    for b in 0..256 {
+        if cnt_rot_b3[b] > 0 {
+            let p = (cnt_rot_b3[b] as f64) / cf;
+            h_rot -= p * p.log2();
+        }
+    }
+    h_rot < 4.8
+}
+
+fn float32_planar_encode(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let count = n / 4;
+    let mut out = vec![0u8; n];
+    for i in 0..count {
+        let v = u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap()).rotate_left(1);
+        out[i] = (v >> 24) as u8;
+        out[count + i] = (v >> 16) as u8;
+        out[2 * count + i] = (v >> 8) as u8;
+        out[3 * count + i] = v as u8;
+    }
+    let rem = count * 4;
+    if rem < n {
+        out[rem..].copy_from_slice(&data[rem..]);
+    }
+    out
+}
+
+fn float32_planar_decode(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let count = n / 4;
+    let mut out = vec![0u8; n];
+    for i in 0..count {
+        let rot = ((data[i] as u32) << 24)
+            | ((data[count + i] as u32) << 16)
+            | ((data[2 * count + i] as u32) << 8)
+            | (data[3 * count + i] as u32);
+        let v = rot.rotate_right(1);
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let rem = count * 4;
+    if rem < n {
+        out[rem..].copy_from_slice(&data[rem..]);
+    }
+    out
+}
+
 // --- Биективный x86/x64 фильтр (E8/E9 + 0F 80..8F Jcc + 48/4C 8D RIP-LEA + FF 15/25 RIP-CALL/JMP) ---
 #[inline]
 fn x64_transform_rel32(buf: &mut [u8], disp_off: usize, pos: i32, n: i32, encode: bool) {
@@ -705,17 +785,23 @@ fn apply_bwt_prefilters(data: &[u8]) -> (Vec<u8>, u8, u8) {
         work_buf = Some(buf);
         flags |= 4; // расширенный x86-64 фильтр (E8/E9 + Jcc + RIP-LEA + FF 15/25)
     } else if is_binary_block(data) {
-        // Byte-Shuffle (stride 2/4/8/16) только для бинарных блоков (не ломает 2-байтный русский UTF-8!)
-        let stride = choose_byte_shuffle_stride(data);
-        if stride > 1 {
-            work_buf = Some(byte_shuffle_encode(data, stride));
-            flags |= match stride {
-                2 => 1 << 3,
-                4 => 2 << 3,
-                8 => 3 << 3,
-                16 => 4 << 3,
-                _ => 0,
-            };
+        if is_float32_block(data) {
+            // IEEE-754 Float32: rotate_left(1) + Planar(4) (shuf_code = 5)
+            work_buf = Some(float32_planar_encode(data));
+            flags |= 5 << 3;
+        } else {
+            // Byte-Shuffle (stride 2/4/8/16) только для бинарных блоков (не ломает 2-байтный русский UTF-8!)
+            let stride = choose_byte_shuffle_stride(data);
+            if stride > 1 {
+                work_buf = Some(byte_shuffle_encode(data, stride));
+                flags |= match stride {
+                    2 => 1 << 3,
+                    4 => 2 << 3,
+                    8 => 3 << 3,
+                    16 => 4 << 3,
+                    _ => 0,
+                };
+            }
         }
     }
 
@@ -3530,6 +3616,131 @@ fn decompress_block_bcj_planar(data: &[u8], pos: &mut usize, orig_n: usize) -> R
     bcj_planar_decode(&main_stm, &call_p, &jump_p, &data_p, orig_n)
 }
 
+// --- Режим 6 (NS12 v0.19): ARM64 (AArch64) BCJ-Planar (BL + B + ADRP -> 4 плоскости -> BWT-NS v2) ---
+fn arm64_should_apply(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 16_384 || e8e9_should_apply(data) {
+        return false;
+    }
+    let sl = n.min(65_536) & !3;
+    let off = ((n - sl) / 2) & !3;
+    let sample = &data[off..off + sl];
+    let count = sl / 4;
+    let mut ret_cnt = 0usize;
+    let mut stp_cnt = 0usize;
+    let mut bl_adrp_cnt = 0usize;
+    for i in 0..count {
+        let w = u32::from_le_bytes(sample[i * 4..i * 4 + 4].try_into().unwrap());
+        if w == 0xD65F_03C0 {
+            ret_cnt += 1;
+        } else if (w & 0xFFC0_7FFF) == 0xA980_7BFD || (w & 0x7FC0_7FFF) == 0x2900_7BFD {
+            stp_cnt += 1;
+        }
+        if (w & 0xFC00_0000) == 0x9400_0000 || (w & 0x9F00_0000) == 0x9000_0000 {
+            bl_adrp_cnt += 1;
+        }
+    }
+    (ret_cnt >= 3 || stp_cnt >= 4) && bl_adrp_cnt >= 24
+}
+
+fn arm64_bcj_planar_encode(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let n = data.len();
+    let k = n / 4;
+    let tail = n & 3;
+    let mut p3 = Vec::with_capacity(k);
+    let mut p2 = Vec::with_capacity(k);
+    let mut p1 = Vec::with_capacity(k);
+    let mut p0 = Vec::with_capacity(k + tail);
+
+    for idx in 0..k {
+        let mut w = u32::from_le_bytes(data[idx * 4..idx * 4 + 4].try_into().unwrap());
+        let top6 = w & 0xFC00_0000;
+        if top6 == 0x9400_0000 || top6 == 0x1400_0000 {
+            // BL / B (26-bit PC-relative word offset)
+            let imm26 = w & 0x03FF_FFFF;
+            let abs26 = imm26.wrapping_add(idx as u32) & 0x03FF_FFFF;
+            w = top6 | abs26;
+        } else if (w & 0x9F00_0000) == 0x9000_0000 {
+            // ADRP Xd, imm21 (21-bit PC-relative 4KB page offset)
+            let immlo = (w >> 29) & 3;
+            let immhi = (w >> 5) & 0x0007_FFFF;
+            let imm21 = (immhi << 2) | immlo;
+            let pc_page = (idx as u32) >> 10;
+            let abs21 = imm21.wrapping_add(pc_page) & 0x001F_FFFF;
+            w = (w & 0x9F00_001F) | ((abs21 & 3) << 29) | (((abs21 >> 2) & 0x0007_FFFF) << 5);
+        }
+        p3.push((w >> 24) as u8);
+        p2.push((w >> 16) as u8);
+        p1.push((w >> 8) as u8);
+        p0.push(w as u8);
+    }
+    if tail > 0 {
+        p0.extend_from_slice(&data[k * 4..]);
+    }
+    (p3, p2, p1, p0)
+}
+
+fn arm64_bcj_planar_decode(
+    p3: &[u8],
+    p2: &[u8],
+    p1: &[u8],
+    p0: &[u8],
+    orig_n: usize,
+) -> Result<Vec<u8>, String> {
+    let k = orig_n / 4;
+    let tail = orig_n & 3;
+    if p3.len() != k || p2.len() != k || p1.len() != k || p0.len() != k + tail {
+        return Err("Некорректные длины плоскостей ARM64 BCJ-Planar".into());
+    }
+    let mut out = Vec::with_capacity(orig_n);
+    for idx in 0..k {
+        let mut w = ((p3[idx] as u32) << 24)
+            | ((p2[idx] as u32) << 16)
+            | ((p1[idx] as u32) << 8)
+            | (p0[idx] as u32);
+        let top6 = w & 0xFC00_0000;
+        if top6 == 0x9400_0000 || top6 == 0x1400_0000 {
+            let abs26 = w & 0x03FF_FFFF;
+            let imm26 = abs26.wrapping_sub(idx as u32) & 0x03FF_FFFF;
+            w = top6 | imm26;
+        } else if (w & 0x9F00_0000) == 0x9000_0000 {
+            let immlo = (w >> 29) & 3;
+            let immhi = (w >> 5) & 0x0007_FFFF;
+            let abs21 = (immhi << 2) | immlo;
+            let pc_page = (idx as u32) >> 10;
+            let imm21 = abs21.wrapping_sub(pc_page) & 0x001F_FFFF;
+            w = (w & 0x9F00_001F) | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x0007_FFFF) << 5);
+        }
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    if tail > 0 {
+        out.extend_from_slice(&p0[k..]);
+    }
+    Ok(out)
+}
+
+fn encode_arm64_bcj_planar_payload(data: &[u8]) -> Vec<u8> {
+    let (p3, p2, p1, p0) = arm64_bcj_planar_encode(data);
+    let c3 = encode_substream_bwt_ns(&p3);
+    let c2 = encode_substream_bwt_ns(&p2);
+    let c1 = encode_substream_bwt_ns(&p1);
+    let c0 = encode_substream_bwt_ns(&p0);
+    let mut payload = Vec::with_capacity(c3.len() + c2.len() + c1.len() + c0.len());
+    payload.extend_from_slice(&c3);
+    payload.extend_from_slice(&c2);
+    payload.extend_from_slice(&c1);
+    payload.extend_from_slice(&c0);
+    payload
+}
+
+fn decompress_block_arm64_bcj_planar(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    let p3 = decode_substream_bwt_ns(data, pos, orig_n)?;
+    let p2 = decode_substream_bwt_ns(data, pos, orig_n)?;
+    let p1 = decode_substream_bwt_ns(data, pos, orig_n)?;
+    let p0 = decode_substream_bwt_ns(data, pos, orig_n)?;
+    arm64_bcj_planar_decode(&p3, &p2, &p1, &p0, orig_n)
+}
+
 // --- Режим 2: быстрый LZP (4-байтный мультипликативный хеш на u32) + rANS ---
 #[inline]
 fn lzp_hash4(data: &[u8], i: usize) -> usize {
@@ -3692,6 +3903,12 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                     best_mode = 5;
                     best_buf = Some(p_bcj);
                 }
+            } else if arm64_should_apply(data) {
+                let p_arm = encode_arm64_bcj_planar_payload(data);
+                if p_arm.len() < best_len {
+                    best_mode = 6;
+                    best_buf = Some(p_arm);
+                }
             }
             match best_buf {
                 Some(ref buf) => wrap_block(n, best_mode, buf),
@@ -3710,6 +3927,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
 
             let is_bin = is_binary_block(data);
             let is_x64 = is_bin && e8e9_should_apply(data);
+            let is_arm64 = is_bin && !is_x64 && arm64_should_apply(data);
 
             // На бинарных блоках (exe/dll/pdb/таблицы) запускаем LZ-DualProb (mode = 4)
             let p_lz_dp = if is_bin {
@@ -3718,18 +3936,21 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 None
             };
 
-            // На x86-64 коде дополнительно запускаем BCJ-Planar + 100% BWT-NS v2 (mode = 5) — бьёт 7-Zip -mx=9 на крупных DLL!
+            // На x86-64 / ARM64 коде дополнительно запускаем BCJ-Planar + 100% BWT-NS v2 (mode = 5 / mode = 6)
             let p_bcj_ns = if is_x64 {
-                Some(encode_bcj_planar_bwt_ns_payload(data))
+                Some((5u8, encode_bcj_planar_bwt_ns_payload(data)))
+            } else if is_arm64 {
+                Some((6u8, encode_arm64_bcj_planar_payload(data)))
             } else {
                 None
             };
 
-            // На обычных бинарных блоках (> 512 КБ) без x64/Precomp/Byte-Shuffle сразу берём LZ-DualProb без траты времени на BWT!
+            // На обычных бинарных блоках (> 512 КБ) без x64/ARM64/Precomp/Float32/Byte-Shuffle сразу берём LZ-DualProb без траты времени на BWT!
+            let is_arch = is_x64 || is_arm64;
             let run_bwt = !is_bin
-                || (n <= 524_288 && !is_x64)
-                || (has_precomp && !is_x64)
-                || (!is_x64 && choose_byte_shuffle_stride(data) > 1);
+                || (n <= 524_288 && !is_arch)
+                || (has_precomp && !is_arch)
+                || (!is_arch && (is_float32_block(data) || choose_byte_shuffle_stride(data) > 1));
 
             let mut best_mode = 0u8;
             let mut best_len = n;
@@ -3742,9 +3963,9 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                     best_owned = Some(p_lz);
                 }
             }
-            if let Some(p_bcj) = p_bcj_ns {
+            if let Some((bcj_mode, p_bcj)) = p_bcj_ns {
                 if p_bcj.len() < best_len {
-                    best_mode = 5;
+                    best_mode = bcj_mode;
                     best_len = p_bcj.len();
                     best_owned = Some(p_bcj);
                 }
@@ -3803,7 +4024,9 @@ fn undo_bwt_prefilters(mut buf: Vec<u8>, flags: u8, esc: u8, orig_n: usize) -> R
         buf = pre_lzp_decode(&buf, esc, orig_n)?;
     }
     let shuf_code = (flags >> 3) & 7;
-    if shuf_code != 0 {
+    if shuf_code == 5 {
+        buf = float32_planar_decode(&buf);
+    } else if shuf_code != 0 {
         let stride = match shuf_code {
             1 => 2,
             2 => 4,
@@ -3850,6 +4073,9 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     }
     if mode == 5 {
         return decompress_block_bcj_planar(data, pos, n);
+    }
+    if mode == 6 {
+        return decompress_block_arm64_bcj_planar(data, pos, n);
     }
     if mode != 1 {
         return Err(format!("Неизвестный режим блока: {}", mode));
@@ -4523,6 +4749,113 @@ fn png_pixels_decode(enc: &[u8], width: usize, height: usize, color_type: u8) ->
     Ok(raw)
 }
 
+// --- Биективный префильтр WAV PCM-16 (RIFF/WAVE): Stereo Mid/Side + 2nd-order Δ² + ZigZag + Hi/Lo Planar ---
+fn parse_wav_pcm16(data: &[u8], start: usize) -> Option<(usize, usize, u8)> {
+    let n = data.len();
+    if start + 44 > n || &data[start..start + 4] != b"RIFF" || &data[start + 8..start + 12] != b"WAVE" {
+        return None;
+    }
+    let riff_sz = u32::from_le_bytes(data[start + 4..start + 8].try_into().unwrap()) as usize;
+    let riff_end = start.saturating_add(8).saturating_add(riff_sz).min(n);
+    let mut cp = start + 12;
+    let mut channels = 0u8;
+    let mut fmt_ok = false;
+
+    while cp + 8 <= riff_end {
+        let cid = &data[cp..cp + 4];
+        let clen = u32::from_le_bytes(data[cp + 4..cp + 8].try_into().unwrap()) as usize;
+        let payload_off = cp + 8;
+        if payload_off + clen > n {
+            return None;
+        }
+        if cid == b"fmt " && clen >= 16 {
+            let audio_fmt = u16::from_le_bytes([data[payload_off], data[payload_off + 1]]);
+            let ch = u16::from_le_bytes([data[payload_off + 2], data[payload_off + 3]]);
+            let bps = u16::from_le_bytes([data[payload_off + 14], data[payload_off + 15]]);
+            if audio_fmt == 1 && (ch == 1 || ch == 2) && bps == 16 {
+                channels = ch as u8;
+                fmt_ok = true;
+            } else {
+                return None;
+            }
+        } else if cid == b"data" && fmt_ok {
+            let frame_sz = (channels as usize) * 2;
+            let usable = (clen / frame_sz) * frame_sz;
+            if usable >= 4096 {
+                return Some((payload_off, usable, channels));
+            }
+            return None;
+        }
+        let step = clen + (clen & 1); // RIFF чанки выровнены по 2 байта
+        cp = payload_off.saturating_add(step);
+    }
+    None
+}
+
+fn wav_pcm16_encode(raw: &[u8], channels: u8) -> Vec<u8> {
+    let ch = channels as usize;
+    let frames = raw.len() / (ch * 2);
+    let mut out = vec![0u8; raw.len()];
+    let mut p1 = [0i16; 2];
+    let mut p2 = [0i16; 2];
+
+    for f in 0..frames {
+        let base = f * ch * 2;
+        let s0 = i16::from_le_bytes([raw[base], raw[base + 1]]);
+        let vals = if ch == 2 {
+            let s1 = i16::from_le_bytes([raw[base + 2], raw[base + 3]]);
+            [s0, s1.wrapping_sub(s0)] // Биективное Stereo Mid/Side: (L, R - L)
+        } else {
+            [s0, 0]
+        };
+
+        for c in 0..ch {
+            let cur = vals[c];
+            let pred = p1[c].wrapping_mul(2).wrapping_sub(p2[c]);
+            let res = cur.wrapping_sub(pred);
+            p2[c] = p1[c];
+            p1[c] = cur;
+            let zz = ((res << 1) ^ (res >> 15)) as u16;
+            let ch_off = c * frames * 2;
+            out[ch_off + f] = (zz >> 8) as u8;
+            out[ch_off + frames + f] = (zz & 0xFF) as u8;
+        }
+    }
+    out
+}
+
+fn wav_pcm16_decode(enc: &[u8], channels: u8) -> Result<Vec<u8>, String> {
+    let ch = channels as usize;
+    if (ch != 1 && ch != 2) || enc.len() % (ch * 2) != 0 {
+        return Err("Некорректные параметры WAV PCM-16".into());
+    }
+    let frames = enc.len() / (ch * 2);
+    let mut out = vec![0u8; enc.len()];
+    let mut p1 = [0i16; 2];
+    let mut p2 = [0i16; 2];
+
+    for f in 0..frames {
+        let mut vals = [0i16; 2];
+        for c in 0..ch {
+            let ch_off = c * frames * 2;
+            let zz = ((enc[ch_off + f] as u16) << 8) | (enc[ch_off + frames + f] as u16);
+            let res = ((zz >> 1) as i16) ^ -((zz & 1) as i16);
+            let pred = p1[c].wrapping_mul(2).wrapping_sub(p2[c]);
+            let cur = res.wrapping_add(pred);
+            p2[c] = p1[c];
+            p1[c] = cur;
+            vals[c] = cur;
+        }
+        let base = f * ch * 2;
+        out[base..base + 2].copy_from_slice(&vals[0].to_le_bytes());
+        if ch == 2 {
+            let r = vals[1].wrapping_add(vals[0]);
+            out[base + 2..base + 4].copy_from_slice(&r.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
 enum PrecompRec {
     Deflate {
         lit_len: usize,
@@ -4539,6 +4872,11 @@ enum PrecompRec {
         raw_len: usize,
         comp_len: usize,
         pixel_meta: Option<(u32, u32, u8)>, // (width, height, color_type) если применён SubtractGreen+Planar+MED
+    },
+    WavPcm {
+        lit_len: usize,
+        channels: u8,
+        data_len: usize,
     },
 }
 
@@ -4611,6 +4949,16 @@ fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) 
                 }
             }
             i += 8;
+            continue;
+        }
+
+        if b0 == 0x52 && i + 44 <= n && &data[i..i + 4] == b"RIFF" && &data[i + 8..i + 12] == b"WAVE" {
+            if let Some((data_off, usable, _ch)) = parse_wav_pcm16(data, i) {
+                hits.push(i);
+                i = data_off + usable;
+                continue;
+            }
+            i += 4;
             continue;
         }
 
@@ -4708,6 +5056,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
     let mut total_raw = 0usize;
     let mut total_comp = 0usize;
     let mut total_corr = 0usize;
+    let mut has_wav = false;
     let mut zlib_dec = Decompress::new(true);
     let mut raw_dec = Decompress::new(false);
     let mut tmp = [0u8; 16_384];
@@ -4843,6 +5192,31 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
             continue;
         }
 
+        // 0b. WAV PCM-16 (RIFF/WAVE): Stereo Mid/Side + 2nd-order Δ² + ZigZag + Hi/Lo Planar -> BWT-NS v2
+        if b0 == 0x52 && i + 44 <= n && &data[i..i + 4] == b"RIFF" && &data[i + 8..i + 12] == b"WAVE" {
+            if let Some((data_off, usable, channels)) = parse_wav_pcm16(data, i) {
+                if expanded.capacity() == 0 {
+                    expanded.reserve(n);
+                }
+                let lit_len = data_off - lit_start;
+                expanded.extend_from_slice(&data[lit_start..data_off]);
+                let exp_s = expanded.len();
+                let enc = wav_pcm16_encode(&data[data_off..data_off + usable], channels);
+                expanded.extend_from_slice(&enc);
+                exp_ranges.push((exp_s, expanded.len()));
+                has_wav = true;
+                records.push(PrecompRec::WavPcm {
+                    lit_len,
+                    channels,
+                    data_len: usable,
+                });
+                lit_start = data_off + usable;
+                cur_min_i = lit_start;
+                continue;
+            }
+            continue;
+        }
+
         // 1. ZIP Local File Header: PK\x03\x04 (docx, xlsx, pptx, epub, jar, apk, odt, zip)
         if b0 == 0x50 && i + 30 < n && data[i + 1] == 0x4B && data[i + 2] == 0x03 && data[i + 3] == 0x04 {
             let flags = u16::from_le_bytes([data[i + 6], data[i + 7]]);
@@ -4947,7 +5321,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
         }
     }
 
-    if records.is_empty() || total_raw < 1024 || total_raw <= total_comp + total_corr {
+    if records.is_empty() || (!has_wav && (total_raw < 1024 || total_raw <= total_comp + total_corr)) {
         return None;
     }
 
@@ -4992,6 +5366,12 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 meta.extend_from_slice(corr);
                 write_varint(&mut meta, *raw_len);
                 write_varint(&mut meta, *comp_len);
+            }
+            PrecompRec::WavPcm { lit_len, channels, data_len } => {
+                meta.push(3u8);
+                write_varint(&mut meta, *lit_len);
+                meta.push(*channels);
+                write_varint(&mut meta, *data_len);
             }
         }
     }
@@ -5130,6 +5510,23 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
                 h.update(part);
                 out.extend_from_slice(&h.finalize().to_be_bytes());
             }
+        } else if kind == 3 {
+            let lit_len = read_varint(meta, &mut mpos)?;
+            if mpos >= meta.len() {
+                return Err("Повреждённый заголовок WAV Precomp".into());
+            }
+            let channels = meta[mpos];
+            mpos += 1;
+            let data_len = read_varint(meta, &mut mpos)?;
+            if epos + lit_len + data_len > expanded.len() {
+                return Err("Неожиданный конец потока WAV Precomp".into());
+            }
+            out.extend_from_slice(&expanded[epos..epos + lit_len]);
+            epos += lit_len;
+            let enc_slice = &expanded[epos..epos + data_len];
+            epos += data_len;
+            let decoded = wav_pcm16_decode(enc_slice, channels)?;
+            out.extend_from_slice(&decoded);
         } else {
             return Err(format!("Неизвестный тип записи Precomp: {}", kind));
         }
@@ -5283,7 +5680,7 @@ where
     for block in blocks {
         match block[8] {
             0 => stats.raw += 1,
-            1 | 3 | 5 => stats.bwt_ns += 1,
+            1 | 3 | 5 | 6 => stats.bwt_ns += 1,
             2 => stats.lzp += 1,
             4 => stats.lz += 1,
             _ => {}

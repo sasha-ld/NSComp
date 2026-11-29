@@ -2452,6 +2452,14 @@ fn encode_bwt_ns_v2_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
 }
 
 fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    decompress_block_bwt_ns_inner(data, pos, orig_n, false)
+}
+
+fn decompress_block_bwt_ns_v31(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    decompress_block_bwt_ns_inner(data, pos, orig_n, true)
+}
+
+fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, use_q20_sse: bool) -> Result<Vec<u8>, String> {
     if *pos >= data.len() {
         return Err("Неожиданный конец заголовка префильтров NS12".into());
     }
@@ -2508,7 +2516,11 @@ fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Re
             let cap = if (flags & 0x80) != 0 { 3usize } else { 5usize };
             (cap, flags & 0x3F)
         };
-        let bwt = decode_bwt_ns_v3_stream(&mut rc, m, mask, n, num_cap)?;
+        let bwt = if use_q20_sse {
+            decode_bwt_ns_v3_stream_impl::<true>(&mut rc, m, mask, n, num_cap)?
+        } else {
+            decode_bwt_ns_v3_stream_impl::<false>(&mut rc, m, mask, n, num_cap)?
+        };
         let work = bwt_decode(&bwt, primary);
         return undo_bwt_prefilters(work, clean_flags, esc, orig_n);
     }
@@ -2740,7 +2752,171 @@ fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Re
     undo_bwt_prefilters(work, flags & 0x3F, esc, orig_n)
 }
 
-// --- BWT-NS v3 (v0.24.0): Order-2 last_after2 + адаптивное дерево rank_bits + mix2 (global + per-char) + cap 3/5 ---
+// --- Q20 Logistic Mixers + 17-point SSE (v0.28.0, общие для BWT-NS v3.1 и LZ-DualProb) ---
+struct LogLut {
+    stretch: [i16; 4096],
+    squash: [u16; 4096],
+}
+
+impl LogLut {
+    fn new() -> Self {
+        let mut stretch = [0i16; 4096];
+        let mut squash = [2048u16; 4096];
+        for p in 1..4096usize {
+            let pf = (p as f64) / 4096.0;
+            let s = (256.0 * (pf / (1.0 - pf)).ln()).round() as i32;
+            stretch[p] = s.clamp(-2047, 2047) as i16;
+        }
+        stretch[0] = stretch[1];
+        for i in 0..4096usize {
+            let x = (i as i32 - 2048) as f64 / 256.0;
+            let q = (4096.0 / (1.0 + (-x).exp())).round() as i32;
+            squash[i] = q.clamp(1, 4095) as u16;
+        }
+        Self { stretch, squash }
+    }
+
+    #[inline(always)]
+    fn stretch(&self, p: u16) -> i32 {
+        self.stretch[(p as usize) & 4095] as i32
+    }
+
+    #[inline(always)]
+    fn squash(&self, x: i32) -> u16 {
+        self.squash[(x + 2048).clamp(0, 4095) as usize]
+    }
+}
+
+#[inline]
+fn log_lut() -> &'static LogLut {
+    static LUT: std::sync::OnceLock<LogLut> = std::sync::OnceLock::new();
+    LUT.get_or_init(LogLut::new)
+}
+
+#[derive(Clone, Copy)]
+struct LogMix2 {
+    w: [i32; 2],
+}
+impl LogMix2 {
+    const fn new(w0: i32, w1: i32) -> Self {
+        Self { w: [w0 << 10, w1 << 10] }
+    }
+    #[inline(always)]
+    fn predict(&self, lut: &LogLut, p0: u16, p1: u16) -> (u16, i32, i32) {
+        let x0 = lut.stretch(p0);
+        let x1 = lut.stretch(p1);
+        let s = (((self.w[0] as i64) * (x0 as i64) + (self.w[1] as i64) * (x1 as i64)) >> 20) as i32;
+        (lut.squash(s), x0, x1)
+    }
+    #[inline(always)]
+    fn update(&mut self, bit: bool, p_mix: u16, x0: i32, x1: i32) {
+        let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
+        self.w[0] = (self.w[0] + (err * x0) / 512).clamp(0, 2048 << 10);
+        self.w[1] = (self.w[1] + (err * x1) / 512).clamp(0, 2048 << 10);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LogMix3 {
+    w: [i32; 3],
+}
+impl LogMix3 {
+    const fn new(w0: i32, w1: i32, w2: i32) -> Self {
+        Self { w: [w0 << 10, w1 << 10, w2 << 10] }
+    }
+    #[inline(always)]
+    fn predict(&self, lut: &LogLut, p0: u16, p1: u16, p2: u16) -> (u16, [i32; 3]) {
+        let x0 = lut.stretch(p0);
+        let x1 = lut.stretch(p1);
+        let x2 = lut.stretch(p2);
+        let s = (((self.w[0] as i64) * (x0 as i64)
+            + (self.w[1] as i64) * (x1 as i64)
+            + (self.w[2] as i64) * (x2 as i64))
+            >> 20) as i32;
+        (lut.squash(s), [x0, x1, x2])
+    }
+    #[inline(always)]
+    fn update(&mut self, bit: bool, p_mix: u16, x: [i32; 3]) {
+        let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
+        self.w[0] = (self.w[0] + (err * x[0]) / 512).clamp(0, 2048 << 10);
+        self.w[1] = (self.w[1] + (err * x[1]) / 512).clamp(0, 2048 << 10);
+        self.w[2] = (self.w[2] + (err * x[2]) / 512).clamp(0, 2048 << 10);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LogMix4 {
+    w: [i32; 4],
+}
+impl LogMix4 {
+    const fn new() -> Self {
+        Self { w: [768 << 10, 128 << 10, 128 << 10, 64 << 10] }
+    }
+    #[inline(always)]
+    fn predict(&self, lut: &LogLut, p0: u16, p1: u16, p2: u16, p3: u16) -> (u16, [i32; 4]) {
+        let x0 = lut.stretch(p0);
+        let x1 = lut.stretch(p1);
+        let x2 = lut.stretch(p2);
+        let x3 = lut.stretch(p3);
+        let s = (((self.w[0] as i64) * (x0 as i64)
+            + (self.w[1] as i64) * (x1 as i64)
+            + (self.w[2] as i64) * (x2 as i64)
+            + (self.w[3] as i64) * (x3 as i64))
+            >> 20) as i32;
+        (lut.squash(s), [x0, x1, x2, x3])
+    }
+    #[inline(always)]
+    fn update(&mut self, bit: bool, p_mix: u16, x: [i32; 4]) {
+        let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
+        self.w[0] = (self.w[0] + (err * x[0]) / 512).clamp(0, 2048 << 10);
+        self.w[1] = (self.w[1] + (err * x[1]) / 512).clamp(0, 2048 << 10);
+        self.w[2] = (self.w[2] + (err * x[2]) / 512).clamp(0, 2048 << 10);
+        self.w[3] = (self.w[3] + (err * x[3]) / 512).clamp(0, 2048 << 10);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SseRow {
+    p: [u16; 17],
+}
+impl SseRow {
+    fn new(lut: &LogLut) -> Self {
+        let mut p = [0u16; 17];
+        for i in 0..17 {
+            let x = (i as i32 - 8) * 256;
+            p[i] = lut.squash(x) << 4;
+        }
+        Self { p }
+    }
+    #[inline(always)]
+    fn refine(&self, lut: &LogLut, prob: u16) -> (u16, usize, u32) {
+        let st = (lut.stretch(prob) + 2048).clamp(0, 4095) as u32;
+        let idx = ((st >> 8) as usize).min(15);
+        let frac = st & 255;
+        let p0 = self.p[idx] as u32;
+        let p1 = self.p[idx + 1] as u32;
+        let interp = ((p0 * (256 - frac) + p1 * frac) >> 12).clamp(1, 4095) as u16;
+        let out = (((interp as u32 * 3 + prob as u32) >> 2) as u16).clamp(1, 4095);
+        (out, idx, frac)
+    }
+    #[inline(always)]
+    fn update(&mut self, bit: bool, idx: usize, frac: u32) {
+        let slot = if frac >= 128 { idx + 1 } else { idx };
+        let v = self.p[slot] as u32;
+        self.p[slot] = if bit {
+            (v + ((65535 - v) >> 6)) as u16
+        } else {
+            (v - (v >> 6)) as u16
+        };
+    }
+}
+
+#[inline(always)]
+fn bwt_ns_v31_o2_hash(prev2: u8, prev: u8, top_src: usize) -> usize {
+    ((prev2 as usize).wrapping_mul(131) ^ ((prev as usize) << 2) ^ (top_src * 257)) & 1023
+}
+
+// --- BWT-NS v3 / v3.1 (v0.24.0–v0.28.0): Order-2 last_after2 + адаптивное дерево rank_bits + Q20 LogMix + 17-pt SSE ---
 #[inline]
 fn bwt_ns_v3_ch_class(c: u8) -> usize {
     match c {
@@ -2770,10 +2946,30 @@ struct BwtNsV3Model {
     is_num_ch: Vec<DualProb>,     // 256 * 4 = 1024
     num_idx_u: Vec<DualProb>,     // 8 * 6 * 8 = 384
     is_end_dp: [DualProb; 2],
+
+    // v3.1 Q20 LogMix + 17-pt SSE (аллоцируются только при Q20_SSE = true)
+    rank0_prev: Vec<DualProb>,
+    rank0_top: Vec<DualProb>,
+    rank0_o2: Vec<DualProb>,
+    rank1_prev: Vec<DualProb>,
+    has_run_prev: Vec<DualProb>,
+    is_num_gap: Vec<DualProb>,
+    mix_rank0: Vec<LogMix4>,
+    mix_rank1: Vec<LogMix2>,
+    mix_has_run3: Vec<LogMix3>,
+    mix_is_num3: Vec<LogMix3>,
+    sse_rank0: Vec<SseRow>,
+    sse_rank1: Vec<SseRow>,
+    sse_has_run: Vec<SseRow>,
+    sse_is_num: Vec<SseRow>,
+    sse_run_digit: Vec<SseRow>,
+    sse_run_cont: Vec<SseRow>,
+    sse_num_idx: Vec<SseRow>,
 }
 
 impl BwtNsV3Model {
-    fn new() -> Self {
+    fn new(use_q20_sse: bool) -> Self {
+        let lut = log_lut();
         Self {
             rank0: vec![DualProb::new(2048); 192],
             rank1: vec![DualProb::new(1536); 96],
@@ -2789,23 +2985,58 @@ impl BwtNsV3Model {
             is_num_ch: vec![DualProb::new(2048); 1024],
             num_idx_u: vec![DualProb::new(1536); 384],
             is_end_dp: [DualProb::new(32); 2],
+
+            rank0_prev: if use_q20_sse { vec![DualProb::new(2048); 1024] } else { Vec::new() },
+            rank0_top: if use_q20_sse { vec![DualProb::new(2048); 512] } else { Vec::new() },
+            rank0_o2: if use_q20_sse { vec![DualProb::new(2048); 1024] } else { Vec::new() },
+            rank1_prev: if use_q20_sse { vec![DualProb::new(1536); 512] } else { Vec::new() },
+            has_run_prev: if use_q20_sse { vec![DualProb::new(1024); 512] } else { Vec::new() },
+            is_num_gap: if use_q20_sse { vec![DualProb::new(2048); 1536] } else { Vec::new() },
+            mix_rank0: if use_q20_sse { vec![LogMix4::new(); 24] } else { Vec::new() },
+            mix_rank1: if use_q20_sse { vec![LogMix2::new(832, 192); 12] } else { Vec::new() },
+            mix_has_run3: if use_q20_sse { vec![LogMix3::new(480, 480, 128); 16] } else { Vec::new() },
+            mix_is_num3: if use_q20_sse { vec![LogMix3::new(480, 480, 128); 16] } else { Vec::new() },
+            sse_rank0: if use_q20_sse { vec![SseRow::new(lut); 24] } else { Vec::new() },
+            sse_rank1: if use_q20_sse { vec![SseRow::new(lut); 12] } else { Vec::new() },
+            sse_has_run: if use_q20_sse { vec![SseRow::new(lut); 16] } else { Vec::new() },
+            sse_is_num: if use_q20_sse { vec![SseRow::new(lut); 16] } else { Vec::new() },
+            sse_run_digit: if use_q20_sse { vec![SseRow::new(lut); 8] } else { Vec::new() },
+            sse_run_cont: if use_q20_sse { vec![SseRow::new(lut); 8] } else { Vec::new() },
+            sse_num_idx: if use_q20_sse { vec![SseRow::new(lut); 8] } else { Vec::new() },
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn enc_dp(rc: &mut RangeEncoder, dp: &mut DualProb, bit: bool) {
         rc.encode_bit(bit, dp.prob());
         dp.update(bit);
     }
 
-    #[inline]
+    #[inline(always)]
     fn dec_dp(rc: &mut RangeDecoder, dp: &mut DualProb) -> bool {
         let bit = rc.decode_bit(dp.prob());
         dp.update(bit);
         bit
     }
 
-    #[inline]
+    #[inline(always)]
+    fn enc_dp_sse(rc: &mut RangeEncoder, lut: &LogLut, sse: &mut SseRow, dp: &mut DualProb, bit: bool) {
+        let (ps, idx, frac) = sse.refine(lut, dp.prob());
+        rc.encode_bit(bit, ps);
+        sse.update(bit, idx, frac);
+        dp.update(bit);
+    }
+
+    #[inline(always)]
+    fn dec_dp_sse(rc: &mut RangeDecoder, lut: &LogLut, sse: &mut SseRow, dp: &mut DualProb) -> bool {
+        let (ps, idx, frac) = sse.refine(lut, dp.prob());
+        let bit = rc.decode_bit(ps);
+        sse.update(bit, idx, frac);
+        dp.update(bit);
+        bit
+    }
+
+    #[inline(always)]
     fn enc_mix2(rc: &mut RangeEncoder, a: &mut DualProb, b: &mut DualProb, bit: bool) {
         let p = ((a.prob() as u32 + b.prob() as u32) >> 1).clamp(1, 4095) as u16;
         rc.encode_bit(bit, p);
@@ -2813,7 +3044,7 @@ impl BwtNsV3Model {
         b.update(bit);
     }
 
-    #[inline]
+    #[inline(always)]
     fn dec_mix2(rc: &mut RangeDecoder, a: &mut DualProb, b: &mut DualProb) -> bool {
         let p = ((a.prob() as u32 + b.prob() as u32) >> 1).clamp(1, 4095) as u16;
         let bit = rc.decode_bit(p);
@@ -2821,9 +3052,93 @@ impl BwtNsV3Model {
         b.update(bit);
         bit
     }
+
+    #[inline(always)]
+    fn enc_lmix2_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix2, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, bit: bool) {
+        let (pm, x0, x1) = m.predict(lut, a.prob(), b.prob());
+        let (ps, idx, frac) = sse.refine(lut, pm);
+        rc.encode_bit(bit, ps);
+        m.update(bit, pm, x0, x1);
+        sse.update(bit, idx, frac);
+        a.update(bit);
+        b.update(bit);
+    }
+
+    #[inline(always)]
+    fn dec_lmix2_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix2, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb) -> bool {
+        let (pm, x0, x1) = m.predict(lut, a.prob(), b.prob());
+        let (ps, idx, frac) = sse.refine(lut, pm);
+        let bit = rc.decode_bit(ps);
+        m.update(bit, pm, x0, x1);
+        sse.update(bit, idx, frac);
+        a.update(bit);
+        b.update(bit);
+        bit
+    }
+
+    #[inline(always)]
+    fn enc_lmix3_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix3, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, c: &mut DualProb, bit: bool) {
+        let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob());
+        let (ps, idx, frac) = sse.refine(lut, pm);
+        rc.encode_bit(bit, ps);
+        m.update(bit, pm, xs);
+        sse.update(bit, idx, frac);
+        a.update(bit);
+        b.update(bit);
+        c.update(bit);
+    }
+
+    #[inline(always)]
+    fn dec_lmix3_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix3, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, c: &mut DualProb) -> bool {
+        let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob());
+        let (ps, idx, frac) = sse.refine(lut, pm);
+        let bit = rc.decode_bit(ps);
+        m.update(bit, pm, xs);
+        sse.update(bit, idx, frac);
+        a.update(bit);
+        b.update(bit);
+        c.update(bit);
+        bit
+    }
+
+    #[inline(always)]
+    fn enc_lmix4_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix4, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, c: &mut DualProb, d: &mut DualProb, bit: bool) {
+        let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob(), d.prob());
+        let (ps, idx, frac) = sse.refine(lut, pm);
+        rc.encode_bit(bit, ps);
+        m.update(bit, pm, xs);
+        sse.update(bit, idx, frac);
+        a.update(bit);
+        b.update(bit);
+        c.update(bit);
+        d.update(bit);
+    }
+
+    #[inline(always)]
+    fn dec_lmix4_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix4, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, c: &mut DualProb, d: &mut DualProb) -> bool {
+        let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob(), d.prob());
+        let (ps, idx, frac) = sse.refine(lut, pm);
+        let bit = rc.decode_bit(ps);
+        m.update(bit, pm, xs);
+        sse.update(bit, idx, frac);
+        a.update(bit);
+        b.update(bit);
+        c.update(bit);
+        d.update(bit);
+        bit
+    }
 }
 
+#[cfg(test)]
 fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
+    encode_bwt_ns_v3_payload_impl::<false>(bwt, primary, num_cap)
+}
+
+fn encode_bwt_ns_v31_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
+    encode_bwt_ns_v3_payload_impl::<true>(bwt, primary, num_cap)
+}
+
+fn encode_bwt_ns_v3_payload_impl<const Q20_SSE: bool>(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
     let n = bwt.len();
     let mut mask = [0u8; 32];
     let mut run_chars = Vec::with_capacity(n / 2 + 1);
@@ -2867,7 +3182,8 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
     let mut last_after2 = vec![[0u8; 2]; 65536];
     let mut keys = [0u64; 256];
 
-    let mut mdl = BwtNsV3Model::new();
+    let lut = log_lut();
+    let mut mdl = BwtNsV3Model::new(Q20_SSE);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut r0_hist = 0usize;
     let mut run_hist = 0usize;
@@ -2896,6 +3212,7 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
             let mut target_sym_idx = 0usize;
             let mut target_key = 0u64;
             let mut min_key = u64::MAX;
+            let mut top_ch = 0u8;
 
             for i in (0..symbols.len()).rev() {
                 let (c, bar) = symbols[i];
@@ -2924,6 +3241,7 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
                     keys[el_len] = k;
                     if k < min_key {
                         min_key = k;
+                        top_ch = c;
                     }
                     if c == ch {
                         target_sym_idx = i;
@@ -2946,11 +3264,45 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
                 let rh2 = r0_hist & 3;
 
                 let is_r0 = rank == 0;
-                BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank0[(el_b * 8 + rh) * 4 + top_src], is_r0);
+                let r0_idx = (el_b * 8 + rh) * 4 + top_src;
+                if Q20_SSE {
+                    let m0_idx = el_b * 4 + top_src;
+                    let p_idx = (prev_ch as usize) * 4 + top_src;
+                    let t_idx = (top_ch as usize) * 2 + ((el_b > 0) as usize);
+                    let o2_idx = bwt_ns_v31_o2_hash(prev2_ch, prev_ch, top_src);
+                    BwtNsV3Model::enc_lmix4_sse(
+                        &mut rc,
+                        lut,
+                        &mut mdl.mix_rank0[m0_idx],
+                        &mut mdl.sse_rank0[m0_idx],
+                        &mut mdl.rank0[r0_idx],
+                        &mut mdl.rank0_prev[p_idx],
+                        &mut mdl.rank0_top[t_idx],
+                        &mut mdl.rank0_o2[o2_idx],
+                        is_r0,
+                    );
+                } else {
+                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank0[r0_idx], is_r0);
+                }
                 r0_hist = ((r0_hist << 1) | (is_r0 as usize)) & 7;
                 if !is_r0 && el_len > 2 {
                     let is_r1 = rank == 1;
-                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank1[(el_b * 4 + top_src) * 4 + rh2], is_r1);
+                    let r1_idx = (el_b * 4 + top_src) * 4 + rh2;
+                    if Q20_SSE {
+                        let m1_idx = el_b * 2 + ((top_src > 0) as usize);
+                        let p1_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
+                        BwtNsV3Model::enc_lmix2_sse(
+                            &mut rc,
+                            lut,
+                            &mut mdl.mix_rank1[m1_idx],
+                            &mut mdl.sse_rank1[m1_idx],
+                            &mut mdl.rank1[r1_idx],
+                            &mut mdl.rank1_prev[p1_idx],
+                            is_r1,
+                        );
+                    } else {
+                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank1[r1_idx], is_r1);
+                    }
                     if !is_r1 && el_len > 3 {
                         let is_r2 = rank == 2;
                         BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank2[el_b * 4 + top_src], is_r2);
@@ -3000,6 +3352,7 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
             }
         }
 
+        let prev_for_run = prev_ch;
         if pos > 1 {
             let idx2 = ((prev2_ch as usize) << 8) | (prev_ch as usize);
             if last_after2[idx2][0] != ch {
@@ -3023,17 +3376,32 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
         }
         prev_pos[ch as usize] = pos_i32;
 
-        // 1. Кодирование длины серии extra (mix2 global + per-char)
+        // 1. Кодирование длины серии extra (v3: mix2, v3.1: Q20 LogMix3 + SSE)
         let raw_extra = run_extra[pos];
         let had_run = raw_extra > 0;
+        let cls = bwt_ns_v3_ch_class(ch);
         let rb = run_bucket(ewma_run[ch as usize]);
         let run_ctx = ((from_sym as usize) * 4 + rb) * 8 + (run_hist & 7);
         let ch_ctx = (ch as usize) * 8 + (from_sym as usize) * 4 + (run_hist & 3);
-        BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.has_run_g[run_ctx], &mut mdl.has_run_ch[ch_ctx], had_run);
+        let mc = cls * 2 + (from_sym as usize);
+        if Q20_SSE {
+            let hr_p = (prev_for_run as usize) * 2 + (from_sym as usize);
+            BwtNsV3Model::enc_lmix3_sse(
+                &mut rc,
+                lut,
+                &mut mdl.mix_has_run3[mc],
+                &mut mdl.sse_has_run[mc],
+                &mut mdl.has_run_g[run_ctx],
+                &mut mdl.has_run_ch[ch_ctx],
+                &mut mdl.has_run_prev[hr_p],
+                had_run,
+            );
+        } else {
+            BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.has_run_g[run_ctx], &mut mdl.has_run_ch[ch_ctx], had_run);
+        }
         if had_run {
             let mut extra = raw_extra;
             let mut depth = 0usize;
-            let cls = bwt_ns_v3_ch_class(ch);
             loop {
                 let d_bit = if extra % 2 == 1 {
                     extra = (extra - 1) / 2;
@@ -3043,13 +3411,18 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
                     true
                 };
                 let d_idx = depth.min(15);
-                BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
+                if Q20_SSE {
+                    BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_run_digit[cls], &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
+                } else {
+                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
+                }
                 let cont = extra > 0;
-                BwtNsV3Model::enc_dp(
-                    &mut rc,
-                    &mut mdl.run_cont[((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize)],
-                    cont,
-                );
+                let cont_idx = ((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize);
+                if Q20_SSE {
+                    BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_run_cont[rb * 2 + (from_sym as usize)], &mut mdl.run_cont[cont_idx], cont);
+                } else {
+                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_cont[cont_idx], cont);
+                }
                 if !cont {
                     break;
                 }
@@ -3083,12 +3456,30 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
         if avail_slots > 0 {
             let is_num = found.is_some();
             let n_ch_ctx = (ch as usize) * 4 + (from_sym as usize) * 2 + (had_run as usize);
-            BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.is_num_g[num_ctx], &mut mdl.is_num_ch[n_ch_ctx], is_num);
+            if Q20_SSE {
+                let n_gap_ctx = (ch as usize) * 6 + gap_b;
+                BwtNsV3Model::enc_lmix3_sse(
+                    &mut rc,
+                    lut,
+                    &mut mdl.mix_is_num3[mc],
+                    &mut mdl.sse_is_num[mc],
+                    &mut mdl.is_num_g[num_ctx],
+                    &mut mdl.is_num_ch[n_ch_ctx],
+                    &mut mdl.is_num_gap[n_gap_ctx],
+                    is_num,
+                );
+            } else {
+                BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.is_num_g[num_ctx], &mut mdl.is_num_ch[n_ch_ctx], is_num);
+            }
             if let Some((raw_i, v_idx)) = found {
                 let sub_ctx = (from_sym as usize) * 4 + (had_run as usize) * 2 + (num_hist & 1);
                 for k in 0..avail_slots - 1 {
                     let eq = v_idx == k;
-                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx], eq);
+                    if Q20_SSE {
+                        BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_num_idx[sub_ctx], &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx], eq);
+                    } else {
+                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx], eq);
+                    }
                     if eq {
                         break;
                     }
@@ -3119,7 +3510,7 @@ fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8>
     payload
 }
 
-fn decode_bwt_ns_v3_stream(
+fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
     rc: &mut RangeDecoder,
     m: usize,
     mask: &[u8],
@@ -3143,7 +3534,8 @@ fn decode_bwt_ns_v3_stream(
     let mut last_after2 = vec![[0u8; 2]; 65536];
     let mut items = [0u64; 256];
 
-    let mut mdl = BwtNsV3Model::new();
+    let lut = log_lut();
+    let mut mdl = BwtNsV3Model::new(Q20_SSE);
     let mut r0_hist = 0usize;
     let mut run_hist = 0usize;
     let mut num_hist = 0usize;
@@ -3216,11 +3608,45 @@ fn decode_bwt_ns_v3_stream(
                 let rh = r0_hist & 7;
                 let rh2 = r0_hist & 3;
 
-                let is_r0 = BwtNsV3Model::dec_dp(rc, &mut mdl.rank0[(el_b * 8 + rh) * 4 + top_src]);
+                let r0_idx = (el_b * 8 + rh) * 4 + top_src;
+                let is_r0 = if Q20_SSE {
+                    let m0_idx = el_b * 4 + top_src;
+                    let top_ch = symbols[(min_item & 0xFF) as usize].0;
+                    let p_idx = (prev_ch as usize) * 4 + top_src;
+                    let t_idx = (top_ch as usize) * 2 + ((el_b > 0) as usize);
+                    let o2_idx = bwt_ns_v31_o2_hash(prev2_ch, prev_ch, top_src);
+                    BwtNsV3Model::dec_lmix4_sse(
+                        rc,
+                        lut,
+                        &mut mdl.mix_rank0[m0_idx],
+                        &mut mdl.sse_rank0[m0_idx],
+                        &mut mdl.rank0[r0_idx],
+                        &mut mdl.rank0_prev[p_idx],
+                        &mut mdl.rank0_top[t_idx],
+                        &mut mdl.rank0_o2[o2_idx],
+                    )
+                } else {
+                    BwtNsV3Model::dec_dp(rc, &mut mdl.rank0[r0_idx])
+                };
                 r0_hist = ((r0_hist << 1) | (is_r0 as usize)) & 7;
                 let rank = if is_r0 {
                     0
-                } else if el_len == 2 || BwtNsV3Model::dec_dp(rc, &mut mdl.rank1[(el_b * 4 + top_src) * 4 + rh2]) {
+                } else if el_len == 2
+                    || if Q20_SSE {
+                        let m1_idx = el_b * 2 + ((top_src > 0) as usize);
+                        let p1_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
+                        BwtNsV3Model::dec_lmix2_sse(
+                            rc,
+                            lut,
+                            &mut mdl.mix_rank1[m1_idx],
+                            &mut mdl.sse_rank1[m1_idx],
+                            &mut mdl.rank1[(el_b * 4 + top_src) * 4 + rh2],
+                            &mut mdl.rank1_prev[p1_idx],
+                        )
+                    } else {
+                        BwtNsV3Model::dec_dp(rc, &mut mdl.rank1[(el_b * 4 + top_src) * 4 + rh2])
+                    }
+                {
                     1
                 } else if el_len == 3 || BwtNsV3Model::dec_dp(rc, &mut mdl.rank2[el_b * 4 + top_src]) {
                     2
@@ -3309,6 +3735,7 @@ fn decode_bwt_ns_v3_stream(
             c
         };
 
+        let prev_for_run = prev_ch;
         if cur_pos > 1 {
             let idx2 = ((prev2_ch as usize) << 8) | (prev_ch as usize);
             if last_after2[idx2][0] != ch {
@@ -3333,18 +3760,36 @@ fn decode_bwt_ns_v3_stream(
         prev_pos[ch as usize] = pos_i32;
 
         // 1. Декодирование серии extra
+        let cls = bwt_ns_v3_ch_class(ch);
         let rb = run_bucket(ewma_run[ch as usize]);
         let run_ctx = ((from_sym as usize) * 4 + rb) * 8 + (run_hist & 7);
         let ch_ctx = (ch as usize) * 8 + (from_sym as usize) * 4 + (run_hist & 3);
-        let had_run = BwtNsV3Model::dec_mix2(rc, &mut mdl.has_run_g[run_ctx], &mut mdl.has_run_ch[ch_ctx]);
+        let mc = cls * 2 + (from_sym as usize);
+        let had_run = if Q20_SSE {
+            let hr_p = (prev_for_run as usize) * 2 + (from_sym as usize);
+            BwtNsV3Model::dec_lmix3_sse(
+                rc,
+                lut,
+                &mut mdl.mix_has_run3[mc],
+                &mut mdl.sse_has_run[mc],
+                &mut mdl.has_run_g[run_ctx],
+                &mut mdl.has_run_ch[ch_ctx],
+                &mut mdl.has_run_prev[hr_p],
+            )
+        } else {
+            BwtNsV3Model::dec_mix2(rc, &mut mdl.has_run_g[run_ctx], &mut mdl.has_run_ch[ch_ctx])
+        };
         let mut extra = 0usize;
         if had_run {
             let mut weight = 1usize;
             let mut depth = 0usize;
-            let cls = bwt_ns_v3_ch_class(ch);
             loop {
                 let d_idx = depth.min(15);
-                let d_bit = BwtNsV3Model::dec_dp(rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb]);
+                let d_bit = if Q20_SSE {
+                    BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_run_digit[cls], &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb])
+                } else {
+                    BwtNsV3Model::dec_dp(rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb])
+                };
                 let digit = if d_bit { 2usize } else { 1usize };
                 extra = extra.saturating_add(digit.saturating_mul(weight));
                 if bwt.len().saturating_add(extra) >= n {
@@ -3354,10 +3799,12 @@ fn decode_bwt_ns_v3_stream(
                     }
                 }
                 weight = weight.saturating_mul(2);
-                let cont = BwtNsV3Model::dec_dp(
-                    rc,
-                    &mut mdl.run_cont[((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize)],
-                );
+                let cont_idx = ((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize);
+                let cont = if Q20_SSE {
+                    BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_run_cont[rb * 2 + (from_sym as usize)], &mut mdl.run_cont[cont_idx])
+                } else {
+                    BwtNsV3Model::dec_dp(rc, &mut mdl.run_cont[cont_idx])
+                };
                 if !cont {
                     break;
                 }
@@ -3393,12 +3840,30 @@ fn decode_bwt_ns_v3_stream(
 
         if avail_slots > 0 {
             let n_ch_ctx = (ch as usize) * 4 + (from_sym as usize) * 2 + (had_run as usize);
-            let is_num = BwtNsV3Model::dec_mix2(rc, &mut mdl.is_num_g[num_ctx], &mut mdl.is_num_ch[n_ch_ctx]);
+            let is_num = if Q20_SSE {
+                let n_gap_ctx = (ch as usize) * 6 + gap_b;
+                BwtNsV3Model::dec_lmix3_sse(
+                    rc,
+                    lut,
+                    &mut mdl.mix_is_num3[mc],
+                    &mut mdl.sse_is_num[mc],
+                    &mut mdl.is_num_g[num_ctx],
+                    &mut mdl.is_num_ch[n_ch_ctx],
+                    &mut mdl.is_num_gap[n_gap_ctx],
+                )
+            } else {
+                BwtNsV3Model::dec_mix2(rc, &mut mdl.is_num_g[num_ctx], &mut mdl.is_num_ch[n_ch_ctx])
+            };
             if is_num {
                 let sub_ctx = (from_sym as usize) * 4 + (had_run as usize) * 2 + (num_hist & 1);
                 let mut target_v = avail_slots - 1;
                 for k in 0..avail_slots - 1 {
-                    if BwtNsV3Model::dec_dp(rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx]) {
+                    let hit = if Q20_SSE {
+                        BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_num_idx[sub_ctx], &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx])
+                    } else {
+                        BwtNsV3Model::dec_dp(rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx])
+                    };
+                    if hit {
                         target_v = k;
                         break;
                     }
@@ -3605,10 +4070,17 @@ impl LzPriceTable {
         let p = dp.prob() as usize;
         self.prob_price[if bit { p } else { 4096 - p }]
     }
+
+    #[inline]
+    fn prob_bit_price(&self, p: u16, bit: bool) -> u32 {
+        let p = p as usize;
+        self.prob_price[if bit { p } else { 4096 - p }]
+    }
 }
 
 struct LzDpModel {
     pos_states: usize,
+    use_q20_sse: bool,
     is_match: Vec<DualProb>,     // state(12) * pos_states (4 или 16)
     is_rep: [DualProb; 12],
     is_rep0: [DualProb; 12],
@@ -3621,12 +4093,26 @@ struct LzDpModel {
     pos_slot: [[DualProb; 64]; 4],
     spec_pos: [[DualProb; 32]; 10], // слоты 4..13 (1..5 доп. бит, LSB-first)
     align_probs: [DualProb; 16],    // младшие 4 бита для слотов >= 14 (LSB-first)
+
+    // v0.28.0: Q20 LogMix2 + 17-pt SSE (включается при lz_flags & 4 != 0)
+    lit_prev: Vec<[DualProb; 256]>, // 256 контекстов (Order-1 по полному prev_byte)
+    is_match_prev: [DualProb; 64],  // prev_byte >> 2
+    mix_is_match: [LogMix2; 12],
+    mix_lit2: [LogMix2; 16],
+    sse_is_match: [SseRow; 12],
+    sse_is_rep: [SseRow; 4],
+    sse_is_rep0: [SseRow; 4],
+    sse_is_rep0_long: [SseRow; 4],
+    sse_lit: [SseRow; 16],
+    sse_pos_slot: [SseRow; 4],
 }
 
 impl LzDpModel {
-    fn new(pos_states: usize) -> Self {
+    fn new(pos_states: usize, use_q20_sse: bool) -> Self {
+        let lut = log_lut();
         Self {
             pos_states,
+            use_q20_sse,
             is_match: vec![DualProb::new(1024); 12 * pos_states],
             is_rep: [DualProb::new(1024); 12],
             is_rep0: [DualProb::new(2048); 12],
@@ -3639,6 +4125,110 @@ impl LzDpModel {
             pos_slot: [[DualProb::new(2048); 64]; 4],
             spec_pos: [[DualProb::new(2048); 32]; 10],
             align_probs: [DualProb::new(2048); 16],
+
+            lit_prev: if use_q20_sse { vec![[DualProb::new(2048); 256]; 256] } else { Vec::new() },
+            is_match_prev: [DualProb::new(1024); 64],
+            mix_is_match: [LogMix2::new(768, 256); 12],
+            mix_lit2: [LogMix2::new(512, 512); 16],
+            sse_is_match: [SseRow::new(lut); 12],
+            sse_is_rep: [SseRow::new(lut); 4],
+            sse_is_rep0: [SseRow::new(lut); 4],
+            sse_is_rep0_long: [SseRow::new(lut); 4],
+            sse_lit: [SseRow::new(lut); 16],
+            sse_pos_slot: [SseRow::new(lut); 4],
+        }
+    }
+
+    #[inline(always)]
+    fn enc_is_match(&mut self, rc: &mut RangeEncoder, state: usize, ps: usize, prev_byte: u8, bit: bool) {
+        let idx = state * self.pos_states + ps;
+        if self.use_q20_sse {
+            let lut = log_lut();
+            BwtNsV3Model::enc_lmix2_sse(
+                rc,
+                lut,
+                &mut self.mix_is_match[state],
+                &mut self.sse_is_match[state],
+                &mut self.is_match[idx],
+                &mut self.is_match_prev[(prev_byte >> 2) as usize],
+                bit,
+            );
+        } else {
+            BwtNsModel::enc_bit(rc, &mut self.is_match[idx], bit);
+        }
+    }
+
+    #[inline(always)]
+    fn dec_is_match(&mut self, rc: &mut RangeDecoder, state: usize, ps: usize, prev_byte: u8) -> bool {
+        let idx = state * self.pos_states + ps;
+        if self.use_q20_sse {
+            let lut = log_lut();
+            BwtNsV3Model::dec_lmix2_sse(
+                rc,
+                lut,
+                &mut self.mix_is_match[state],
+                &mut self.sse_is_match[state],
+                &mut self.is_match[idx],
+                &mut self.is_match_prev[(prev_byte >> 2) as usize],
+            )
+        } else {
+            BwtNsModel::dec_bit(rc, &mut self.is_match[idx])
+        }
+    }
+
+    #[inline(always)]
+    fn enc_is_rep(&mut self, rc: &mut RangeEncoder, state: usize, bit: bool) {
+        if self.use_q20_sse {
+            BwtNsV3Model::enc_dp_sse(rc, log_lut(), &mut self.sse_is_rep[state & 3], &mut self.is_rep[state], bit);
+        } else {
+            BwtNsModel::enc_bit(rc, &mut self.is_rep[state], bit);
+        }
+    }
+
+    #[inline(always)]
+    fn dec_is_rep(&mut self, rc: &mut RangeDecoder, state: usize) -> bool {
+        if self.use_q20_sse {
+            BwtNsV3Model::dec_dp_sse(rc, log_lut(), &mut self.sse_is_rep[state & 3], &mut self.is_rep[state])
+        } else {
+            BwtNsModel::dec_bit(rc, &mut self.is_rep[state])
+        }
+    }
+
+    #[inline(always)]
+    fn enc_is_rep0(&mut self, rc: &mut RangeEncoder, state: usize, bit: bool) {
+        if self.use_q20_sse {
+            BwtNsV3Model::enc_dp_sse(rc, log_lut(), &mut self.sse_is_rep0[state & 3], &mut self.is_rep0[state], bit);
+        } else {
+            BwtNsModel::enc_bit(rc, &mut self.is_rep0[state], bit);
+        }
+    }
+
+    #[inline(always)]
+    fn dec_is_rep0(&mut self, rc: &mut RangeDecoder, state: usize) -> bool {
+        if self.use_q20_sse {
+            BwtNsV3Model::dec_dp_sse(rc, log_lut(), &mut self.sse_is_rep0[state & 3], &mut self.is_rep0[state])
+        } else {
+            BwtNsModel::dec_bit(rc, &mut self.is_rep0[state])
+        }
+    }
+
+    #[inline(always)]
+    fn enc_is_rep0_long(&mut self, rc: &mut RangeEncoder, state: usize, ps: usize, bit: bool) {
+        let idx = state * self.pos_states + ps;
+        if self.use_q20_sse {
+            BwtNsV3Model::enc_dp_sse(rc, log_lut(), &mut self.sse_is_rep0_long[state & 3], &mut self.is_rep0_long[idx], bit);
+        } else {
+            BwtNsModel::enc_bit(rc, &mut self.is_rep0_long[idx], bit);
+        }
+    }
+
+    #[inline(always)]
+    fn dec_is_rep0_long(&mut self, rc: &mut RangeDecoder, state: usize, ps: usize) -> bool {
+        let idx = state * self.pos_states + ps;
+        if self.use_q20_sse {
+            BwtNsV3Model::dec_dp_sse(rc, log_lut(), &mut self.sse_is_rep0_long[state & 3], &mut self.is_rep0_long[idx])
+        } else {
+            BwtNsModel::dec_bit(rc, &mut self.is_rep0_long[idx])
         }
     }
 
@@ -3669,6 +4259,38 @@ impl LzDpModel {
 
     fn encode_lit(&mut self, rc: &mut RangeEncoder, lit: u8, prev_byte: u8, pos_state: usize, state: usize, match_byte: u8) {
         let ctx = (pos_state << 2) | ((prev_byte >> 6) as usize);
+        if self.use_q20_sse {
+            let lut = log_lut();
+            let probs = &mut self.lit_probs[ctx];
+            let p_prev = &mut self.lit_prev[prev_byte as usize];
+            let mut sym = 1usize;
+            let mut matched = state >= 7;
+            for i in (0..8).rev() {
+                let bit = ((lit >> i) & 1) != 0;
+                let bit_idx = 7 - i;
+                let (idx, mflag) = if matched {
+                    let mb = ((match_byte >> i) & 1) as usize;
+                    (((1 + mb) << 8) + sym, 1usize)
+                } else {
+                    (sym, 0usize)
+                };
+                let s_idx = mflag * 8 + bit_idx;
+                BwtNsV3Model::enc_lmix2_sse(
+                    rc,
+                    lut,
+                    &mut self.mix_lit2[s_idx],
+                    &mut self.sse_lit[s_idx],
+                    &mut probs[idx],
+                    &mut p_prev[sym],
+                    bit,
+                );
+                if matched && (bit as usize) != (((match_byte >> i) & 1) as usize) {
+                    matched = false;
+                }
+                sym = (sym << 1) | (bit as usize);
+            }
+            return;
+        }
         let probs = &mut self.lit_probs[ctx];
         let mut sym = 1usize;
         if state < 7 {
@@ -3694,6 +4316,36 @@ impl LzDpModel {
 
     fn decode_lit(&mut self, rc: &mut RangeDecoder, prev_byte: u8, pos_state: usize, state: usize, match_byte: u8) -> u8 {
         let ctx = (pos_state << 2) | ((prev_byte >> 6) as usize);
+        if self.use_q20_sse {
+            let lut = log_lut();
+            let probs = &mut self.lit_probs[ctx];
+            let p_prev = &mut self.lit_prev[prev_byte as usize];
+            let mut sym = 1usize;
+            let mut matched = state >= 7;
+            for i in (0..8).rev() {
+                let bit_idx = 7 - i;
+                let (idx, mflag) = if matched {
+                    let mb = ((match_byte >> i) & 1) as usize;
+                    (((1 + mb) << 8) + sym, 1usize)
+                } else {
+                    (sym, 0usize)
+                };
+                let s_idx = mflag * 8 + bit_idx;
+                let bit = BwtNsV3Model::dec_lmix2_sse(
+                    rc,
+                    lut,
+                    &mut self.mix_lit2[s_idx],
+                    &mut self.sse_lit[s_idx],
+                    &mut probs[idx],
+                    &mut p_prev[sym],
+                );
+                if matched && (bit as usize) != (((match_byte >> i) & 1) as usize) {
+                    matched = false;
+                }
+                sym = (sym << 1) | (bit as usize);
+            }
+            return (sym & 0xFF) as u8;
+        }
         let probs = &mut self.lit_probs[ctx];
         let mut sym = 1usize;
         if state < 7 {
@@ -3720,7 +4372,17 @@ impl LzDpModel {
         let d = dist - 1;
         let len_state = (len - 2).min(3);
         let slot = lz_dist_slot(d);
-        LzLenCoder::enc_tree(rc, &mut self.pos_slot[len_state], 6, slot);
+        if self.use_q20_sse {
+            let lut = log_lut();
+            let mut sym = 1usize;
+            for i in (0..6).rev() {
+                let bit = ((slot >> i) & 1) != 0;
+                BwtNsV3Model::enc_dp_sse(rc, lut, &mut self.sse_pos_slot[len_state], &mut self.pos_slot[len_state][sym], bit);
+                sym = (sym << 1) | (bit as usize);
+            }
+        } else {
+            LzLenCoder::enc_tree(rc, &mut self.pos_slot[len_state], 6, slot);
+        }
         if slot >= 4 {
             let extra_bits = (slot >> 1) - 1;
             let base = (2 | (slot & 1)) << extra_bits;
@@ -3736,7 +4398,17 @@ impl LzDpModel {
 
     fn decode_dist(&mut self, rc: &mut RangeDecoder, len: usize) -> usize {
         let len_state = (len - 2).min(3);
-        let slot = LzLenCoder::dec_tree(rc, &mut self.pos_slot[len_state], 6);
+        let slot = if self.use_q20_sse {
+            let lut = log_lut();
+            let mut sym = 1usize;
+            for _ in 0..6 {
+                let bit = BwtNsV3Model::dec_dp_sse(rc, lut, &mut self.sse_pos_slot[len_state], &mut self.pos_slot[len_state][sym]);
+                sym = (sym << 1) | (bit as usize);
+            }
+            sym - 64
+        } else {
+            LzLenCoder::dec_tree(rc, &mut self.pos_slot[len_state], 6)
+        };
         let d = if slot < 4 {
             slot
         } else {
@@ -3773,6 +4445,28 @@ impl LzDpModel {
         let probs = &self.lit_probs[ctx];
         let mut sym = 1usize;
         let mut pr = 0u32;
+        if self.use_q20_sse {
+            let lut = log_lut();
+            let p_prev = &self.lit_prev[prev_byte as usize];
+            let mut matched = state >= 7;
+            for i in (0..8).rev() {
+                let bit = ((lit >> i) & 1) != 0;
+                let bit_idx = 7 - i;
+                let (idx, mflag) = if matched {
+                    let mb = ((match_byte >> i) & 1) as usize;
+                    (((1 + mb) << 8) + sym, 1usize)
+                } else {
+                    (sym, 0usize)
+                };
+                let (pm, _, _) = self.mix_lit2[mflag * 8 + bit_idx].predict(lut, probs[idx].prob(), p_prev[sym].prob());
+                pr += pt.prob_bit_price(pm, bit);
+                if matched && (bit as usize) != (((match_byte >> i) & 1) as usize) {
+                    matched = false;
+                }
+                sym = (sym << 1) | (bit as usize);
+            }
+            return pr;
+        }
         if state < 7 {
             for i in (0..8).rev() {
                 let bit = ((lit >> i) & 1) != 0;
@@ -3815,8 +4509,23 @@ impl LzDpModel {
     }
 
     #[inline]
-    fn rep_price(&self, pt: &LzPriceTable, rep_idx: usize, state: usize, pos_state: usize) -> u32 {
-        let mut pr = pt.bit_price(&self.is_match[state * self.pos_states + pos_state], true)
+    fn is_match_price(&self, pt: &LzPriceTable, state: usize, pos_state: usize, prev_byte: u8, bit: bool) -> u32 {
+        let idx = state * self.pos_states + pos_state;
+        if self.use_q20_sse {
+            let (pm, _, _) = self.mix_is_match[state].predict(
+                log_lut(),
+                self.is_match[idx].prob(),
+                self.is_match_prev[(prev_byte >> 2) as usize].prob(),
+            );
+            pt.prob_bit_price(pm, bit)
+        } else {
+            pt.bit_price(&self.is_match[idx], bit)
+        }
+    }
+
+    #[inline]
+    fn rep_price(&self, pt: &LzPriceTable, rep_idx: usize, state: usize, pos_state: usize, prev_byte: u8) -> u32 {
+        let mut pr = self.is_match_price(pt, state, pos_state, prev_byte, true)
             + pt.bit_price(&self.is_rep[state], true);
         if rep_idx == 0 {
             pr += pt.bit_price(&self.is_rep0[state], true)
@@ -3833,8 +4542,8 @@ impl LzDpModel {
     }
 
     #[inline]
-    fn short_rep_price(&self, pt: &LzPriceTable, state: usize, pos_state: usize) -> u32 {
-        pt.bit_price(&self.is_match[state * self.pos_states + pos_state], true)
+    fn short_rep_price(&self, pt: &LzPriceTable, state: usize, pos_state: usize, prev_byte: u8) -> u32 {
+        self.is_match_price(pt, state, pos_state, prev_byte, true)
             + pt.bit_price(&self.is_rep[state], true)
             + pt.bit_price(&self.is_rep0[state], true)
             + pt.bit_price(&self.is_rep0_long[state * self.pos_states + pos_state], false)
@@ -4009,7 +4718,7 @@ fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
     let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
     let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
     let mut prev = vec![u32::MAX; n];
-    let mut model = LzDpModel::new(pos_states);
+    let mut model = LzDpModel::new(pos_states, false);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut reps = [1usize; 4];
     let mut state = 0usize;
@@ -4234,7 +4943,8 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
     let mut head8 = if ultra { vec![[u32::MAX; 4]; LZ_HASH8_SIZE] } else { Vec::new() };
     let mut prev = vec![u32::MAX; n];
 
-    let mut model = LzDpModel::new(pos_states);
+    lz_flags |= 4; // v0.28.0: Q20 LogMix2 + 17-pt SSE
+    let mut model = LzDpModel::new(pos_states, true);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut reps = [1usize; 4];
     let mut state = 0usize;
@@ -4305,16 +5015,17 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
         if best_rep_len >= 128 || max_m_len >= 128 {
             lit_streak = 0;
             let ps = pos & pos_mask;
+            let prev_byte = if pos == 0 { 0 } else { data[pos - 1] };
             if best_rep_len >= max_m_len {
                 let r = best_rep;
                 let len = best_rep_len;
-                BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
-                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
+                model.enc_is_match(&mut rc, state, ps, prev_byte, true);
+                model.enc_is_rep(&mut rc, state, true);
                 if r == 0 {
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * pos_states + ps], true);
+                    model.enc_is_rep0(&mut rc, state, true);
+                    model.enc_is_rep0_long(&mut rc, state, ps, true);
                 } else {
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], false);
+                    model.enc_is_rep0(&mut rc, state, false);
                     if r == 1 {
                         BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], true);
                         reps.swap(0, 1);
@@ -4340,8 +5051,8 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 pos += len;
             } else {
                 let (len, dist) = *matches.last().unwrap();
-                BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
-                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], false);
+                model.enc_is_match(&mut rc, state, ps, prev_byte, true);
+                model.enc_is_rep(&mut rc, state, false);
                 model.match_len.encode(&mut rc, len, ps);
                 model.encode_dist(&mut rc, dist, len);
                 reps[3] = reps[2];
@@ -4358,8 +5069,8 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
         if best_rep_len == 0 && max_m_len == 0 {
             lit_streak += 1;
             let ps = pos & pos_mask;
-            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], false);
             let prev_byte = if pos == 0 { 0 } else { data[pos - 1] };
+            model.enc_is_match(&mut rc, state, ps, prev_byte, false);
             let match_byte = if state >= 7 { data[pos - reps[0]] } else { 0 };
             model.encode_lit(&mut rc, data[pos], prev_byte, pos & 3, state, match_byte);
             state = lz_state_lit(state);
@@ -4384,7 +5095,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
         let ps0 = pos & pos_mask;
         let prev_b0 = if pos == 0 { 0 } else { data[pos - 1] };
         let mb0 = if state >= 7 { data[pos - reps[0]] } else { 0 };
-        let lit_p0 = pt.bit_price(&model.is_match[state * pos_states + ps0], false)
+        let lit_p0 = model.is_match_price(&pt, state, ps0, prev_b0, false)
             + model.lit_price(&pt, data[pos], prev_b0, pos & 3, state, mb0);
         let st_lit0 = lz_state_lit(state);
         opt[1] = LzOptNode {
@@ -4398,7 +5109,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             reps: opt[0].reps,
         };
         if rep_lens[0] >= 1 {
-            let srp = model.short_rep_price(&pt, state, ps0);
+            let srp = model.short_rep_price(&pt, state, ps0, prev_b0);
             if srp < opt[1].price {
                 opt[1] = LzOptNode {
                     price: srp,
@@ -4419,7 +5130,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 let l2 = 1 + lz_match_len(data, pos + 2 - d0, pos + 2, (max_cur - 1).min(LZ_MAX_LEN) - 1);
                 if l2 >= 2 {
                     let ps1 = (pos + 1) & pos_mask;
-                    let pr = lit_p0 + model.rep_price(&pt, 0, st_lit0, ps1) + model.rep_len.price(&pt, l2, ps1);
+                    let pr = lit_p0 + model.rep_price(&pt, 0, st_lit0, ps1, data[pos]) + model.rep_len.price(&pt, l2, ps1);
                     let end_i = 1 + l2;
                     if end_i > len_end {
                         for k in (len_end + 1)..=end_i {
@@ -4447,7 +5158,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             if rl < 2 {
                 continue;
             }
-            let base_p = model.rep_price(&pt, r, state, ps0);
+            let base_p = model.rep_price(&pt, r, state, ps0, prev_b0);
             let mut nreps = opt[0].reps;
             if r == 1 {
                 nreps.swap(0, 1);
@@ -4498,14 +5209,14 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 if l2 >= 2 {
                     let p_mid = pos + rl;
                     let ps_mid = p_mid & pos_mask;
-                    let lit_p = pt.bit_price(&model.is_match[nst_u * pos_states + ps_mid], false)
+                    let lit_p = model.is_match_price(&pt, nst_u, ps_mid, data[p_mid - 1], false)
                         + model.lit_price(&pt, data[p_mid], data[p_mid - 1], p_mid & 3, nst_u, data[p_mid - d0]);
                     let st2 = lz_state_lit(nst_u);
                     let ps2 = (p_mid + 1) & pos_mask;
                     let pr = base_p
                         + model.rep_len.price(&pt, rl, ps0)
                         + lit_p
-                        + model.rep_price(&pt, 0, st2, ps2)
+                        + model.rep_price(&pt, 0, st2, ps2, data[p_mid])
                         + model.rep_len.price(&pt, l2, ps2);
                     let end_i = rl + 1 + l2;
                     if end_i > len_end {
@@ -4529,7 +5240,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 }
             }
         }
-        let match_hdr0 = pt.bit_price(&model.is_match[state * pos_states + ps0], true)
+        let match_hdr0 = model.is_match_price(&pt, state, ps0, prev_b0, true)
             + pt.bit_price(&model.is_rep[state], false);
         let nst_m0_u = lz_state_match(state);
         let nst_m0 = nst_m0_u as u8;
@@ -4573,7 +5284,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 if l2 >= 2 {
                     let p_mid = pos + ml;
                     let ps_mid = p_mid & pos_mask;
-                    let lit_p = pt.bit_price(&model.is_match[nst_m0_u * pos_states + ps_mid], false)
+                    let lit_p = model.is_match_price(&pt, nst_m0_u, ps_mid, data[p_mid - 1], false)
                         + model.lit_price(&pt, data[p_mid], data[p_mid - 1], p_mid & 3, nst_m0_u, data[p_mid - md]);
                     let st2 = lz_state_lit(nst_m0_u);
                     let ps2 = (p_mid + 1) & pos_mask;
@@ -4581,7 +5292,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                         + model.match_len.price(&pt, ml, ps0)
                         + model.dist_price(&pt, md, ml)
                         + lit_p
-                        + model.rep_price(&pt, 0, st2, ps2)
+                        + model.rep_price(&pt, 0, st2, ps2, data[p_mid])
                         + model.rep_len.price(&pt, l2, ps2);
                     let end_i = ml + 1 + l2;
                     if end_i > len_end {
@@ -4636,7 +5347,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             let pb = data[p_abs - 1];
             let mb = if cur_state >= 7 { data[p_abs - cur_reps[0] as usize] } else { 0 };
             let lp = cur_price
-                + pt.bit_price(&model.is_match[cur_state * pos_states + ps], false)
+                + model.is_match_price(&pt, cur_state, ps, pb, false)
                 + model.lit_price(&pt, data[p_abs], pb, p_abs & 3, cur_state, mb);
             let st_lit = lz_state_lit(cur_state);
             if cur + 1 > len_end {
@@ -4665,7 +5376,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 );
                 if l2 >= 2 {
                     let ps1 = (p_abs + 1) & pos_mask;
-                    let pr = lp + model.rep_price(&pt, 0, st_lit, ps1) + model.rep_len.price(&pt, l2, ps1);
+                    let pr = lp + model.rep_price(&pt, 0, st_lit, ps1, data[p_abs]) + model.rep_len.price(&pt, l2, ps1);
                     let end_i = cur + 1 + l2;
                     if end_i > len_end {
                         for k in (len_end + 1)..=end_i {
@@ -4694,7 +5405,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 if d <= p_abs && data[p_abs - d] == data[p_abs] {
                     let rl = 1 + lz_match_len(data, p_abs - d + 1, p_abs + 1, max_rem - 1);
                     if r == 0 {
-                        let srp = cur_price + model.short_rep_price(&pt, cur_state, ps);
+                        let srp = cur_price + model.short_rep_price(&pt, cur_state, ps, pb);
                         if srp < opt[cur + 1].price {
                             opt[cur + 1] = LzOptNode {
                                 price: srp,
@@ -4709,7 +5420,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                         }
                     }
                     if rl >= 2 {
-                        let base_p = cur_price + model.rep_price(&pt, r, cur_state, ps);
+                        let base_p = cur_price + model.rep_price(&pt, r, cur_state, ps, pb);
                         let mut nreps = cur_reps;
                         if r == 1 {
                             nreps.swap(0, 1);
@@ -4762,14 +5473,14 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                             if l2 >= 2 {
                                 let p_mid = p_abs + rl;
                                 let ps_mid = p_mid & pos_mask;
-                                let lit_p = pt.bit_price(&model.is_match[nst_u * pos_states + ps_mid], false)
+                                let lit_p = model.is_match_price(&pt, nst_u, ps_mid, data[p_mid - 1], false)
                                     + model.lit_price(&pt, data[p_mid], data[p_mid - 1], p_mid & 3, nst_u, data[p_mid - d0]);
                                 let st2 = lz_state_lit(nst_u);
                                 let ps2 = (p_mid + 1) & pos_mask;
                                 let pr = base_p
                                     + model.rep_len.price(&pt, rl, ps)
                                     + lit_p
-                                    + model.rep_price(&pt, 0, st2, ps2)
+                                    + model.rep_price(&pt, 0, st2, ps2, data[p_mid])
                                     + model.rep_len.price(&pt, l2, ps2);
                                 let end_i = cur + rl + 1 + l2;
                                 if end_i > len_end {
@@ -4799,7 +5510,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             // 3. Обычные матчи (+ мостик Match + Lit + Rep0)
             if !matches.is_empty() {
                 let mhdr = cur_price
-                    + pt.bit_price(&model.is_match[cur_state * pos_states + ps], true)
+                    + model.is_match_price(&pt, cur_state, ps, pb, true)
                     + pt.bit_price(&model.is_rep[cur_state], false);
                 let nst_m_u = lz_state_match(cur_state);
                 let nst_m = nst_m_u as u8;
@@ -4849,7 +5560,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                         if l2 >= 2 {
                             let p_mid = p_abs + ml;
                             let ps_mid = p_mid & pos_mask;
-                            let lit_p = pt.bit_price(&model.is_match[nst_m_u * pos_states + ps_mid], false)
+                            let lit_p = model.is_match_price(&pt, nst_m_u, ps_mid, data[p_mid - 1], false)
                                 + model.lit_price(&pt, data[p_mid], data[p_mid - 1], p_mid & 3, nst_m_u, data[p_mid - md]);
                             let st2 = lz_state_lit(nst_m_u);
                             let ps2 = (p_mid + 1) & pos_mask;
@@ -4857,7 +5568,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                                 + model.match_len.price(&pt, ml, ps)
                                 + model.dist_price(&pt, md, ml)
                                 + lit_p
-                                + model.rep_price(&pt, 0, st2, ps2)
+                                + model.rep_price(&pt, 0, st2, ps2, data[p_mid])
                                 + model.rep_len.price(&pt, l2, ps2);
                             let end_i = cur + ml + 1 + l2;
                             if end_i > len_end {
@@ -4913,11 +5624,11 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
 
         for &(kind, step_len, dist) in &actions {
             let ps = pos & pos_mask;
+            let pb = if pos == 0 { 0 } else { data[pos - 1] };
             match kind {
                 0 => {
                     lit_streak += 1;
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], false);
-                    let pb = if pos == 0 { 0 } else { data[pos - 1] };
+                    model.enc_is_match(&mut rc, state, ps, pb, false);
                     let mb = if state >= 7 { data[pos - reps[0]] } else { 0 };
                     model.encode_lit(&mut rc, data[pos], pb, pos & 3, state, mb);
                     state = lz_state_lit(state);
@@ -4925,23 +5636,23 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 }
                 1 => {
                     lit_streak = 0;
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * pos_states + ps], false);
+                    model.enc_is_match(&mut rc, state, ps, pb, true);
+                    model.enc_is_rep(&mut rc, state, true);
+                    model.enc_is_rep0(&mut rc, state, true);
+                    model.enc_is_rep0_long(&mut rc, state, ps, false);
                     state = lz_state_short_rep(state);
                     pos += 1;
                 }
                 2..=5 => {
                     lit_streak = 0;
                     let r = (kind - 2) as usize;
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
+                    model.enc_is_match(&mut rc, state, ps, pb, true);
+                    model.enc_is_rep(&mut rc, state, true);
                     if r == 0 {
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * pos_states + ps], true);
+                        model.enc_is_rep0(&mut rc, state, true);
+                        model.enc_is_rep0_long(&mut rc, state, ps, true);
                     } else {
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], false);
+                        model.enc_is_rep0(&mut rc, state, false);
                         if r == 1 {
                             BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], true);
                             reps.swap(0, 1);
@@ -4968,8 +5679,8 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 }
                 _ => {
                     lit_streak = 0;
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], false);
+                    model.enc_is_match(&mut rc, state, ps, pb, true);
+                    model.enc_is_rep(&mut rc, state, false);
                     model.match_len.encode(&mut rc, step_len, ps);
                     model.encode_dist(&mut rc, dist, step_len);
                     reps[3] = reps[2];
@@ -5005,8 +5716,9 @@ fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result
     *pos += rc_len;
 
     let pos_states = if (lz_flags & 2) != 0 { 16usize } else { 4usize };
+    let use_q20_sse = (lz_flags & 4) != 0;
     let pos_mask = pos_states - 1;
-    let mut model = LzDpModel::new(pos_states);
+    let mut model = LzDpModel::new(pos_states, use_q20_sse);
     let mut out = Vec::with_capacity(orig_n);
     let mut reps = [1usize; 4];
     let mut state = 0usize;
@@ -5014,8 +5726,8 @@ fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result
     while out.len() < orig_n {
         let cur_pos = out.len();
         let pos_state = cur_pos & pos_mask;
-        if !BwtNsModel::dec_bit(&mut rc, &mut model.is_match[state * model.pos_states + pos_state]) {
-            let prev_byte = if cur_pos == 0 { 0 } else { out[cur_pos - 1] };
+        let prev_byte = if cur_pos == 0 { 0 } else { out[cur_pos - 1] };
+        if !model.dec_is_match(&mut rc, state, pos_state, prev_byte) {
             let match_byte = if state >= 7 {
                 if reps[0] == 0 || reps[0] > cur_pos {
                     return Err("Некорректная дистанция rep0 в LZ-DualProb".into());
@@ -5028,9 +5740,9 @@ fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result
             out.push(b);
             state = lz_state_lit(state);
         } else {
-            let (dist, len) = if BwtNsModel::dec_bit(&mut rc, &mut model.is_rep[state]) {
-                if BwtNsModel::dec_bit(&mut rc, &mut model.is_rep0[state]) {
-                    if !BwtNsModel::dec_bit(&mut rc, &mut model.is_rep0_long[state * model.pos_states + pos_state]) {
+            let (dist, len) = if model.dec_is_rep(&mut rc, state) {
+                if model.dec_is_rep0(&mut rc, state) {
+                    if !model.dec_is_rep0_long(&mut rc, state, pos_state) {
                         state = lz_state_short_rep(state);
                         (reps[0], 1usize)
                     } else {
@@ -5285,10 +5997,10 @@ fn encode_substream_bwt_ns(data: &[u8]) -> Vec<u8> {
         (data.to_vec(), 0u8, 0u8)
     };
     let (bwt, primary) = bwt_encode(&work);
-    // BWT-NS v3 с num_cap=5 (flags | 0x40, без 0x80) оптимален для бинарных BCJ-Planar подпотоков
-    let inner = wrap_filtered_payload(flags | 0x40, esc, work.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 5));
+    // BWT-NS v3.1 (Q20 LogMix + 17-pt SSE) с num_cap=5 (sub_mode = 2)
+    let inner = wrap_filtered_payload(flags | 0x40, esc, work.len(), &encode_bwt_ns_v31_payload(&bwt, primary, 5));
     if inner.len() < n {
-        out.push(1u8); // BWT-NS v2
+        out.push(2u8); // BWT-NS v3.1 (Q20+SSE)
         write_varint(&mut out, inner.len());
         out.extend_from_slice(&inner);
     } else {
@@ -5318,14 +6030,18 @@ fn decode_substream_bwt_ns(data: &[u8], pos: &mut usize, max_n: usize) -> Result
         let out = data[*pos..*pos + n].to_vec();
         *pos += n;
         Ok(out)
-    } else if sub_mode == 1 {
+    } else if sub_mode == 1 || sub_mode == 2 {
         let comp_len = read_varint(data, pos)?;
         if *pos + comp_len > data.len() {
             return Err("Повреждённый BWT-NS подпоток BCJ-Planar".into());
         }
         let mut p = *pos;
         *pos += comp_len;
-        decompress_block_bwt_ns_v2(data, &mut p, n)
+        if sub_mode == 2 {
+            decompress_block_bwt_ns_v31(data, &mut p, n)
+        } else {
+            decompress_block_bwt_ns_v2(data, &mut p, n)
+        }
     } else {
         Err(format!("Неизвестный режим подпотока BCJ-Planar: {}", sub_mode))
     }
@@ -5596,7 +6312,7 @@ fn decompress_block_lzp(data: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8
 
 #[inline]
 fn encode_bwt_ns_v3_wrapped(flags: u8, esc: u8, filtered_len: usize, bwt: &[u8], primary: u32) -> Vec<u8> {
-    // v0.25.0: для текстов/XML без byte_shuffle (shuf_code == 0) используем свободный shuf_code=6:
+    // v0.28.0: BWT-NS v3.1 (Q20 LogMix + 17-pt SSE, mode = 7):
     // с Pre-LZP -> num_cap=0 (flags | 0xC0 | (6<<3)), без Pre-LZP -> num_cap=2 (flags | 0x40 | (6<<3)).
     if (flags & 0x38) == 0 {
         if (flags & 2) != 0 {
@@ -5604,18 +6320,18 @@ fn encode_bwt_ns_v3_wrapped(flags: u8, esc: u8, filtered_len: usize, bwt: &[u8],
                 (flags & 0x07) | (6 << 3) | 0xC0,
                 esc,
                 filtered_len,
-                &encode_bwt_ns_v3_payload(bwt, primary, 0),
+                &encode_bwt_ns_v31_payload(bwt, primary, 0),
             )
         } else {
             wrap_filtered_payload(
                 (flags & 0x07) | (6 << 3) | 0x40,
                 esc,
                 filtered_len,
-                &encode_bwt_ns_v3_payload(bwt, primary, 2),
+                &encode_bwt_ns_v31_payload(bwt, primary, 2),
             )
         }
     } else {
-        wrap_filtered_payload(flags | 0xC0, esc, filtered_len, &encode_bwt_ns_v3_payload(bwt, primary, 3))
+        wrap_filtered_payload(flags | 0xC0, esc, filtered_len, &encode_bwt_ns_v31_payload(bwt, primary, 3))
     }
 }
 
@@ -5670,9 +6386,9 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 }
             }
             let p_lz = encode_lz_dp_payload(data);
-            let mut best_mode = if best_p.len() < n { 3u8 } else { 0u8 };
-            let mut best_len = if best_mode == 3 { best_p.len() } else { n };
-            let mut best_buf: Option<Vec<u8>> = if best_mode == 3 { Some(best_p) } else { None };
+            let mut best_mode = if best_p.len() < n { 7u8 } else { 0u8 };
+            let mut best_len = if best_mode == 7 { best_p.len() } else { n };
+            let mut best_buf: Option<Vec<u8>> = if best_mode == 7 { Some(best_p) } else { None };
             if p_lz.len() < best_len {
                 best_mode = 4;
                 best_len = p_lz.len();
@@ -5793,7 +6509,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 }
 
                 if p_ns.len() < best_len {
-                    best_mode = 3;
+                    best_mode = 7;
                     best_len = p_ns.len();
                     best_owned = Some(p_ns);
                 }
@@ -5873,6 +6589,9 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     }
     if mode == 6 {
         return decompress_block_arm64_bcj_planar(data, pos, n);
+    }
+    if mode == 7 {
+        return decompress_block_bwt_ns_v31(data, pos, n);
     }
     if mode != 1 {
         return Err(format!("Неизвестный режим блока: {}", mode));
@@ -7992,8 +8711,16 @@ where
         None => after_precomp_slice,
     };
 
+    // В Ultra без Precomp (сырые JSON/логи/DLL) автоматически расширяем дефолтный 4-МБ блок до 20 МБ
+    // ради полного словаря LZ-DualProb/BWT, а после Precomp оставляем 4 МБ (не смешиваем разнородные потоки)
+    let eff_block_size = if mode == CompressMode::Ultra && precomp_meta.is_none() && block_size == 4 * 1024 * 1024 {
+        20 * 1024 * 1024
+    } else {
+        block_size
+    };
+
     // 2. LRM запускаем только на многоблочных потоках (внутри одного блока Pre-LZP + BWT сами видят все повторы!)
-    let lrm_res = if mode != CompressMode::Lzp && after_precomp.len() > block_size {
+    let lrm_res = if mode != CompressMode::Lzp && after_precomp.len() > eff_block_size {
         lrm_encode(after_precomp)
     } else {
         None
@@ -8023,7 +8750,7 @@ where
         None => work_slice,
     };
 
-    let chunks: Vec<&[u8]> = work_input.chunks(block_size).collect();
+    let chunks: Vec<&[u8]> = work_input.chunks(eff_block_size).collect();
     let total_blocks = chunks.len();
     let total_bytes = work_input.len();
     let mut stats = BlockStats {
@@ -8102,7 +8829,7 @@ where
     for block in blocks {
         match block[8] {
             0 => stats.raw += 1,
-            1 | 3 | 5 | 6 => stats.bwt_ns += 1,
+            1 | 3 | 5 | 6 | 7 => stats.bwt_ns += 1,
             2 => stats.lzp += 1,
             4 => stats.lz += 1,
             _ => {}
@@ -8319,5 +9046,20 @@ mod bwt_ns_v3_tests {
         bad[1..5].copy_from_slice(&0u32.to_le_bytes());
         let mut pb = 0usize;
         assert!(decompress_block_bwt_ns_v2(&bad, &mut pb, sample.len()).is_err());
+
+        // 6. BWT-NS v3.1 (v0.28.0: Q20 LogMix + 17-pt SSE, mode = 7) и LZ-DualProb (lz_flags & 4)
+        let v31_c2 = wrap_filtered_payload((6 << 3) | 0x40, 0, sample.len(), &encode_bwt_ns_v31_payload(&bwt, primary, 2));
+        let mut p31 = 0usize;
+        assert_eq!(decompress_block_bwt_ns_v31(&v31_c2, &mut p31, sample.len()).unwrap(), sample);
+
+        let lz_fast = encode_lz_dp_payload_fast(&sample);
+        assert_eq!(lz_fast[0] & 4, 0);
+        let mut plf = 0usize;
+        assert_eq!(decompress_block_lz_dp(&lz_fast, &mut plf, sample.len()).unwrap(), sample);
+
+        let lz_q20 = encode_lz_dp_payload(&sample);
+        assert_ne!(lz_q20[0] & 4, 0);
+        let mut plq = 0usize;
+        assert_eq!(decompress_block_lz_dp(&lz_q20, &mut plq, sample.len()).unwrap(), sample);
     }
 }

@@ -17,7 +17,7 @@ fn format_blocks(st: BlockStats) -> String {
 }
 
 fn print_usage() {
-    println!("NSComp v0.27 (формат NS12 / BWT-NS v3 + LZ-DualProb GetOptimum+head8 + x64/ARM64 BCJ-Planar + Deflate/GZIP/PNG/JPEG/BMP/WAV/Float32)");
+    println!("NSComp v0.28 (формат NS12 / BWT-NS v3.1 + LZ-DualProb Q20+SSE + GetOptimum+head8 + x64/ARM64 BCJ-Planar + Deflate/GZIP/PNG/JPEG/BMP/WAV/Float32)");
     println!();
     println!("Многофайловые архивы (папки, CRC32, пароль на просмотр и распаковку):");
     println!("  nscomp a  <out.nsc> <file_or_dir...> [-m fast|normal|ultra] [-b MB] [-p PASS]  Создать solid-архив");

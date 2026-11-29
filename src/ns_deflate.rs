@@ -1080,7 +1080,7 @@ pub fn preflate_universal(deflate: &[u8], max_out: usize) -> Option<(Vec<u8>, Ve
 pub fn reconstruct_universal(raw: &[u8], corr: &[u8]) -> Result<Vec<u8>, String> {
     let mut cpos = 0usize;
     let num_blocks = read_varint(corr, &mut cpos)?;
-    if cpos + 2 > corr.len() {
+    if num_blocks > corr.len() || cpos + 2 > corr.len() {
         return Err("Повреждённый заголовок NS-Preflate".into());
     }
     let eof_pad_nbits = corr[cpos];
@@ -1125,8 +1125,12 @@ pub fn reconstruct_universal(raw: &[u8], corr: &[u8]) -> Result<Vec<u8>, String>
                 let hdist = corr[cpos + 2];
                 let hclen = corr[cpos + 3];
                 cpos += 4;
-                if (hclen as usize) > 19 || cpos + (hclen as usize) > corr.len() {
-                    return Err("Повреждённый HCLEN NS-Preflate".into());
+                if !(257..=286).contains(&hlit)
+                    || !(1..=32).contains(&hdist)
+                    || !(4..=19).contains(&hclen)
+                    || cpos + (hclen as usize) > corr.len()
+                {
+                    return Err("Повреждённый HLIT/HDIST/HCLEN NS-Preflate".into());
                 }
                 let mut cl_lens = [0u8; 19];
                 for j in 0..(hclen as usize) {
@@ -1134,6 +1138,9 @@ pub fn reconstruct_universal(raw: &[u8], corr: &[u8]) -> Result<Vec<u8>, String>
                     cpos += 1;
                 }
                 let rle_cnt = read_varint(corr, &mut cpos)?;
+                if rle_cnt > 320 {
+                    return Err("Некорректное число RLE-символов NS-Preflate".into());
+                }
                 let mut rle_syms = Vec::with_capacity(rle_cnt);
                 for _ in 0..rle_cnt {
                     if cpos >= corr.len() {

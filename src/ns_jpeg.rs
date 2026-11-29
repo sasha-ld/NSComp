@@ -531,23 +531,40 @@ pub fn parse_baseline_jpeg_header_only(hdr: &[u8]) -> Result<JpegHeaderInfo, Str
                 height = u16::from_be_bytes([seg[1], seg[2]]);
                 width = u16::from_be_bytes([seg[3], seg[4]]);
                 let nf = seg[5] as usize;
+                if width == 0 || height == 0 || nf == 0 || nf > 4 || seg.len() != 6 + nf * 3 {
+                    return Err("Некорректные компоненты SOF0 NS-JPEG".into());
+                }
                 sof_comps.clear();
                 for c in 0..nf {
                     let cid = seg[6 + c * 3];
                     let hv = seg[6 + c * 3 + 1];
-                    sof_comps.push((cid, hv >> 4, hv & 0x0F));
+                    let h = hv >> 4;
+                    let v = hv & 0x0F;
+                    if h == 0 || v == 0 || h > 4 || v > 4 {
+                        return Err("Некорректный sampling factor SOF0 NS-JPEG".into());
+                    }
+                    sof_comps.push((cid, h, v));
                 }
                 sof_parsed = true;
             }
             0xC4 => {
                 let mut p = 0usize;
                 while p < seg.len() {
+                    if p + 17 > seg.len() {
+                        return Err("Обрезанная таблица DHT NS-JPEG".into());
+                    }
                     let tc_th = seg[p];
                     let tc = tc_th >> 4;
                     let th = (tc_th & 0x0F) as usize;
+                    if tc > 1 || th >= 4 {
+                        return Err("Некорректный индекс DHT NS-JPEG".into());
+                    }
                     let bits: [u8; 16] = seg[p + 1..p + 17].try_into().map_err(|_| "DHT")?;
                     p += 17;
                     let sum: usize = bits.iter().map(|&b| b as usize).sum();
+                    if p + sum > seg.len() {
+                        return Err("Обрезанные значения DHT NS-JPEG".into());
+                    }
                     let huffval = seg[p..p + sum].to_vec();
                     p += sum;
                     let tbl = JpegHuffTable::build(bits, huffval)?;
@@ -564,16 +581,22 @@ pub fn parse_baseline_jpeg_header_only(hdr: &[u8]) -> Result<JpegHeaderInfo, Str
                 }
             }
             0xDA => {
-                if !sof_parsed {
+                if !sof_parsed || seg.len() < 4 {
                     return Err("SOS без SOF0 в NS-JPEG".into());
                 }
                 let ns = seg[0] as usize;
+                if ns != sof_comps.len() || seg.len() != 1 + ns * 2 + 3 {
+                    return Err("Некорректная длина SOS NS-JPEG".into());
+                }
                 let mut comps = Vec::with_capacity(ns);
                 for j in 0..ns {
                     let cs = seg[1 + j * 2];
                     let td_ta = seg[1 + j * 2 + 1];
                     let td = (td_ta >> 4) as usize;
                     let ta = (td_ta & 0x0F) as usize;
+                    if td >= 4 || ta >= 4 || dc_tables[td].is_none() || ac_tables[ta].is_none() {
+                        return Err("Некорректные таблицы Хаффмана в SOS NS-JPEG".into());
+                    }
                     let &(_, h, v) = sof_comps
                         .iter()
                         .find(|x| x.0 == cs)
@@ -1084,8 +1107,13 @@ pub fn compress_jpeg_scan(info: &JpegHeaderInfo, orig_scan: &[u8]) -> Option<Vec
 
     let mut prev_row: Vec<Vec<[i16; 64]>> = (0..nc).map(|c| vec![[0i16; 64]; row_blocks_w[c]]).collect();
     let mut prev_eob: Vec<Vec<usize>> = (0..nc).map(|c| vec![0usize; row_blocks_w[c]]).collect();
-    let mut cur_row: Vec<Vec<[i16; 64]>> = (0..nc).map(|c| vec![[0i16; 64]; row_blocks_w[c]]).collect();
-    let mut cur_eob: Vec<Vec<usize>> = (0..nc).map(|c| vec![0usize; row_blocks_w[c]]).collect();
+    // Храним все vs строк текущей MCU-полосы: на 4:2:0 (vs=2) даёт истинных 2D-соседей (left, up, upleft)!
+    let mut cur_band: Vec<Vec<Vec<[i16; 64]>>> = (0..nc)
+        .map(|c| vec![vec![[0i16; 64]; row_blocks_w[c]]; info.comps[c].2 as usize])
+        .collect();
+    let mut cur_eob_band: Vec<Vec<Vec<usize>>> = (0..nc)
+        .map(|c| vec![vec![0usize; row_blocks_w[c]]; info.comps[c].2 as usize])
+        .collect();
 
     let mut br = JpegBitReader::new(orig_scan);
     let mut dc_pred = vec![0i16; nc];
@@ -1154,25 +1182,29 @@ pub fn compress_jpeg_scan(info: &JpegHeaderInfo, orig_scan: &[u8]) -> Option<Vec
                             k += 1;
                         }
 
-                        // 3. 2D-соседи и кодирование в DualProb
+                        // 3. Истинные 2D-соседи (left, up, upleft) с учётом всех vs строк MCU-полосы
                         let up_blk = if vy > 0 {
-                            &cur_row[c][bx] // для vs > 1 берём предыдущую строку внутри MCU (храним в cur_row/prev_row)
+                            &cur_band[c][vy - 1][bx]
                         } else if by > 0 {
                             &prev_row[c][bx]
                         } else {
                             &zero_blk
                         };
                         let up_e = if vy > 0 {
-                            cur_eob[c][bx]
+                            cur_eob_band[c][vy - 1][bx]
                         } else if by > 0 {
                             prev_eob[c][bx]
                         } else {
                             0
                         };
-                        let left_blk = if bx > 0 { &cur_row[c][bx - 1] } else { &zero_blk };
-                        let left_e = if bx > 0 { cur_eob[c][bx - 1] } else { 0 };
+                        let left_blk = if bx > 0 { &cur_band[c][vy][bx - 1] } else { &zero_blk };
+                        let left_e = if bx > 0 { cur_eob_band[c][vy][bx - 1] } else { 0 };
                         let upleft_dc = if bx > 0 && by > 0 {
-                            if vy > 0 { prev_row[c][bx - 1][0] } else { prev_row[c][bx - 1][0] }
+                            if vy > 0 {
+                                cur_band[c][vy - 1][bx - 1][0]
+                            } else {
+                                prev_row[c][bx - 1][0]
+                            }
                         } else {
                             0
                         };
@@ -1188,13 +1220,8 @@ pub fn compress_jpeg_scan(info: &JpegHeaderInfo, orig_scan: &[u8]) -> Option<Vec
 
                         let last_nz = model.encode_ac_block(&mut rc, ch_cls, &blk, left_blk, up_blk, left_e, up_e);
 
-                        // Обновляем буферы строк (для vs > 1 сдвигаем текущую строку в prev_row по завершении)
-                        if vy > 0 {
-                            prev_row[c][bx] = cur_row[c][bx];
-                            prev_eob[c][bx] = cur_eob[c][bx];
-                        }
-                        cur_row[c][bx] = blk;
-                        cur_eob[c][bx] = last_nz;
+                        cur_band[c][vy][bx] = blk;
+                        cur_eob_band[c][vy][bx] = last_nz;
                     }
                 }
             }
@@ -1214,10 +1241,11 @@ pub fn compress_jpeg_scan(info: &JpegHeaderInfo, orig_scan: &[u8]) -> Option<Vec
                 }
             }
         }
-        // Сдвигаем завершённую MCU-строку в prev_row
+        // Сдвигаем нижнюю строку завершённой MCU-полосы в prev_row
         for c in 0..nc {
-            std::mem::swap(&mut prev_row[c], &mut cur_row[c]);
-            std::mem::swap(&mut prev_eob[c], &mut cur_eob[c]);
+            let last_vy = (info.comps[c].2 as usize) - 1;
+            std::mem::swap(&mut prev_row[c], &mut cur_band[c][last_vy]);
+            std::mem::swap(&mut prev_eob[c], &mut cur_eob_band[c][last_vy]);
         }
     }
 
@@ -1278,6 +1306,9 @@ pub fn decompress_jpeg_scan(info: &JpegHeaderInfo, payload: &[u8]) -> Result<Vec
     }
     let all_std = payload[p] != 0;
     p += 1;
+    if rst_cnt > payload.len() {
+        return Err("Некорректное число RST в NS-JPEG".into());
+    }
     let mut rst_pads = Vec::with_capacity(rst_cnt);
     if all_std {
         if p + rst_cnt > payload.len() {
@@ -1318,8 +1349,13 @@ pub fn decompress_jpeg_scan(info: &JpegHeaderInfo, payload: &[u8]) -> Result<Vec
 
     let mut prev_row: Vec<Vec<[i16; 64]>> = (0..nc).map(|c| vec![[0i16; 64]; row_blocks_w[c]]).collect();
     let mut prev_eob: Vec<Vec<usize>> = (0..nc).map(|c| vec![0usize; row_blocks_w[c]]).collect();
-    let mut cur_row: Vec<Vec<[i16; 64]>> = (0..nc).map(|c| vec![[0i16; 64]; row_blocks_w[c]]).collect();
-    let mut cur_eob: Vec<Vec<usize>> = (0..nc).map(|c| vec![0usize; row_blocks_w[c]]).collect();
+    // Храним все vs строк текущей MCU-полосы: на 4:2:0 (vs=2) даёт истинных 2D-соседей (left, up, upleft)!
+    let mut cur_band: Vec<Vec<Vec<[i16; 64]>>> = (0..nc)
+        .map(|c| vec![vec![[0i16; 64]; row_blocks_w[c]]; info.comps[c].2 as usize])
+        .collect();
+    let mut cur_eob_band: Vec<Vec<Vec<usize>>> = (0..nc)
+        .map(|c| vec![vec![0usize; row_blocks_w[c]]; info.comps[c].2 as usize])
+        .collect();
 
     let mut bw = JpegBitWriter::with_capacity(rc_len * 5 / 4 + 64);
     let mut dc_pred = vec![0i16; nc];
@@ -1346,22 +1382,30 @@ pub fn decompress_jpeg_scan(info: &JpegHeaderInfo, payload: &[u8]) -> Result<Vec
                         let mut blk = [0i16; 64];
 
                         let up_blk = if vy > 0 {
-                            &cur_row[c][bx]
+                            &cur_band[c][vy - 1][bx]
                         } else if by > 0 {
                             &prev_row[c][bx]
                         } else {
                             &zero_blk
                         };
                         let up_e = if vy > 0 {
-                            cur_eob[c][bx]
+                            cur_eob_band[c][vy - 1][bx]
                         } else if by > 0 {
                             prev_eob[c][bx]
                         } else {
                             0
                         };
-                        let left_blk = if bx > 0 { &cur_row[c][bx - 1] } else { &zero_blk };
-                        let left_e = if bx > 0 { cur_eob[c][bx - 1] } else { 0 };
-                        let upleft_dc = if bx > 0 && by > 0 { prev_row[c][bx - 1][0] } else { 0 };
+                        let left_blk = if bx > 0 { &cur_band[c][vy][bx - 1] } else { &zero_blk };
+                        let left_e = if bx > 0 { cur_eob_band[c][vy][bx - 1] } else { 0 };
+                        let upleft_dc = if bx > 0 && by > 0 {
+                            if vy > 0 {
+                                cur_band[c][vy - 1][bx - 1][0]
+                            } else {
+                                prev_row[c][bx - 1][0]
+                            }
+                        } else {
+                            0
+                        };
 
                         let pred = dc_pred_2d(bx, by, left_blk[0], up_blk[0], upleft_dc);
                         let n_ctx = (dc_mag_ctx(left_blk[0].wrapping_sub(upleft_dc))
@@ -1404,12 +1448,8 @@ pub fn decompress_jpeg_scan(info: &JpegHeaderInfo, payload: &[u8]) -> Result<Vec
                             ac_tbl.encode(&mut bw, 0x00)?;
                         }
 
-                        if vy > 0 {
-                            prev_row[c][bx] = cur_row[c][bx];
-                            prev_eob[c][bx] = cur_eob[c][bx];
-                        }
-                        cur_row[c][bx] = blk;
-                        cur_eob[c][bx] = last_nz;
+                        cur_band[c][vy][bx] = blk;
+                        cur_eob_band[c][vy][bx] = last_nz;
                     }
                 }
             }
@@ -1433,8 +1473,9 @@ pub fn decompress_jpeg_scan(info: &JpegHeaderInfo, payload: &[u8]) -> Result<Vec
             }
         }
         for c in 0..nc {
-            std::mem::swap(&mut prev_row[c], &mut cur_row[c]);
-            std::mem::swap(&mut prev_eob[c], &mut cur_eob[c]);
+            let last_vy = (info.comps[c].2 as usize) - 1;
+            std::mem::swap(&mut prev_row[c], &mut cur_band[c][last_vy]);
+            std::mem::swap(&mut prev_eob[c], &mut cur_eob_band[c][last_vy]);
         }
     }
 

@@ -31,27 +31,31 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
 ## Prior Art & Originality
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]`.
 
-## Benchmarks (`v0.18.0` vs `7-Zip`, `-b 32`)
+## Benchmarks (`v0.22.0` vs `7-Zip -mx=9`, `-b 32`)
 
-Across a 20-file mixed real-world corpus (`~2.93 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.18.0`** beats **`7-Zip`** on **14 / 20 files** and saves **`−231.4 MB` (`−12.9%`)** in total archive size (`1 556.2 MB` vs `1 787.6 MB`), plus **−47.1%** on standalone PNG images (`icon.png`: `115.9 KB → 61.3 KB`):
+Across a 22-file mixed real-world corpus (`3.10 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.22.0`** beats **`7-Zip`** on **18 / 22 files** and saves **`−268.2 MB` (`−14.16%`)** in total archive size (`1 625.8 MB` vs `1 894.0 MB`):
 
-| File | Raw | `7-Zip` | **`NSComp v0.18`** | vs `7-Zip` |
+| File | Raw | `7-Zip` | **`NSComp v0.22`** | vs `7-Zip` |
 |---|---:|---:|---:|---:|
-| `11.json` | 33.2 MB | 421 KB | **151 KB** (`NS`) | **−64.1%** *(2.8× smaller)* |
-| `icon.png` *(PNG)* | 115.9 KB | ~116 KB | **61.3 KB** (`PNG-2D NS`) | **−47.1%** |
-| `6.docx` *(PNG-heavy)* | 8.3 MB | 8 045 KB | **4 963 KB** (`PNG-2D NS`) | **−38.3%** *(−3.0 MB!)* |
-| `14.xlsx` | 13.5 MB | 616 KB | **426 KB** (`NS`) | **−30.7%** |
-| `17.exe` | 1 085 MB | 1 078 MB | **864 MB** (`LRM`) | **−19.9%** *(−220 MB)* |
-| `7.json` | 66.9 MB | 9 320 KB | **7 519 KB** (`NS`, `0.899` b/B) | **−19.3%** |
-| `9.json` | 37.5 MB | 2 199 KB | **1 798 KB** (`NS`) | **−18.3%** |
-| `10.json` | 33.0 MB | 2 143 KB | **1 771 KB** (`NS`) | **−17.4%** |
-| `16.exe` | 335.8 MB | 335.6 MB | **304.7 MB** (`LRM`) | **−9.2%** *(−31.6 MB)* |
-| `19.dll` (x86-64) | 376.8 MB | 119.7 MB | **114.3 MB** (`BCJ-Planar NS` + `LZ`) | **−4.5%** *(−5.5 MB!)* |
-| `13.xlsx` | 9.1 MB | 2 579 KB | **2 491 KB** (`NS+PRE`) | **−3.4%** |
-| `1.pdf` | 22.4 MB | 18 571 KB | **18 104 KB** (`NS+PRE`) | **−2.5%** |
-| `4.pdf` | 20.5 MB | 16 946 KB | **16 655 KB** (`NS+PRE`) | **−1.7%** |
-| `3.pdf` | 30.5 MB | 28 799 KB | **28 743 KB** (`NS+PRE`) | **−0.2%** |
-| `18.dll` (CUDA) | 763.3 MB | **117.6 MB** | 137.9 MB (`LZ`) | +17.3% |
+| `11.json` | 33.97 MB | 431 KB | **155 KB** (`NS`) | **−64.11%** *(2.8× smaller)* |
+| `6.docx` *(PNG-heavy)* | 8.53 MB | 8.24 MB | **5.04 MB** (`PNG-2D NS`) | **−38.78%** *(−3.19 MB!)* |
+| `14.xlsx` | 13.87 MB | 630 KB | **437 KB** (`NS`) | **−30.73%** |
+| `21.jpg` *(9250×13225)* | 39.52 MB | 33.48 MB | **24.85 MB** (`NS-JPEG`) | **−25.77%** *(−8.63 MB!)* |
+| `17.exe` | 1 111.4 MB | 1 104.3 MB | **884.6 MB** (`LRM+PRE`) | **−19.90%** *(−219.8 MB)* |
+| `7.json` | 68.53 MB | 9.54 MB | **7.70 MB** (`NS`) | **−19.28%** |
+| `5.docx` *(WIC PNG+JPG)* | 4.88 MB | 4.52 MB | **3.71 MB** (`NS-Preflate+JPEG`) | **−17.97%** *(−812 KB)* |
+| `9.json` | 38.44 MB | 2.25 MB | **1.85 MB** (`NS`) | **−17.74%** |
+| `10.json` | 33.78 MB | 2.19 MB | **1.81 MB** (`NS`) | **−17.37%** |
+| `22.jpg` *(4000×5333)* | 6.96 MB | 6.95 MB | **5.90 MB** (`NS-JPEG`) | **−15.06%** *(−1.05 MB)* |
+| `1.pdf` | 22.93 MB | 19.02 MB | **16.23 MB** (`NS+PRE+JPEG`) | **−14.63%** *(−2.78 MB)* |
+| `4.pdf` | 20.96 MB | 17.35 MB | **14.98 MB** (`LZ+PRE+JPEG`) | **−13.68%** *(−2.37 MB)* |
+| `3.pdf` | 31.27 MB | 29.49 MB | **26.28 MB** (`LZ+PRE+JPEG`) | **−10.90%** *(−3.21 MB)* |
+| `20.jpg` *(6533×4355)* | 12.71 MB | 12.58 MB | **11.35 MB** (`NS-JPEG`) | **−9.78%** *(−1.23 MB)* |
+| `16.exe` | 343.8 MB | 343.7 MB | **312.3 MB** (`LRM+PRE`) | **−9.13%** *(−31.4 MB)* |
+| `8.json` | 17.95 MB | 1.54 MB | **1.43 MB** (`NS`) | **−7.54%** |
+| `19.dll` (x86-64) | 385.8 MB | 122.59 MB | **116.19 MB** (`BCJ-Planar NS`) | **−5.22%** *(−6.40 MB!)* |
+| `13.xlsx` | 9.32 MB | 2.64 MB | **2.55 MB** (`NS+PRE`) | **−3.39%** |
+| `18.dll` (CUDA) | 781.6 MB | **120.39 MB** | 135.89 MB (`LZ`) | +12.87% |
 
 ## Build & Run
 

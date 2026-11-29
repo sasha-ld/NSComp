@@ -1445,7 +1445,37 @@ where
         return Ok((verified_files, verified_bytes));
     }
 
-    // 4. TAR.GZ / TGZ / TAR
+    // 4. 7Z
+    if nread >= 6 && &head[0..6] == b"7z\xBC\xAF\x27\x1C" {
+        let pass_obj = match password.filter(|p| !p.is_empty()) {
+            Some(p) => sevenz_rust::Password::from(p),
+            None => sevenz_rust::Password::empty(),
+        };
+        let mut sz = sevenz_rust::SevenZReader::open(path, pass_obj).map_err(|e| {
+            let s = e.to_string();
+            if s.to_lowercase().contains("password") || s.to_lowercase().contains("decrypt") {
+                "PASSWORD_REQUIRED".into()
+            } else {
+                format!("Ошибка открытия 7Z: {}", s)
+            }
+        })?;
+        let mut verified_files = 0usize;
+        let mut verified_bytes = 0u64;
+        on_progress(0, 1, 0, 1);
+        sz.for_each_entries(|entry, reader| {
+            if !entry.is_directory() {
+                let n = io::copy(reader, &mut io::sink())?;
+                verified_files += 1;
+                verified_bytes += n;
+            }
+            Ok(true)
+        })
+        .map_err(|e| format!("Ошибка проверки 7Z: {}", e))?;
+        on_progress(1, 1, 1, 1);
+        return Ok((verified_files, verified_bytes));
+    }
+
+    // 5. TAR.GZ / TGZ / TAR
     let lower = path.to_string_lossy().to_lowercase();
     if (nread >= 2 && head[0] == 0x1F && head[1] == 0x8B) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(path).map_err(|e| e.to_string())?;

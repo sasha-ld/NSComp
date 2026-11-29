@@ -17,21 +17,32 @@ fn format_blocks(st: BlockStats) -> String {
 }
 
 fn print_usage() {
-    println!("NSComp v0.26 (формат NS12 / BWT-NS v3 + LZ-DualProb GetOptimum+head8 + x64/ARM64 BCJ-Planar + Deflate/PNG/JPEG/BMP/WAV/Float32)");
+    println!("NSComp v0.27 (формат NS12 / BWT-NS v3 + LZ-DualProb GetOptimum+head8 + x64/ARM64 BCJ-Planar + Deflate/GZIP/PNG/JPEG/BMP/WAV/Float32)");
     println!();
     println!("Многофайловые архивы (папки, CRC32, пароль на просмотр и распаковку):");
-    println!("  nscomp a  <out.nsc> <file_or_dir...> [-b MB] [-p PASS]  Создать solid-архив");
-    println!("  nscomp l  <archive> [-p PASS]                           Показать содержимое (.nsc/.zip/.7z/.tar.gz)");
-    println!("  nscomp x  <archive> <dest_dir> [-p PASS]                Извлечь архив (.nsc/.zip/.7z/.tar.gz)");
+    println!("  nscomp a  <out.nsc> <file_or_dir...> [-m fast|normal|ultra] [-b MB] [-p PASS]  Создать solid-архив");
+    println!("  nscomp l  <archive> [-p PASS]                                                  Показать содержимое (.nsc/.zip/.7z/.tar.gz)");
+    println!("  nscomp x  <archive> <dest_dir> [-p PASS]                                       Извлечь архив (.nsc/.zip/.7z/.tar.gz)");
     println!();
     println!("Одиночный файл (сырой поток NS12, обратная совместимость с NS11):");
-    println!("  nscomp c  <in> <out.nsc> [-b MB]   Сжать (Auto: BWT-NS / LZP-4 / RAW)");
-    println!("  nscomp cn <in> <out.nsc> [-b MB]   Сжать (Максимум: BWT-NS без отсева)");
-    println!("  nscomp cf <in> <out.nsc> [-b MB]   Сжать (Быстрый LZP-4)");
-    println!("  nscomp d  <in.nsc> <out>           Распаковать одиночный файл");
-    println!("  nscomp t  <in> [-b MB]             Тест сжатия и 100% проверки");
-    println!("  -b MB                              Размер блока 1..32 МБ (по умолчанию 4)");
-    println!("  -p PASS                            Пароль (шифрует имена файлов и данные)");
+    println!("  nscomp c  <in> <out.nsc> [-m fast|normal|ultra] [-b MB]   Сжать (пресет: fast / normal / ultra)");
+    println!("  nscomp cn <in> <out.nsc> [-b MB]                          Сжать (Максимум: BWT-NS + Ultra)");
+    println!("  nscomp cf <in> <out.nsc> [-b MB]                          Сжать (Быстрый LZP-4)");
+    println!("  nscomp d  <in.nsc> <out>                                  Распаковать одиночный файл");
+    println!("  nscomp t  <in> [-m fast|normal|ultra] [-b MB]             Тест сжатия и 100% проверки");
+    println!("  -m MODE                                                   Пресет скорости: fast | normal (по умолч.) | ultra");
+    println!("  -b MB                                                     Размер блока 1..32 МБ (по умолчанию 4)");
+    println!("  -p PASS                                                   Пароль (шифрует имена файлов и данные)");
+}
+
+fn parse_preset(s: &str) -> CompressMode {
+    match s.to_ascii_lowercase().as_str() {
+        "fast" | "f" => CompressMode::Fast,
+        "ultra" | "u" | "max" => CompressMode::Ultra,
+        "lzp" => CompressMode::Lzp,
+        "bwt" | "bwt_ns" => CompressMode::BwtNs,
+        _ => CompressMode::Auto,
+    }
 }
 
 fn main() {
@@ -43,6 +54,7 @@ fn main() {
 
     let mut block_mb = 4usize;
     let mut password: Option<String> = None;
+    let mut preset_mode = CompressMode::Auto;
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -51,6 +63,9 @@ fn main() {
             i += 2;
         } else if args[i] == "-p" && i + 1 < args.len() {
             password = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "-m" && i + 1 < args.len() {
+            preset_mode = parse_preset(&args[i + 1]);
             i += 2;
         } else {
             positional.push(&args[i]);
@@ -78,7 +93,7 @@ fn main() {
             match archive::create_nsc_archive(
                 &inputs,
                 out_path,
-                CompressMode::Auto,
+                preset_mode,
                 block_size,
                 password.as_deref(),
                 |_, _, _, _| {},
@@ -170,7 +185,7 @@ fn main() {
             let mode = match cmd {
                 "cn" => CompressMode::BwtNs,
                 "cf" => CompressMode::Lzp,
-                _ => CompressMode::Auto,
+                _ => preset_mode,
             };
             let data = fs::read(positional[1]).expect("Не удалось прочитать входной файл");
             let t0 = Instant::now();
@@ -208,7 +223,7 @@ fn main() {
             let mode = match cmd {
                 "tn" => CompressMode::BwtNs,
                 "tf" => CompressMode::Lzp,
-                _ => CompressMode::Auto,
+                _ => preset_mode,
             };
             let data = fs::read(positional[1]).expect("Не удалось прочитать файл");
             let t0 = Instant::now();

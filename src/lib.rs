@@ -649,4 +649,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn gzip_precomp_and_speed_presets_roundtrip() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // 1. Multi-member GZIP (2 склеенных .gz потока с FNAME заголовком) -> exact precomp repack!
+        let mut payload1 = Vec::new();
+        for i in 0..800 {
+            payload1.extend_from_slice(
+                format!("2026-11-29T21:00:{:02} INFO service=nscomp req_id={} status=200 msg=ok\n", i % 60, i).as_bytes(),
+            );
+        }
+        let mut payload2 = Vec::new();
+        for i in 0..500 {
+            payload2.extend_from_slice(
+                format!("{{\"row\":{},\"kind\":\"gzip_member_2\",\"val\":{}}}\n", i, i * 17).as_bytes(),
+            );
+        }
+
+        let mut gz_stream = Vec::new();
+        {
+            let mut enc1 = flate2::GzBuilder::new()
+                .filename("part1.log")
+                .write(&mut gz_stream, Compression::default());
+            enc1.write_all(&payload1).unwrap();
+            enc1.finish().unwrap();
+        }
+        {
+            let mut enc2 = GzEncoder::new(&mut gz_stream, Compression::best());
+            enc2.write_all(&payload2).unwrap();
+            enc2.finish().unwrap();
+        }
+
+        let (comp_gz, st_gz) = compress_bytes_with_progress(&gz_stream, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert_eq!(st_gz.precomp, 2, "expected both GZIP members to be precomped");
+        assert!(
+            comp_gz.len() < gz_stream.len(),
+            "expected NSComp to shrink GZIP stream: {} -> {}",
+            gz_stream.len(),
+            comp_gz.len()
+        );
+        let dec_gz = decompress_bytes_with_progress(&comp_gz, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec_gz, gz_stream, "GZIP stream must restore 100% bit-for-bit!");
+
+        // 2. Все три пресета (Fast / Auto / Ultra) -> 100% обратимость!
+        for &m in &[CompressMode::Fast, CompressMode::Auto, CompressMode::Ultra] {
+            let (c, _) = compress_bytes_with_progress(&payload1, m, 1_048_576, |_, _, _, _| {});
+            let d = decompress_bytes_with_progress(&c, |_, _, _, _| {}).unwrap();
+            assert_eq!(d, payload1, "preset roundtrip failed");
+        }
+    }
 }

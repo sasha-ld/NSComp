@@ -63,6 +63,8 @@ struct GuiExtractResult {
 
 fn parse_mode(s: &str) -> CompressMode {
     match s {
+        "fast" => CompressMode::Fast,
+        "ultra" => CompressMode::Ultra,
         "bwt_ns" => CompressMode::BwtNs,
         "lzp" => CompressMode::Lzp,
         _ => CompressMode::Auto,

@@ -497,6 +497,14 @@
 
     <div class="spacer"></div>
 
+    <div class="pass-wrap" title="Пресет сжатия: Быстрый (жадный LZ), Обычный (баланс), Ультра (максимум 22/22)">
+      <select id="packPreset" style="background:transparent; border:none; color:var(--fg); font-size:12px; outline:none; cursor:pointer; padding:2px 2px;">
+        <option value="fast" style="background:var(--bg2); color:var(--fg);">Быстрый</option>
+        <option value="auto" selected style="background:var(--bg2); color:var(--fg);">Обычный</option>
+        <option value="ultra" style="background:var(--bg2); color:var(--fg);">Ультра</option>
+      </select>
+    </div>
+
     <div class="pass-wrap" title="Опциональный пароль (шифрует имена файлов и данные, ChaCha20-Poly1305)">
       <svg class="lucide lucide-sm" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
       <input type="password" id="packPassword" placeholder="Пароль (опционально)" />
@@ -969,7 +977,7 @@
         const res = await invoke('pack_archive', {
           inputs: paths,
           outputPath: outPath,
-          algo: 'auto',
+          algo: (document.getElementById('packPreset')?.value || 'auto'),
           blockMb: 32,
           password: pwd ? pwd : null
         });

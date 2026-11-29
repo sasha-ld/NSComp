@@ -33,7 +33,9 @@ const RANS_L: u32 = 1 << 23;                // (L >> 14) << 8 = 1 << 17; 1<<17 *
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CompressMode {
+    Fast,
     Auto,
+    Ultra,
     BwtNs,
     Lzp,
 }
@@ -3959,7 +3961,7 @@ fn lz_find_matches(
     }
 
     // 4-слотовый 8-байтный хэш head8: мгновенно достаёт далёкие 8..273-байтные совпадения (CUDA SASS / x64 / JSON)
-    if max_len >= 8 && best_len < max_len {
+    if !head8.is_empty() && max_len >= 8 && best_len < max_len {
         let slots = head8[lz_hash8(data, pos)];
         let target8 = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
         for &sp in &slots {
@@ -3986,7 +3988,204 @@ fn lz_find_matches(
     }
 }
 
+fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
+    let mut lz_flags = 0u8;
+    let owned_buf: Option<Vec<u8>> = if e8e9_should_apply(raw_data) {
+        let mut b = raw_data.to_vec();
+        x64_filter_pass(&mut b, true);
+        lz_flags |= 1;
+        Some(b)
+    } else {
+        None
+    };
+    let data: &[u8] = match &owned_buf {
+        Some(b) => b.as_slice(),
+        None => raw_data,
+    };
+
+    let n = data.len();
+    let pos_states = 4usize;
+    let pos_mask = 3usize;
+    let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
+    let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
+    let mut prev = vec![u32::MAX; n];
+    let mut model = LzDpModel::new(pos_states);
+    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
+    let mut reps = [1usize; 4];
+    let mut state = 0usize;
+    let mut pos = 0usize;
+    let mut lit_streak = 0usize;
+
+    let insert_fast = |p: usize, head3: &mut [u32], head4: &mut [u32], prev: &mut [u32]| {
+        if p + 3 <= n {
+            head3[lz_hash3(data, p)] = p as u32;
+        }
+        if p + 4 <= n {
+            let h4 = lz_hash4(data, p);
+            prev[p] = head4[h4];
+            head4[h4] = p as u32;
+        }
+    };
+
+    while pos < n {
+        let ps = pos & pos_mask;
+        let max_len = (n - pos).min(LZ_MAX_LEN);
+        let chain_limit = if lit_streak >= 64 { 4 } else { 16 };
+
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        let mut best_rep: Option<usize> = None;
+
+        if pos > 0 {
+            for r in 0..4 {
+                let d = reps[r];
+                if d <= pos && data[pos - d] == data[pos] {
+                    let l = 1 + lz_match_len(data, pos - d + 1, pos + 1, max_len - 1);
+                    if (r == 0 && l >= 1) || l >= 2 {
+                        if l > best_len {
+                            best_len = l;
+                            best_dist = d;
+                            best_rep = Some(r);
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_len < 16 && max_len >= 3 {
+            let p3 = head3[lz_hash3(data, pos)];
+            if p3 != u32::MAX {
+                let p = p3 as usize;
+                let dist = pos - p;
+                if dist <= 4096 && data[p] == data[pos] && data[p + 1] == data[pos + 1] && data[p + 2] == data[pos + 2] {
+                    let l = 3 + lz_match_len(data, p + 3, pos + 3, max_len - 3);
+                    if l > best_len + (if best_rep.is_some() { 1 } else { 0 }) {
+                        best_len = l;
+                        best_dist = dist;
+                        best_rep = None;
+                    }
+                }
+            }
+        }
+
+        if best_len < 24 && max_len >= 4 {
+            let mut cur = head4[lz_hash4(data, pos)];
+            let mut steps = 0usize;
+            let b0 = data[pos];
+            let b1 = data[pos + 1];
+            let b2 = data[pos + 2];
+            let b3 = data[pos + 3];
+            while cur != u32::MAX && steps < chain_limit {
+                let p = cur as usize;
+                cur = prev[p];
+                let dist = pos - p;
+                if data[p] == b0 && data[p + 1] == b1 && data[p + 2] == b2 && data[p + 3] == b3 {
+                    if best_len < 4 || data[p + best_len - 1] == data[pos + best_len - 1] {
+                        let l = 4 + lz_match_len(data, p + 4, pos + 4, max_len - 4);
+                        let better = if best_rep.is_some() {
+                            l >= best_len + 2
+                        } else if l > best_len {
+                            l > best_len + 1 || best_len == 0 || dist < best_dist.saturating_mul(16).max(4096)
+                        } else {
+                            false
+                        };
+                        if better {
+                            best_len = l;
+                            best_dist = dist;
+                            best_rep = None;
+                            if l == max_len {
+                                break;
+                            }
+                        }
+                    }
+                }
+                steps += 1;
+            }
+        }
+
+        insert_fast(pos, &mut head3, &mut head4, &mut prev);
+
+        let use_match = best_len >= 3 || (best_rep.is_some() && best_len >= 1);
+        if !use_match {
+            lit_streak += 1;
+            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], false);
+            let pb = if pos == 0 { 0 } else { data[pos - 1] };
+            let mb = if state >= 7 { data[pos - reps[0]] } else { 0 };
+            model.encode_lit(&mut rc, data[pos], pb, pos & 3, state, mb);
+            state = lz_state_lit(state);
+            pos += 1;
+        } else {
+            lit_streak = 0;
+            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
+            if let Some(r) = best_rep {
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
+                if r == 0 {
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
+                    if best_len == 1 {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * pos_states + ps], false);
+                        state = lz_state_short_rep(state);
+                    } else {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * pos_states + ps], true);
+                        model.rep_len.encode(&mut rc, best_len, ps);
+                        state = lz_state_rep(state);
+                    }
+                } else {
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], false);
+                    let d = reps[r];
+                    if r == 1 {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], true);
+                    } else {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], false);
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep2[state], r == 2);
+                        if r == 3 {
+                            reps[3] = reps[2];
+                        }
+                        reps[2] = reps[1];
+                    }
+                    reps[1] = reps[0];
+                    reps[0] = d;
+                    model.rep_len.encode(&mut rc, best_len, ps);
+                    state = lz_state_rep(state);
+                }
+            } else {
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], false);
+                reps[3] = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = best_dist;
+                model.match_len.encode(&mut rc, best_len, ps);
+                model.encode_dist(&mut rc, best_dist, best_len);
+                state = lz_state_match(state);
+            }
+
+            let step_end = pos + best_len;
+            let mut p = pos + 1;
+            let stride = if best_len > 64 { 2 } else { 1 };
+            while p < step_end {
+                insert_fast(p, &mut head3, &mut head4, &mut prev);
+                p += stride;
+            }
+            pos = step_end;
+        }
+    }
+
+    let rc_bytes = rc.finish();
+    let mut payload = Vec::with_capacity(16 + rc_bytes.len());
+    payload.push(lz_flags);
+    write_varint(&mut payload, rc_bytes.len());
+    payload.extend_from_slice(&rc_bytes);
+    payload
+}
+
 fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
+    encode_lz_dp_payload_level(raw_data, 2)
+}
+
+fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
+    if level == 0 {
+        return encode_lz_dp_payload_fast(raw_data);
+    }
+    let ultra = level >= 2;
     let mut lz_flags = 0u8;
     let owned_buf: Option<Vec<u8>> = if e8e9_should_apply(raw_data) {
         let mut b = raw_data.to_vec();
@@ -4032,7 +4231,7 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
     let pt = LzPriceTable::new();
     let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
     let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
-    let mut head8 = vec![[u32::MAX; 4]; LZ_HASH8_SIZE];
+    let mut head8 = if ultra { vec![[u32::MAX; 4]; LZ_HASH8_SIZE] } else { Vec::new() };
     let mut prev = vec![u32::MAX; n];
 
     let mut model = LzDpModel::new(pos_states);
@@ -4056,7 +4255,7 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
             prev[p] = head4[h4];
             head4[h4] = p as u32;
         }
-        if p + 8 <= n {
+        if !head8.is_empty() && p + 8 <= n {
             let s = &mut head8[lz_hash8(data, p)];
             s[3] = s[2];
             s[2] = s[1];
@@ -4073,8 +4272,8 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
             indexed_up_to = pos;
         }
 
-        // На высокоэнтропийных участках без матчей (lit_streak >= 64) снижаем глубину до 8; на сжимаемых — 96!
-        let chain_limit = if lit_streak >= 64 { 8 } else { 96 };
+        // На высокоэнтропийных участках без матчей (lit_streak >= 64) снижаем глубину до 8; Normal -> 48, Ultra -> 96
+        let chain_limit = if lit_streak >= 64 { 8 } else if ultra { 96 } else { 48 };
         let max_len0 = (n - pos).min(LZ_MAX_LEN);
 
         let mut rep_lens = [0usize; 4];
@@ -5427,6 +5626,23 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
             let p = encode_lzp_payload(data);
             if p.len() < n { wrap_block(n, 2, &p) } else { wrap_block(n, 0, data) }
         }
+        CompressMode::Fast => {
+            // Быстрый режим: жадный LZ-DualProb (без DP GetOptimum и BWT) + LZP-4
+            match classify_noise(data) {
+                NoiseClass::PureNoise => return wrap_block(n, 0, data),
+                NoiseClass::MixedTailNoise => {
+                    let p_lzp = encode_lzp_payload(data);
+                    return if p_lzp.len() < n { wrap_block(n, 2, &p_lzp) } else { wrap_block(n, 0, data) };
+                }
+                NoiseClass::Normal => {}
+            }
+            let p_lz = encode_lz_dp_payload_level(data, 0);
+            if p_lz.len() < n {
+                wrap_block(n, 4, &p_lz)
+            } else {
+                wrap_block(n, 0, data)
+            }
+        }
         CompressMode::BwtNs => {
             // Максимальный режим: пробуем BWT-NS v3 (cap 0/2/3) и LZ-DualProb GetOptimum и берём минимум!
             let (filtered, flags, esc) = apply_bwt_prefilters(data);
@@ -5480,7 +5696,8 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 None => wrap_block(n, 0, data),
             }
         }
-        CompressMode::Auto => {
+        CompressMode::Auto | CompressMode::Ultra => {
+            let lz_level = if mode == CompressMode::Ultra { 2u8 } else { 1u8 };
             match classify_noise(data) {
                 NoiseClass::PureNoise => return wrap_block(n, 0, data),
                 NoiseClass::MixedTailNoise => {
@@ -5494,9 +5711,9 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
             let is_x64 = is_bin && e8e9_should_apply(data);
             let is_arm64 = is_bin && !is_x64 && arm64_should_apply(data);
 
-            // На бинарных блоках (exe/dll/pdb/таблицы) запускаем LZ-DualProb (mode = 4)
+            // На бинарных блоках (exe/dll/pdb/таблицы) запускаем LZ-DualProb (Normal: cl=48; Ultra: cl=96 + head8 + Rep0-мостики)
             let p_lz_dp = if is_bin {
-                Some(encode_lz_dp_payload(data))
+                Some(encode_lz_dp_payload_level(data, lz_level))
             } else {
                 None
             };
@@ -5583,7 +5800,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
 
                 // На числовых/табличных текстах (где BWT-NS >= 7% размера, напр. 12.json) проверяем LZ-DualProb GetOptimum
                 if !is_bin && n <= 20 * 1024 * 1024 && best_len * 100 >= n * 7 {
-                    let p_lz = encode_lz_dp_payload(data);
+                    let p_lz = encode_lz_dp_payload_level(data, lz_level);
                     if p_lz.len() < best_len {
                         best_mode = 4;
                         best_owned = Some(p_lz);
@@ -6733,6 +6950,55 @@ enum PrecompRec {
     },
 }
 
+/// Разбирает заголовок GZIP (RFC 1952, 1F 8B 08) и возвращает смещение начала сырого Deflate-потока.
+fn parse_gzip_header(data: &[u8], i: usize) -> Option<usize> {
+    let n = data.len();
+    if i + 18 > n || data[i] != 0x1F || data[i + 1] != 0x8B || data[i + 2] != 0x08 {
+        return None;
+    }
+    let flg = data[i + 3];
+    if (flg & 0xE0) != 0 {
+        return None;
+    }
+    let mut p = i + 10;
+    let max_hdr = (i + 4096).min(n);
+    if (flg & 0x04) != 0 {
+        if p + 2 > max_hdr {
+            return None;
+        }
+        let xlen = u16::from_le_bytes([data[p], data[p + 1]]) as usize;
+        p += 2 + xlen;
+        if p > max_hdr {
+            return None;
+        }
+    }
+    if (flg & 0x08) != 0 {
+        while p < max_hdr && data[p] != 0 {
+            p += 1;
+        }
+        if p >= max_hdr {
+            return None;
+        }
+        p += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while p < max_hdr && data[p] != 0 {
+            p += 1;
+        }
+        if p >= max_hdr {
+            return None;
+        }
+        p += 1;
+    }
+    if (flg & 0x02) != 0 {
+        p += 2;
+        if p > max_hdr {
+            return None;
+        }
+    }
+    if p + 10 <= n { Some(p) } else { None }
+}
+
 fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) -> Vec<usize> {
     let n = data.len();
     let lim = end.min(n.saturating_sub(8));
@@ -6835,6 +7101,26 @@ fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) 
                 hits.push(i);
                 i = data_off + data_len;
                 continue;
+            }
+            i += 2;
+            continue;
+        }
+
+        if b0 == 0x1F && i + 18 < n && data[i + 1] == 0x8B && data[i + 2] == 0x08 {
+            if let Some(data_off) = parse_gzip_header(data, i) {
+                if quick_deflate_header_ok(&data[data_off..]) {
+                    if let Some((raw_sz, infl_consumed)) = inflate_bounds(&mut raw_dec, false, &data[data_off..], max_single, &mut tmp) {
+                        let trailer_off = data_off + infl_consumed;
+                        if raw_sz >= 128 && infl_consumed >= 32 && raw_sz > infl_consumed && trailer_off + 8 <= n {
+                            let isize_le = u32::from_le_bytes(data[trailer_off + 4..trailer_off + 8].try_into().unwrap());
+                            if isize_le == (raw_sz as u32) {
+                                hits.push(i);
+                                i = trailer_off + 8;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             i += 2;
             continue;
@@ -7176,6 +7462,57 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 lit_start = data_off + data_len;
                 cur_min_i = lit_start;
                 continue;
+            }
+            continue;
+        }
+
+        // 0e. GZIP-поток (1F 8B 08: .gz, .tar.gz, .tgz, multi-member gzip) — 100% обратная совместимость через PrecompRec::Deflate!
+        if b0 == 0x1F && i + 18 < n && data[i + 1] == 0x8B && data[i + 2] == 0x08 {
+            if let Some(data_off) = parse_gzip_header(data, i) {
+                if quick_deflate_header_ok(&data[data_off..]) {
+                    let budget = (max_expanded - expanded.len()).min(128 * 1024 * 1024);
+                    if let Some((raw_sz, infl_consumed)) = inflate_bounds(&mut raw_dec, false, &data[data_off..], budget, &mut tmp) {
+                        let trailer_off = data_off + infl_consumed;
+                        if raw_sz >= 128 && infl_consumed >= 32 && raw_sz > infl_consumed && trailer_off + 8 <= n {
+                            let crc_le = u32::from_le_bytes(data[trailer_off..trailer_off + 4].try_into().unwrap());
+                            let isize_le = u32::from_le_bytes(data[trailer_off + 4..trailer_off + 8].try_into().unwrap());
+                            if isize_le == (raw_sz as u32) {
+                                let cfg = PreflateConfig {
+                                    max_chain_length: 4096,
+                                    plain_text_limit: budget,
+                                    verify_compression: true,
+                                };
+                                if let Some((raw, corr, universal)) = preflate_any(&data[data_off..trailer_off], &cfg) {
+                                    let mut h = Crc32::new();
+                                    h.update(&raw);
+                                    if h.finalize() == crc_le {
+                                        if expanded.capacity() == 0 {
+                                            expanded.reserve(n);
+                                        }
+                                        let lit_len = data_off - lit_start;
+                                        expanded.extend_from_slice(&data[lit_start..data_off]);
+                                        let exp_s = expanded.len();
+                                        expanded.extend_from_slice(&raw);
+                                        exp_ranges.push((exp_s, expanded.len()));
+                                        total_raw += raw.len();
+                                        total_comp += infl_consumed;
+                                        total_corr += corr.len();
+                                        records.push(PrecompRec::Deflate {
+                                            lit_len,
+                                            corr,
+                                            raw_len: raw.len(),
+                                            comp_len: infl_consumed,
+                                            universal,
+                                        });
+                                        lit_start = trailer_off;
+                                        cur_min_i = trailer_off + 8;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -7634,8 +7971,8 @@ where
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(input.len() as u64).to_le_bytes());
 
-    // 1. Прозрачный exact-repack префильтр Deflate/Zlib (.docx/.xlsx/.epub/.jar/.pdf/.png)
-    let precomp_res = if mode != CompressMode::Lzp {
+    // 1. Прозрачный exact-repack префильтр Deflate/GZIP/Zlib/PNG/JPEG/WAV/BMP (в Fast и Lzp пропускаем ради макс. скорости)
+    let precomp_res = if mode != CompressMode::Lzp && mode != CompressMode::Fast {
         precomp_encode(input)
     } else {
         None

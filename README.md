@@ -26,7 +26,10 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
   - Streaming chunked solid packing & extraction (bounded RAM even on multi-GB folders/ISOs) with per-file **CRC32** verification and `< 1 ms` TOC seek
   - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
   - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
-- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.26.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
+- **Speed/Ratio Presets (`v0.27`, CLI `-m fast|normal|ultra` & Desktop GUI dropdown):** `Fast` (greedy `LZ-DualProb`, no precomp), `Normal` (balanced `Auto` + `BWT-NS v3` + fast `GetOptimum`), `Ultra` (full `GetOptimum + head8 + Rep0 bridges` for maximum ratio).
+- **Transparent `GZIP / Deflate / Zlib / Multi-Chunk PNG / JPEG / WAV / BMP` Precomp (`v0.15`–`v0.27`):**
+  - Supports **`.gz` / `.tar.gz` / `.tgz` (`1F 8B 08`, incl. multi-member GZIP with `CRC32+ISIZE` verification)**, `ZIP/Deflate`, `Zlib`, `PNG`, Baseline `SOF0` + Progressive `SOF2` `JPEG`, `WAV PCM-16/24`, and `BMP 24/32` with 100% bit-exact reconstruction.
+- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + `Fast/Normal/Ultra` preset selector + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.27.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
 ## Prior Art & Originality
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Order-2/Order-1 Markov `last_after2[prev2, prev]` / `last_after[prev]`.
@@ -58,7 +61,7 @@ Across a 22-file mixed real-world corpus (`3.10 GB` total: JSON, PDF, DOCX, XLSX
 | `13.xlsx` | 9.32 MB | 2.64 MB | **2.55 MB** (`NS+PRE`) | **−3.39%** |
 | `18.dll` (CUDA) | 781.6 MB | 120.39 MB | **116.44 MB** (`LZ-Opt+LRM`) | **−3.28%** *(−3.95 MB, 340 MB/s!)* |
 | `12.json` | 17.65 MB | 1.55 MB | **1.51 MB** (`LZ-Opt`) | **−2.62%** *(−40.6 KB!)* |
-| `2.pdf` | 53.78 MB | 49.73 MB | **49.62 MB** (`NS+PRE+JPEG`) | **−0.21%** |
+| `2.pdf` | 76.89 MB | 49.73 MB | **49.62 MB** (`NS+PRE+JPEG`) | **−0.21%** |
 
 ## Build & Run
 

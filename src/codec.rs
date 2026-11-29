@@ -4685,7 +4685,10 @@ fn png_pixels_decode(enc: &[u8], width: usize, height: usize, color_type: u8) ->
     }
     let row_bytes = width.checked_mul(bpp).ok_or("Переполнение размеров PNG")?;
     let plane_sz = width.checked_mul(height).ok_or("Переполнение размеров PNG")?;
-    let expected_len = height + plane_sz * bpp;
+    let expected_len = plane_sz
+        .checked_mul(bpp)
+        .and_then(|v| v.checked_add(height))
+        .ok_or("Переполнение размеров PNG")?;
     if enc.len() != expected_len {
         return Err("Некорректная длина пиксельного потока PNG".into());
     }
@@ -5432,11 +5435,16 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             mpos += 6;
 
             let num_idat = read_varint(meta, &mut mpos)?;
+            if num_idat > orig_len / 12 + 1 {
+                return Err("Некорректное число IDAT-чанков в PNG Precomp".into());
+            }
             let mut idat_lens = Vec::with_capacity(num_idat);
             let mut sum_idat = 0usize;
             for _ in 0..num_idat {
                 let cl = read_varint(meta, &mut mpos)?;
-                sum_idat += cl;
+                sum_idat = sum_idat
+                    .checked_add(cl)
+                    .ok_or("Переполнение суммарной длины IDAT")?;
                 idat_lens.push(cl);
             }
 

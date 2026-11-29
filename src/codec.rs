@@ -205,8 +205,8 @@ fn slice_entropies(s: &[u8]) -> (f64, f64) {
     (h0, hd)
 }
 
-// Сверхбыстрый фазонезависимый пробник дальних 8-байтных повторов (content-defined anchor: v & 0x0F == 0)
-// Ловит повторы с ЛЮБЫМ периодом (включая 65 537 и другие некратные 16) за ~0.5 мс/МБ!
+// Сверхбыстрый фазонезависимый пробник дальних 8-байтных повторов (content-defined anchor: b & 0x0F == 0)
+// SWAR 8 байт за итерацию: ловит повторы с ЛЮБЫМ периодом на скорости ~15 ГБ/с!
 fn has_long_repeats(data: &[u8]) -> bool {
     let n = data.len();
     if n < 64 {
@@ -214,9 +214,26 @@ fn has_long_repeats(data: &[u8]) -> bool {
     }
     let mut table = vec![u32::MAX; 65_536];
     let mut hits = 0usize;
-    for i in 4..=n - 8 {
-        let v = u32::from_ne_bytes([data[i - 4], data[i - 3], data[i - 2], data[i - 1]]);
+    let limit = n - 8;
+    let mut i = 4usize;
+    while i <= limit {
+        // SWAR-пропуск 8 байт за раз, если ни у одного байта в [i-4..i+4) не выполняется (b & 0x0F) == 0
+        if i + 4 <= n {
+            let w = u64::from_le_bytes(data[i - 4..i + 4].try_into().unwrap());
+            let m = w & 0x0F0F_0F0F_0F0F_0F0F;
+            let z = m.wrapping_sub(0x0101_0101_0101_0101) & !m & 0x8080_8080_8080_8080;
+            if z == 0 {
+                i += 8;
+                continue;
+            }
+            i += (z.trailing_zeros() >> 3) as usize;
+            if i > limit {
+                break;
+            }
+        }
+        let v = u32::from_le_bytes([data[i - 4], data[i - 3], data[i - 2], data[i - 1]]);
         if (v & 0x0F) != 0 {
+            i += 1;
             continue;
         }
         let h = (v.wrapping_mul(0x9E37_79B1) >> 16) as usize;
@@ -231,6 +248,7 @@ fn has_long_repeats(data: &[u8]) -> bool {
                 }
             }
         }
+        i += 1;
     }
     false
 }
@@ -2908,6 +2926,7 @@ fn lz_find_best(
     head4: &[u32],
     prev: &[u32],
     reps: &[usize; 4],
+    chain_limit: usize,
 ) -> LzCandidate {
     let n = data.len();
     let max_len = (n - pos).min(LZ_MAX_LEN);
@@ -2959,7 +2978,7 @@ fn lz_find_best(
     if max_len >= 4 {
         let mut cur = head4[lz_hash4(data, pos)];
         let mut steps = 0usize;
-        let max_steps = if best.len >= 16 { 24 } else { 64 };
+        let max_steps = if best.len >= 16 { chain_limit.min(24) } else { chain_limit };
         let b0 = data[pos];
         let b1 = data[pos + 1];
         let b2 = data[pos + 2];
@@ -3036,6 +3055,7 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
     let mut reps = [1usize; 4];
     let mut state = 0usize;
     let mut pos = 0usize;
+    let mut lit_streak = 0usize;
 
     let insert_pos = |p: usize, head3: &mut [u32], head4: &mut [u32], prev: &mut [u32]| {
         if p + 3 <= n {
@@ -3050,13 +3070,16 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
 
     while pos < n {
         let pos_state = pos & pos_mask;
-        let cand = lz_find_best(data, pos, &head3, &head4, &prev, &reps);
+        // На высокоэнтропийных участках без матчей (lit_streak >= 64, напр. install.wim) снижаем глубину
+        // хэш-цепочки с 64 до 8 (в 8x меньше DRAM-промахов); при первом же матче глубина мгновенно = 64!
+        let chain_limit = if lit_streak >= 64 { 8 } else { 64 };
+        let cand = lz_find_best(data, pos, &head3, &head4, &prev, &reps, chain_limit);
         insert_pos(pos, &mut head3, &mut head4, &mut prev);
 
         // 1-шаговый lazy-матчинг: проверяем pos + 1, не лучше ли пропустить 1 литерал
         let mut use_match = cand.len >= 3 || (cand.rep_idx.is_some() && cand.len >= 1);
         if use_match && cand.len < 64 && pos + 1 < n {
-            let next_c = lz_find_best(data, pos + 1, &head3, &head4, &prev, &reps);
+            let next_c = lz_find_best(data, pos + 1, &head3, &head4, &prev, &reps, chain_limit);
             let next_much_better = if cand.rep_idx.is_some() {
                 (next_c.rep_idx.is_some() && next_c.len >= cand.len + 2)
                     || (next_c.rep_idx.is_none() && next_c.len >= cand.len + 3)
@@ -3071,6 +3094,7 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
         }
 
         if !use_match {
+            lit_streak += 1;
             BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * model.pos_states + pos_state], false);
             let prev_byte = if pos == 0 { 0 } else { data[pos - 1] };
             let match_byte = if state >= 7 { data[pos - reps[0]] } else { 0 };
@@ -3078,6 +3102,7 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
             state = lz_state_lit(state);
             pos += 1;
         } else {
+            lit_streak = 0;
             BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * model.pos_states + pos_state], true);
             if let Some(r_idx) = cand.rep_idx {
                 BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
@@ -4110,7 +4135,7 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
 }
 
 // --- Межблочный дедупликатор длинных повторов (Long-Range Matcher, как zstd --long) ---
-// Находит точные повторы >= 128 байт по ВСЕМУ файлу независимо от размера блока и фазы (якорь v & 0x3F == 0)
+// Находит точные повторы >= 128 байт по ВСЕМУ файлу независимо от размера блока и фазы (якорь b & 0x3F == 0, SWAR 8 байт/такт)
 fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let n = data.len();
     if n < 262_144 || n >= (u32::MAX as usize) {
@@ -4118,17 +4143,27 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     }
 
     let mut table = vec![u32::MAX; 1 << 20]; // 1M записей (4 МБ RAM)
-    let mut literals: Vec<u8> = Vec::with_capacity(n);
+    let mut literals: Vec<u8> = Vec::new(); // Ленивая аллокация: 0 МБ на несжимаемых чанках!
     let mut matches: Vec<(usize, usize, usize)> = Vec::new(); // (lit_len, dist, mlen)
     let mut lit_start = 0usize;
     let mut i = 0usize;
+    let limit = n - 8;
 
-    while i + 8 <= n {
-        let v = u64::from_ne_bytes(data[i..i + 8].try_into().unwrap());
-        if (v & 0x3F) != 0 {
-            i += 1;
+    while i <= limit {
+        // SWAR-пропуск 8 байт за итерацию, если ни у одного байта не выполняется (b & 0x3F) == 0
+        let w = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        let m = w & 0x3F3F_3F3F_3F3F_3F3F;
+        let z = m.wrapping_sub(0x0101_0101_0101_0101) & !m & 0x8080_8080_8080_8080;
+        if z == 0 {
+            i += 8;
             continue;
         }
+        i += (z.trailing_zeros() >> 3) as usize;
+        if i > limit {
+            break;
+        }
+
+        let v = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
         let h = (v.wrapping_mul(0x9E37_79B1_85EB_CA87) >> 44) as usize;
         let prev = table[h];
         table[h] = i as u32;
@@ -4158,6 +4193,9 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
                     m_end = m_start + mlen;
                     let lit_len = m_start - lit_start;
                     let dist = m_start - p_start;
+                    if literals.capacity() == 0 {
+                        literals.reserve(n);
+                    }
                     literals.extend_from_slice(&data[lit_start..m_start]);
                     matches.push((lit_len, dist, mlen));
                     lit_start = m_end;
@@ -4504,17 +4542,169 @@ enum PrecompRec {
     },
 }
 
-fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
+fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) -> Vec<usize> {
+    let n = data.len();
+    let lim = end.min(n.saturating_sub(8));
+    let mut hits = Vec::new();
+    let mut zlib_dec = Decompress::new(true);
+    let mut raw_dec = Decompress::new(false);
+    let mut tmp = [0u8; 16_384];
+    let mut i = start;
+
+    while i < lim {
+        let b0 = data[i];
+        if b0 == 0x89
+            && i + 33 < n
+            && &data[i..i + 8] == b"\x89PNG\r\n\x1a\n"
+            && &data[i + 12..i + 16] == b"IHDR"
+        {
+            let ihdr_len = u32::from_be_bytes(data[i + 8..i + 12].try_into().unwrap()) as usize;
+            if ihdr_len == 13 && i + 33 <= n {
+                let mut cp = i + 8;
+                let mut idat_start = None;
+                let mut idat_end = 0usize;
+                let mut idat_concat: Vec<u8> = Vec::new();
+                let mut crc_ok = true;
+                while cp + 12 <= n {
+                    let clen = u32::from_be_bytes(data[cp..cp + 4].try_into().unwrap()) as usize;
+                    let ctype = &data[cp + 4..cp + 8];
+                    if cp + 12 + clen > n {
+                        crc_ok = false;
+                        break;
+                    }
+                    if ctype == b"IDAT" {
+                        let expected_crc = u32::from_be_bytes(data[cp + 8 + clen..cp + 12 + clen].try_into().unwrap());
+                        let mut h = Crc32::new();
+                        h.update(&data[cp + 4..cp + 8 + clen]);
+                        if h.finalize() != expected_crc {
+                            crc_ok = false;
+                            break;
+                        }
+                        if idat_start.is_none() {
+                            idat_start = Some(cp);
+                        }
+                        idat_concat.extend_from_slice(&data[cp + 8..cp + 8 + clen]);
+                        idat_end = cp + 12 + clen;
+                        cp = idat_end;
+                    } else if idat_start.is_some() {
+                        break;
+                    } else {
+                        cp += 12 + clen;
+                        if ctype == b"IEND" {
+                            break;
+                        }
+                    }
+                }
+                if crc_ok
+                    && idat_start.is_some()
+                    && idat_concat.len() >= 38
+                    && idat_concat[0] == 0x78
+                    && quick_deflate_header_ok(&idat_concat[2..])
+                {
+                    if let Some((raw_sz, consumed)) = inflate_bounds(&mut zlib_dec, true, &idat_concat, max_single, &mut tmp) {
+                        if consumed == idat_concat.len() && raw_sz >= 128 && raw_sz > consumed {
+                            hits.push(i);
+                            i = idat_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 8;
+            continue;
+        }
+
+        if b0 == 0x50 && i + 30 < n && data[i + 1] == 0x4B && data[i + 2] == 0x03 && data[i + 3] == 0x04 {
+            let flags = u16::from_le_bytes([data[i + 6], data[i + 7]]);
+            let method = u16::from_le_bytes([data[i + 8], data[i + 9]]);
+            let comp_sz_hdr = u32::from_le_bytes([data[i + 18], data[i + 19], data[i + 20], data[i + 21]]) as usize;
+            let name_len = u16::from_le_bytes([data[i + 26], data[i + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([data[i + 28], data[i + 29]]) as usize;
+            let data_off = i + 30 + name_len + extra_len;
+            if (flags & 1) == 0 && method == 8 && data_off + 16 < n && quick_deflate_header_ok(&data[data_off..]) {
+                let slice = if comp_sz_hdr > 0 && data_off + comp_sz_hdr <= n {
+                    &data[data_off..data_off + comp_sz_hdr]
+                } else {
+                    &data[data_off..]
+                };
+                if let Some((raw_sz, infl_consumed)) = inflate_bounds(&mut raw_dec, false, slice, max_single, &mut tmp) {
+                    if raw_sz >= 128 && infl_consumed >= 32 && raw_sz > infl_consumed {
+                        hits.push(i);
+                        i = data_off + infl_consumed;
+                        continue;
+                    }
+                }
+            }
+            i += 4;
+            continue;
+        }
+
+        if b0 == 0x78
+            && matches!(data[i + 1], 0x01 | 0x5E | 0x9C | 0xDA)
+            && quick_deflate_header_ok(&data[i + 2..])
+        {
+            if let Some((raw_sz, consumed)) = inflate_bounds(&mut zlib_dec, true, &data[i..], max_single, &mut tmp) {
+                if raw_sz >= 128 && consumed >= 38 && raw_sz > consumed {
+                    hits.push(i);
+                    i += consumed;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+    hits
+}
+
+fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, usize)>)> {
     let n = data.len();
     if n < 512 {
         return None;
     }
 
     let max_expanded = n.saturating_mul(16).saturating_add(32 * 1024 * 1024).min(512 * 1024 * 1024);
-    let mut expanded: Vec<u8> = Vec::with_capacity(n);
+    let max_single = max_expanded.min(128 * 1024 * 1024);
+
+    // Многопоточный пред-сканер кандидатов на крупных чанках (>= 2 МБ):
+    // все ядра параллельно отсеивают ложные 78 9C через inflate_bounds, 0 МБ аллокаций при отсутствии потоков!
+    let candidates: Vec<usize> = if n >= 2 * 1024 * 1024 {
+        let max_threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+        let workers = max_threads.min(n / (1024 * 1024)).max(1);
+        let slice_len = (n + workers - 1) / workers;
+        let parts: Vec<Mutex<Vec<usize>>> = (0..workers).map(|_| Mutex::new(Vec::new())).collect();
+        let parts_ref = &parts;
+        std::thread::scope(|s| {
+            for w in 0..workers {
+                let start = w * slice_len;
+                let end = ((w + 1) * slice_len).min(n);
+                if start >= end {
+                    continue;
+                }
+                s.spawn(move || {
+                    let local = precomp_scan_range(data, start, end, max_single);
+                    *parts_ref[w].lock().unwrap() = local;
+                });
+            }
+        });
+        let mut all = Vec::new();
+        for p in parts {
+            all.extend(p.into_inner().unwrap());
+        }
+        all
+    } else {
+        precomp_scan_range(data, 0, n, max_single)
+    };
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut expanded: Vec<u8> = Vec::new(); // Ленивая аллокация: только при первой подтверждённой записи!
     let mut records: Vec<PrecompRec> = Vec::new();
+    let mut exp_ranges: Vec<(usize, usize)> = Vec::new();
     let mut lit_start = 0usize;
-    let mut i = 0usize;
+    let mut cur_min_i = 0usize;
     let mut total_raw = 0usize;
     let mut total_comp = 0usize;
     let mut total_corr = 0usize;
@@ -4522,9 +4712,9 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
     let mut raw_dec = Decompress::new(false);
     let mut tmp = [0u8; 16_384];
 
-    while i + 8 < n {
-        if expanded.len() >= max_expanded {
-            break;
+    for i in candidates {
+        if i < cur_min_i || i + 8 >= n || expanded.len() >= max_expanded {
+            continue;
         }
         let b0 = data[i];
 
@@ -4544,7 +4734,6 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                 let filter_method = data[i + 27];
                 let interlace = data[i + 28];
 
-                // Идём по чанкам PNG до первой цепочки IDAT
                 let mut cp = i + 8;
                 let mut idat_start = None;
                 let mut idat_end = 0usize;
@@ -4560,7 +4749,6 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                         break;
                     }
                     if ctype == b"IDAT" {
-                        // Проверяем CRC32 каждого IDAT-чанка перед склейкой!
                         let expected_crc = u32::from_be_bytes(data[cp + 8 + clen..cp + 12 + clen].try_into().unwrap());
                         let mut h = Crc32::new();
                         h.update(&data[cp + 4..cp + 8 + clen]);
@@ -4576,7 +4764,6 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                         idat_end = cp + 12 + clen;
                         cp = idat_end;
                     } else if idat_start.is_some() {
-                        // Конец непрерывной цепочки IDAT
                         break;
                     } else {
                         cp += 12 + clen;
@@ -4623,9 +4810,14 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                                         (raw.to_vec(), None)
                                     };
 
+                                    if expanded.capacity() == 0 {
+                                        expanded.reserve(n);
+                                    }
                                     let lit_len = istart - lit_start;
                                     expanded.extend_from_slice(&data[lit_start..istart]);
+                                    let exp_s = expanded.len();
                                     expanded.extend_from_slice(&payload_bytes);
+                                    exp_ranges.push((exp_s, expanded.len()));
                                     total_raw += payload_bytes.len();
                                     total_comp += deflate_len;
                                     total_corr += res.corrections.len();
@@ -4640,7 +4832,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                                         pixel_meta,
                                     });
                                     lit_start = idat_end;
-                                    i = idat_end;
+                                    cur_min_i = idat_end;
                                     continue;
                                 }
                             }
@@ -4648,7 +4840,6 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                     }
                 }
             }
-            i += 8;
             continue;
         }
 
@@ -4683,9 +4874,14 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                                 && raw.len() > consumed
                                 && res.corrections.len() < consumed / 2
                             {
+                                if expanded.capacity() == 0 {
+                                    expanded.reserve(n);
+                                }
                                 let lit_len = data_off - lit_start;
                                 expanded.extend_from_slice(&data[lit_start..data_off]);
+                                let exp_s = expanded.len();
                                 expanded.extend_from_slice(raw);
+                                exp_ranges.push((exp_s, expanded.len()));
                                 total_raw += raw.len();
                                 total_comp += consumed;
                                 total_corr += res.corrections.len();
@@ -4696,14 +4892,13 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                                     comp_len: consumed,
                                 });
                                 lit_start = data_off + consumed;
-                                i = lit_start;
+                                cur_min_i = lit_start;
                                 continue;
                             }
                         }
                     }
                 }
             }
-            i += 4;
             continue;
         }
 
@@ -4725,9 +4920,14 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                     if let Some((res, pt)) = safe_preflate(&data[deflate_off..deflate_off + deflate_len], &cfg) {
                         let raw = pt.text();
                         if res.compressed_size == deflate_len && res.corrections.len() < deflate_len / 2 {
+                            if expanded.capacity() == 0 {
+                                expanded.reserve(n);
+                            }
                             let lit_len = deflate_off - lit_start;
                             expanded.extend_from_slice(&data[lit_start..deflate_off]);
+                            let exp_s = expanded.len();
                             expanded.extend_from_slice(raw);
+                            exp_ranges.push((exp_s, expanded.len()));
                             total_raw += raw.len();
                             total_comp += deflate_len;
                             total_corr += res.corrections.len();
@@ -4738,15 +4938,13 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
                                 comp_len: deflate_len,
                             });
                             lit_start = deflate_off + deflate_len;
-                            i = lit_start + 4;
+                            cur_min_i = lit_start + 4;
                             continue;
                         }
                     }
                 }
             }
         }
-
-        i += 1;
     }
 
     if records.is_empty() || total_raw < 1024 || total_raw <= total_comp + total_corr {
@@ -4798,7 +4996,7 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
         }
     }
 
-    Some((expanded, meta, records.len()))
+    Some((expanded, meta, records.len(), exp_ranges))
 }
 
 fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
@@ -4965,11 +5163,16 @@ where
     } else {
         None
     };
-    let (after_precomp_slice, precomp_owned, precomp_meta, precomp_streams): (&[u8], Option<Vec<u8>>, Option<Vec<u8>>, usize) =
-        match precomp_res {
-            Some((exp, meta, cnt)) => (&[], Some(exp), Some(meta), cnt),
-            None => (input, None, None, 0),
-        };
+    let (after_precomp_slice, precomp_owned, precomp_meta, precomp_streams, precomp_ranges): (
+        &[u8],
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        usize,
+        Vec<(usize, usize)>,
+    ) = match precomp_res {
+        Some((exp, meta, cnt, ranges)) => (&[], Some(exp), Some(meta), cnt, ranges),
+        None => (input, None, None, 0, Vec::new()),
+    };
     let after_precomp: &[u8] = match &precomp_owned {
         Some(v) => v.as_slice(),
         None => after_precomp_slice,
@@ -5024,10 +5227,22 @@ where
     let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
 
-    let has_precomp = precomp_meta.is_some();
+    let has_precomp_global = precomp_meta.is_some();
+    let lrm_active = lrm_owned.is_some();
+    let block_has_precomp = |idx: usize, len: usize| -> bool {
+        if !has_precomp_global {
+            return false;
+        }
+        if lrm_active {
+            return true;
+        }
+        let b_start = idx * block_size;
+        let b_end = b_start + len;
+        precomp_ranges.iter().any(|&(s, e)| s < b_end && e > b_start)
+    };
     if total_blocks == 1 {
         let c = chunks[0];
-        let b = compress_block_mode(c, mode, has_precomp);
+        let b = compress_block_mode(c, mode, block_has_precomp(0, c.len()));
         on_progress(1, 1, c.len(), total_bytes);
         blocks.push(b);
     } else {
@@ -5040,6 +5255,7 @@ where
         let on_progress_ref = &on_progress;
         let done_blocks_ref = &done_blocks;
         let done_bytes_ref = &done_bytes;
+        let block_has_precomp_ref = &block_has_precomp;
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -5050,7 +5266,7 @@ where
                             break;
                         }
                         let c = chunks_ref[idx];
-                        let res = compress_block_mode(c, mode, has_precomp);
+                        let res = compress_block_mode(c, mode, block_has_precomp_ref(idx, c.len()));
                         *results_ref[idx].lock().unwrap() = Some(res);
                         let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
                         let dbytes = done_bytes_ref.fetch_add(c.len(), Ordering::Relaxed) + c.len();

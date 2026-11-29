@@ -306,8 +306,20 @@ where
     let mut processed_bytes = 0usize;
     let mut total_stats = BlockStats::default();
 
+    // Конвейерная запись: фоновый поток пишет готовый чанк на диск, пока основной читает и сжимает следующий!
+    let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let writer_handle = std::thread::spawn(move || -> Result<BufWriter<File>, String> {
+        while let Ok(payload) = write_rx.recv() {
+            writer
+                .write_all(&(payload.len() as u32).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            writer.write_all(&payload).map_err(|e| e.to_string())?;
+        }
+        Ok(writer)
+    });
+
     let flush_chunk = |buf: &mut Vec<u8>,
-                           writer: &mut BufWriter<File>,
+                           tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
                            chunk_count: &mut u32,
                            processed_bytes: &mut usize,
                            total_stats: &mut BlockStats|
@@ -336,10 +348,8 @@ where
             comp
         };
 
-        writer
-            .write_all(&(payload.len() as u32).to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        writer.write_all(&payload).map_err(|e| e.to_string())?;
+        tx.send(payload)
+            .map_err(|_| "Ошибка записи чанка в фоновый поток".to_string())?;
 
         *chunk_count += 1;
         *processed_bytes = (base_done + chunk_len_uncomp).min(total_bytes_usize);
@@ -385,7 +395,7 @@ where
                     if solid_buf.len() >= solid_chunk_target {
                         flush_chunk(
                             &mut solid_buf,
-                            &mut writer,
+                            &write_tx,
                             &mut chunk_count,
                             &mut processed_bytes,
                             &mut total_stats,
@@ -408,11 +418,16 @@ where
 
     flush_chunk(
         &mut solid_buf,
-        &mut writer,
+        &write_tx,
         &mut chunk_count,
         &mut processed_bytes,
         &mut total_stats,
     )?;
+
+    drop(write_tx);
+    let mut writer = writer_handle
+        .join()
+        .map_err(|_| "Паника фонового потока записи архива".to_string())??;
 
     let toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
     let toc_raw = serialize_toc(&entries);

@@ -2474,6 +2474,12 @@ fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Re
     let primary = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
     *pos += 4;
     let m = read_varint(data, pos)?;
+    if n > orig_n.saturating_mul(2).saturating_add(64)
+        || m > n
+        || (n > 1 && (primary == 0 || (primary as usize) > n))
+    {
+        return Err("Повреждённый заголовок BWT блока NS12".into());
+    }
     if *pos + 32 > data.len() {
         return Err("Неожиданный конец маски алфавита NS12".into());
     }
@@ -2487,12 +2493,22 @@ fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Re
     let mut rc = RangeDecoder::new(&data[*pos..*pos + rc_len])?;
     *pos += rc_len;
 
-    // BWT-NS v3 (v0.24.0): flags & 0x40 == v3, flags & 0x80 == num_cap=3 (иначе num_cap=5)
+    // BWT-NS v3 (v0.24.0–v0.25.0):
+    // flags & 0x40 == v3;
+    // если shuf_code == 6 (без byte_shuffle): flags & 0x80 ? num_cap=0 : num_cap=2 (v0.25.0)
+    // иначе (shuf_code 0..=5):                flags & 0x80 ? num_cap=3 : num_cap=5 (v0.24.0)
     if (flags & 0x40) != 0 {
-        let num_cap = if (flags & 0x80) != 0 { 3usize } else { 5usize };
+        let shuf = (flags >> 3) & 7;
+        let (num_cap, clean_flags) = if shuf == 6 {
+            let cap = if (flags & 0x80) != 0 { 0usize } else { 2usize };
+            (cap, flags & 0x07)
+        } else {
+            let cap = if (flags & 0x80) != 0 { 3usize } else { 5usize };
+            (cap, flags & 0x3F)
+        };
         let bwt = decode_bwt_ns_v3_stream(&mut rc, m, mask, n, num_cap)?;
         let work = bwt_decode(&bwt, primary);
-        return undo_bwt_prefilters(work, flags & 0x3F, esc, orig_n);
+        return undo_bwt_prefilters(work, clean_flags, esc, orig_n);
     }
 
     let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
@@ -3529,6 +3545,56 @@ impl LzLenCoder {
             18 + Self::dec_tree(rc, &mut self.high, 8)
         }
     }
+
+    #[inline]
+    fn tree_price(pt: &LzPriceTable, probs: &[DualProb], nbits: usize, val: usize) -> u32 {
+        let mut sym = 1usize;
+        let mut pr = 0u32;
+        for i in (0..nbits).rev() {
+            let bit = ((val >> i) & 1) != 0;
+            pr += pt.bit_price(&probs[sym], bit);
+            sym = (sym << 1) | (bit as usize);
+        }
+        pr
+    }
+
+    #[inline]
+    fn price(&self, pt: &LzPriceTable, len: usize, pos_state: usize) -> u32 {
+        let l = len - 2;
+        if l < 8 {
+            pt.bit_price(&self.choice, false) + Self::tree_price(pt, &self.low[pos_state], 3, l)
+        } else if l < 16 {
+            pt.bit_price(&self.choice, true)
+                + pt.bit_price(&self.choice2, false)
+                + Self::tree_price(pt, &self.mid[pos_state], 3, l - 8)
+        } else {
+            pt.bit_price(&self.choice, true)
+                + pt.bit_price(&self.choice2, true)
+                + Self::tree_price(pt, &self.high, 8, l - 16)
+        }
+    }
+}
+
+struct LzPriceTable {
+    prob_price: [u32; 4096], // 1 бит = 64 единицы цены (6 дробных бит)
+}
+
+impl LzPriceTable {
+    fn new() -> Self {
+        let mut t = [0u32; 4096];
+        for p in 1..4096usize {
+            let bits = -((p as f64) / 4096.0).log2();
+            t[p] = (bits * 64.0).round() as u32;
+        }
+        t[0] = t[1];
+        Self { prob_price: t }
+    }
+
+    #[inline]
+    fn bit_price(&self, dp: &DualProb, bit: bool) -> u32 {
+        let p = dp.prob() as usize;
+        self.prob_price[if bit { p } else { 4096 - p }]
+    }
 }
 
 struct LzDpModel {
@@ -3677,13 +3743,111 @@ impl LzDpModel {
         };
         d + 1
     }
+
+    #[inline]
+    fn rev_tree_price(pt: &LzPriceTable, probs: &[DualProb], nbits: usize, mut val: usize) -> u32 {
+        let mut m = 1usize;
+        let mut pr = 0u32;
+        for _ in 0..nbits {
+            let bit = (val & 1) != 0;
+            pr += pt.bit_price(&probs[m], bit);
+            m = (m << 1) | (bit as usize);
+            val >>= 1;
+        }
+        pr
+    }
+
+    #[inline]
+    fn lit_price(&self, pt: &LzPriceTable, lit: u8, prev_byte: u8, pos_state: usize, state: usize, match_byte: u8) -> u32 {
+        let ctx = (pos_state << 2) | ((prev_byte >> 6) as usize);
+        let probs = &self.lit_probs[ctx];
+        let mut sym = 1usize;
+        let mut pr = 0u32;
+        if state < 7 {
+            for i in (0..8).rev() {
+                let bit = ((lit >> i) & 1) != 0;
+                pr += pt.bit_price(&probs[sym], bit);
+                sym = (sym << 1) | (bit as usize);
+            }
+        } else {
+            let mut matched = true;
+            for i in (0..8).rev() {
+                let bit = ((lit >> i) & 1) != 0;
+                let mb = ((match_byte >> i) & 1) as usize;
+                let idx = if matched { ((1 + mb) << 8) + sym } else { sym };
+                pr += pt.bit_price(&probs[idx], bit);
+                if matched && (bit as usize) != mb {
+                    matched = false;
+                }
+                sym = (sym << 1) | (bit as usize);
+            }
+        }
+        pr
+    }
+
+    #[inline]
+    fn dist_price(&self, pt: &LzPriceTable, dist: usize, len: usize) -> u32 {
+        let d = dist - 1;
+        let len_state = (len - 2).min(3);
+        let slot = lz_dist_slot(d);
+        let mut pr = LzLenCoder::tree_price(pt, &self.pos_slot[len_state], 6, slot);
+        if slot >= 4 {
+            let extra_bits = (slot >> 1) - 1;
+            let base = (2 | (slot & 1)) << extra_bits;
+            let rem = d - base;
+            if slot < 14 {
+                pr += Self::rev_tree_price(pt, &self.spec_pos[slot - 4], extra_bits, rem);
+            } else {
+                pr += ((extra_bits - 4) as u32) * 64 + Self::rev_tree_price(pt, &self.align_probs, 4, rem & 15);
+            }
+        }
+        pr
+    }
+
+    #[inline]
+    fn rep_price(&self, pt: &LzPriceTable, rep_idx: usize, state: usize, pos_state: usize) -> u32 {
+        let mut pr = pt.bit_price(&self.is_match[state * self.pos_states + pos_state], true)
+            + pt.bit_price(&self.is_rep[state], true);
+        if rep_idx == 0 {
+            pr += pt.bit_price(&self.is_rep0[state], true)
+                + pt.bit_price(&self.is_rep0_long[state * self.pos_states + pos_state], true);
+        } else {
+            pr += pt.bit_price(&self.is_rep0[state], false);
+            if rep_idx == 1 {
+                pr += pt.bit_price(&self.is_rep1[state], true);
+            } else {
+                pr += pt.bit_price(&self.is_rep1[state], false) + pt.bit_price(&self.is_rep2[state], rep_idx == 2);
+            }
+        }
+        pr
+    }
+
+    #[inline]
+    fn short_rep_price(&self, pt: &LzPriceTable, state: usize, pos_state: usize) -> u32 {
+        pt.bit_price(&self.is_match[state * self.pos_states + pos_state], true)
+            + pt.bit_price(&self.is_rep[state], true)
+            + pt.bit_price(&self.is_rep0[state], true)
+            + pt.bit_price(&self.is_rep0_long[state * self.pos_states + pos_state], false)
+    }
 }
 
+const LZ_OPT_BUF: usize = 512;
+const LZ_INF_PRICE: u32 = 1 << 28;
+
 #[derive(Clone, Copy)]
-struct LzCandidate {
-    len: usize,
-    dist: usize,
-    rep_idx: Option<usize>, // Some(0..4) если это повтор из reps
+struct LzOptNode {
+    price: u32,
+    state: u8,
+    prev_idx: u16,
+    kind: u8, // 0 = lit, 1 = short_rep, 2..=5 = rep(0..3), 6 = normal match
+    dist: u32,
+    reps: [u32; 4],
+}
+
+impl LzOptNode {
+    const fn empty() -> Self {
+        Self { price: LZ_INF_PRICE, state: 0, prev_idx: 0, kind: 0, dist: 0, reps: [1; 4] }
+    }
 }
 
 #[inline]
@@ -3711,99 +3875,68 @@ fn lz_match_len(data: &[u8], a: usize, b: usize, max_len: usize) -> usize {
 }
 
 #[inline]
-fn lz_find_best(
+fn lz_find_matches(
     data: &[u8],
     pos: usize,
     head3: &[u32],
     head4: &[u32],
     prev: &[u32],
-    reps: &[usize; 4],
     chain_limit: usize,
-) -> LzCandidate {
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
     let n = data.len();
     let max_len = (n - pos).min(LZ_MAX_LEN);
-    let mut best = LzCandidate { len: 0, dist: 0, rep_idx: None };
-    if pos == 0 || max_len < 1 {
-        return best;
+    if max_len < 3 {
+        return;
     }
+    let mut best_len = 2usize;
 
-    // 1. Проверяем кэш 4 последних дистанций rep0..rep3 (включая 1-байтовый rep0_short)
-    for r in 0..4 {
-        let d = reps[r];
-        if d <= pos {
-            let p = pos - d;
-            if data[p] == data[pos] {
-                let l = 1 + lz_match_len(data, p + 1, pos + 1, max_len - 1);
-                if (r == 0 && l >= 1) || l >= 2 {
-                    if l > best.len {
-                        best = LzCandidate { len: l, dist: d, rep_idx: Some(r) };
-                        if l == max_len {
-                            return best;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Если уже нашли длинный rep-матч >= 32, не тратим время на хэш-цепочку
-    if best.len >= 32 {
-        return best;
-    }
-
-    // 2. Быстрый поиск 3-байтного совпадения вблизи (dist <= 2048)
-    if max_len >= 3 && best.len < 3 {
-        let p3 = head3[lz_hash3(data, pos)];
-        if p3 != u32::MAX {
-            let p = p3 as usize;
+    let p3 = head3[lz_hash3(data, pos)];
+    if p3 != u32::MAX {
+        let p = p3 as usize;
+        if p < pos {
             let dist = pos - p;
-            if dist <= 2048 && data[p] == data[pos] && data[p + 1] == data[pos + 1] && data[p + 2] == data[pos + 2] {
+            if dist <= 4096 && data[p] == data[pos] && data[p + 1] == data[pos + 1] && data[p + 2] == data[pos + 2] {
                 let l = 3 + lz_match_len(data, p + 3, pos + 3, max_len - 3);
-                if l > best.len {
-                    best = LzCandidate { len: l, dist, rep_idx: None };
+                out.push((l, dist));
+                best_len = l;
+                if best_len == max_len {
+                    return;
                 }
             }
         }
     }
 
-    // 3. Цепочка hash4 (глубина 64)
     if max_len >= 4 {
         let mut cur = head4[lz_hash4(data, pos)];
         let mut steps = 0usize;
-        let max_steps = if best.len >= 16 { chain_limit.min(24) } else { chain_limit };
         let b0 = data[pos];
         let b1 = data[pos + 1];
         let b2 = data[pos + 2];
         let b3 = data[pos + 3];
-        while cur != u32::MAX && steps < max_steps {
+        while cur != u32::MAX && steps < chain_limit {
             let p = cur as usize;
+            cur = prev[p];
+            if p >= pos {
+                continue;
+            }
             let dist = pos - p;
             if data[p] == b0 && data[p + 1] == b1 && data[p + 2] == b2 && data[p + 3] == b3 {
-                // Быстрая проверка граничного байта
-                if best.len < 4 || data[p + best.len - 1] == data[pos + best.len - 1] {
+                if best_len < 4 || data[p + best_len - 1] == data[pos + best_len - 1] {
                     let l = 4 + lz_match_len(data, p + 4, pos + 4, max_len - 4);
-                    // Учитываем цену дистанции: не меняем rep-матч или ближний матч на далёкий той же длины
-                    let better = if best.rep_idx.is_some() {
-                        l >= best.len + 2 || (l == best.len + 1 && dist < 4096)
-                    } else if l > best.len {
-                        l > best.len + 1 || best.len == 0 || dist < best.dist.saturating_mul(16).max(4096)
-                    } else {
-                        false
-                    };
-                    if better {
-                        best = LzCandidate { len: l, dist, rep_idx: None };
-                        if l == max_len {
+                    if l > best_len {
+                        out.push((l, dist));
+                        best_len = l;
+                        if best_len == max_len {
                             break;
                         }
                     }
                 }
             }
-            cur = prev[p];
             steps += 1;
         }
     }
-
-    best
 }
 
 fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
@@ -3838,6 +3971,7 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
     };
     let pos_mask = pos_states - 1;
 
+    let pt = LzPriceTable::new();
     let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
     let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
     let mut prev = vec![u32::MAX; n];
@@ -3847,109 +3981,466 @@ fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
     let mut reps = [1usize; 4];
     let mut state = 0usize;
     let mut pos = 0usize;
+    let mut indexed_up_to = 0usize;
     let mut lit_streak = 0usize;
 
-    let insert_pos = |p: usize, head3: &mut [u32], head4: &mut [u32], prev: &mut [u32]| {
-        if p + 3 <= n {
-            head3[lz_hash3(data, p)] = p as u32;
-        }
-        if p + 4 <= n {
-            let h4 = lz_hash4(data, p);
-            prev[p] = head4[h4];
-            head4[h4] = p as u32;
-        }
-    };
+    let mut opt = vec![LzOptNode::empty(); LZ_OPT_BUF + LZ_MAX_LEN + 4];
+    let mut matches: Vec<(usize, usize)> = Vec::with_capacity(64);
+    let mut actions: Vec<(u8, usize, usize)> = Vec::with_capacity(LZ_OPT_BUF);
 
     while pos < n {
-        let pos_state = pos & pos_mask;
-        // На высокоэнтропийных участках без матчей (lit_streak >= 64, напр. install.wim) снижаем глубину
-        // хэш-цепочки с 64 до 8 (в 8x меньше DRAM-промахов); при первом же матче глубина мгновенно = 64!
-        let chain_limit = if lit_streak >= 64 { 8 } else { 64 };
-        let cand = lz_find_best(data, pos, &head3, &head4, &prev, &reps, chain_limit);
-        insert_pos(pos, &mut head3, &mut head4, &mut prev);
+        if indexed_up_to < pos {
+            for p in indexed_up_to..pos {
+                if p + 3 <= n {
+                    head3[lz_hash3(data, p)] = p as u32;
+                }
+                if p + 4 <= n {
+                    let h4 = lz_hash4(data, p);
+                    prev[p] = head4[h4];
+                    head4[h4] = p as u32;
+                }
+            }
+            indexed_up_to = pos;
+        }
 
-        // 1-шаговый lazy-матчинг: проверяем pos + 1, не лучше ли пропустить 1 литерал
-        let mut use_match = cand.len >= 3 || (cand.rep_idx.is_some() && cand.len >= 1);
-        if use_match && cand.len < 64 && pos + 1 < n {
-            let next_c = lz_find_best(data, pos + 1, &head3, &head4, &prev, &reps, chain_limit);
-            let next_much_better = if cand.rep_idx.is_some() {
-                (next_c.rep_idx.is_some() && next_c.len >= cand.len + 2)
-                    || (next_c.rep_idx.is_none() && next_c.len >= cand.len + 3)
-            } else {
-                next_c.len >= cand.len + 2
-                    || (next_c.len == cand.len + 1
-                        && (next_c.rep_idx.is_some() || next_c.dist < cand.dist / 4))
-            };
-            if next_much_better {
-                use_match = false;
+        // На высокоэнтропийных участках без матчей (lit_streak >= 64) снижаем глубину до 8; на сжимаемых — 96!
+        let chain_limit = if lit_streak >= 64 { 8 } else { 96 };
+        let max_len0 = (n - pos).min(LZ_MAX_LEN);
+
+        let mut rep_lens = [0usize; 4];
+        let mut best_rep = 0usize;
+        let mut best_rep_len = 0usize;
+        if pos > 0 {
+            for r in 0..4 {
+                let d = reps[r];
+                if d <= pos && data[pos - d] == data[pos] {
+                    let l = 1 + lz_match_len(data, pos - d + 1, pos + 1, max_len0 - 1);
+                    rep_lens[r] = l;
+                    if l > best_rep_len {
+                        best_rep_len = l;
+                        best_rep = r;
+                    }
+                }
             }
         }
 
-        if !use_match {
+        lz_find_matches(data, pos, &head3, &head4, &prev, chain_limit, &mut matches);
+        if pos >= indexed_up_to {
+            if pos + 3 <= n {
+                head3[lz_hash3(data, pos)] = pos as u32;
+            }
+            if pos + 4 <= n {
+                let h4 = lz_hash4(data, pos);
+                prev[pos] = head4[h4];
+                head4[h4] = pos as u32;
+            }
+            indexed_up_to = pos + 1;
+        }
+
+        let max_m_len = matches.last().map(|x| x.0).unwrap_or(0);
+
+        // Быстрый путь для длинных матчей >= 128
+        if best_rep_len >= 128 || max_m_len >= 128 {
+            lit_streak = 0;
+            let ps = pos & pos_mask;
+            if best_rep_len >= max_m_len {
+                let r = best_rep;
+                let len = best_rep_len;
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
+                if r == 0 {
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * pos_states + ps], true);
+                } else {
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], false);
+                    if r == 1 {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], true);
+                        reps.swap(0, 1);
+                    } else if r == 2 {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], false);
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep2[state], true);
+                        let d = reps[2];
+                        reps[2] = reps[1];
+                        reps[1] = reps[0];
+                        reps[0] = d;
+                    } else {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], false);
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep2[state], false);
+                        let d = reps[3];
+                        reps[3] = reps[2];
+                        reps[2] = reps[1];
+                        reps[1] = reps[0];
+                        reps[0] = d;
+                    }
+                }
+                model.rep_len.encode(&mut rc, len, ps);
+                state = lz_state_rep(state);
+                pos += len;
+            } else {
+                let (len, dist) = *matches.last().unwrap();
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], false);
+                model.match_len.encode(&mut rc, len, ps);
+                model.encode_dist(&mut rc, dist, len);
+                reps[3] = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = dist;
+                state = lz_state_match(state);
+                pos += len;
+            }
+            continue;
+        }
+
+        // Быстрый путь для чистого литерала без матчей
+        if best_rep_len == 0 && max_m_len == 0 {
             lit_streak += 1;
-            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * model.pos_states + pos_state], false);
+            let ps = pos & pos_mask;
+            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], false);
             let prev_byte = if pos == 0 { 0 } else { data[pos - 1] };
             let match_byte = if state >= 7 { data[pos - reps[0]] } else { 0 };
             model.encode_lit(&mut rc, data[pos], prev_byte, pos & 3, state, match_byte);
             state = lz_state_lit(state);
             pos += 1;
-        } else {
-            lit_streak = 0;
-            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * model.pos_states + pos_state], true);
-            if let Some(r_idx) = cand.rep_idx {
-                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
-                if r_idx == 0 {
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
-                    if cand.len == 1 {
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * model.pos_states + pos_state], false);
-                        state = lz_state_short_rep(state);
-                    } else {
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * model.pos_states + pos_state], true);
-                        model.rep_len.encode(&mut rc, cand.len, pos_state);
-                        state = lz_state_rep(state);
-                    }
-                } else {
-                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], false);
-                    let dist = reps[r_idx];
-                    if r_idx == 1 {
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], true);
-                    } else {
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], false);
-                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep2[state], r_idx == 2);
-                        if r_idx == 3 {
-                            reps[3] = reps[2];
-                        }
-                        reps[2] = reps[1];
-                    }
-                    reps[1] = reps[0];
-                    reps[0] = dist;
-                    model.rep_len.encode(&mut rc, cand.len, pos_state);
-                    state = lz_state_rep(state);
+            continue;
+        }
+
+        // === Оптимальный DP-парсер GetOptimum (v0.25.0, 100% совместим с декодером NS12) ===
+        opt[0] = LzOptNode {
+            price: 0,
+            state: state as u8,
+            prev_idx: 0,
+            kind: 0,
+            dist: 0,
+            reps: [reps[0] as u32, reps[1] as u32, reps[2] as u32, reps[3] as u32],
+        };
+        let mut len_end = 1usize;
+        let max_cur = (n - pos).min(LZ_OPT_BUF);
+
+        let ps0 = pos & pos_mask;
+        let prev_b0 = if pos == 0 { 0 } else { data[pos - 1] };
+        let mb0 = if state >= 7 { data[pos - reps[0]] } else { 0 };
+        let lit_p0 = pt.bit_price(&model.is_match[state * pos_states + ps0], false)
+            + model.lit_price(&pt, data[pos], prev_b0, pos & 3, state, mb0);
+        opt[1] = LzOptNode {
+            price: lit_p0,
+            state: lz_state_lit(state) as u8,
+            prev_idx: 0,
+            kind: 0,
+            dist: 0,
+            reps: opt[0].reps,
+        };
+        if rep_lens[0] >= 1 {
+            let srp = model.short_rep_price(&pt, state, ps0);
+            if srp < opt[1].price {
+                opt[1] = LzOptNode {
+                    price: srp,
+                    state: lz_state_short_rep(state) as u8,
+                    prev_idx: 0,
+                    kind: 1,
+                    dist: 0,
+                    reps: opt[0].reps,
+                };
+            }
+        }
+        for r in 0..4 {
+            let rl = rep_lens[r];
+            if rl < 2 {
+                continue;
+            }
+            let base_p = model.rep_price(&pt, r, state, ps0);
+            let mut nreps = opt[0].reps;
+            if r == 1 {
+                nreps.swap(0, 1);
+            } else if r == 2 {
+                let d = nreps[2];
+                nreps[2] = nreps[1];
+                nreps[1] = nreps[0];
+                nreps[0] = d;
+            } else if r == 3 {
+                let d = nreps[3];
+                nreps[3] = nreps[2];
+                nreps[2] = nreps[1];
+                nreps[1] = nreps[0];
+                nreps[0] = d;
+            }
+            let nst = lz_state_rep(state) as u8;
+            if rl > len_end {
+                for k in (len_end + 1)..=rl {
+                    opt[k].price = LZ_INF_PRICE;
                 }
-            } else {
-                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], false);
-                reps[3] = reps[2];
-                reps[2] = reps[1];
-                reps[1] = reps[0];
-                reps[0] = cand.dist;
-                model.match_len.encode(&mut rc, cand.len, pos_state);
-                model.encode_dist(&mut rc, cand.dist, cand.len);
-                state = lz_state_match(state);
+                len_end = rl;
+            }
+            for l in 2..=rl {
+                let pr = base_p + model.rep_len.price(&pt, l, ps0);
+                if pr < opt[l].price {
+                    opt[l] = LzOptNode { price: pr, state: nst, prev_idx: 0, kind: (2 + r) as u8, dist: 0, reps: nreps };
+                }
+            }
+        }
+        let match_hdr0 = pt.bit_price(&model.is_match[state * pos_states + ps0], true)
+            + pt.bit_price(&model.is_rep[state], false);
+        let nst_m0 = lz_state_match(state) as u8;
+        let mut prev_l = 2usize;
+        for &(ml, md) in &matches {
+            if ml > len_end {
+                for k in (len_end + 1)..=ml {
+                    opt[k].price = LZ_INF_PRICE;
+                }
+                len_end = ml;
+            }
+            let mut nreps = opt[0].reps;
+            nreps[3] = nreps[2];
+            nreps[2] = nreps[1];
+            nreps[1] = nreps[0];
+            nreps[0] = md as u32;
+            let start_l = (prev_l + 1).max(3);
+            for l in start_l..=ml {
+                let pr = match_hdr0 + model.match_len.price(&pt, l, ps0) + model.dist_price(&pt, md, l);
+                if pr < opt[l].price {
+                    opt[l] = LzOptNode { price: pr, state: nst_m0, prev_idx: 0, kind: 6, dist: md as u32, reps: nreps };
+                }
+            }
+            prev_l = ml;
+        }
+
+        let mut cur = 1usize;
+        while cur < len_end && cur < max_cur {
+            let p_abs = pos + cur;
+            let cur_node = opt[cur];
+            let cur_price = cur_node.price;
+            let cur_state = cur_node.state as usize;
+            let cur_reps = cur_node.reps;
+            let ps = p_abs & pos_mask;
+
+            lz_find_matches(data, p_abs, &head3, &head4, &prev, chain_limit, &mut matches);
+            if p_abs >= indexed_up_to {
+                if p_abs + 3 <= n {
+                    head3[lz_hash3(data, p_abs)] = p_abs as u32;
+                }
+                if p_abs + 4 <= n {
+                    let h4 = lz_hash4(data, p_abs);
+                    prev[p_abs] = head4[h4];
+                    head4[h4] = p_abs as u32;
+                }
+                indexed_up_to = p_abs + 1;
             }
 
-            let step_end = pos + cand.len;
-            if cand.len <= 256 {
-                for p in pos + 1..step_end {
-                    insert_pos(p, &mut head3, &mut head4, &mut prev);
-                }
-            } else {
-                let mut p = pos + 1;
-                while p < step_end {
-                    insert_pos(p, &mut head3, &mut head4, &mut prev);
-                    p += 2;
+            let max_rem = (n - p_abs).min(LZ_MAX_LEN).min(LZ_OPT_BUF - cur);
+            if max_rem == 0 {
+                break;
+            }
+
+            if matches.last().map(|x| x.0).unwrap_or(0) >= 128 {
+                len_end = cur;
+                break;
+            }
+
+            // 1. Литерал
+            let pb = data[p_abs - 1];
+            let mb = if cur_state >= 7 { data[p_abs - cur_reps[0] as usize] } else { 0 };
+            let lp = cur_price
+                + pt.bit_price(&model.is_match[cur_state * pos_states + ps], false)
+                + model.lit_price(&pt, data[p_abs], pb, p_abs & 3, cur_state, mb);
+            if cur + 1 > len_end {
+                opt[cur + 1].price = LZ_INF_PRICE;
+                len_end = cur + 1;
+            }
+            if lp < opt[cur + 1].price {
+                opt[cur + 1] = LzOptNode {
+                    price: lp,
+                    state: lz_state_lit(cur_state) as u8,
+                    prev_idx: cur as u16,
+                    kind: 0,
+                    dist: 0,
+                    reps: cur_reps,
+                };
+            }
+
+            // 2. Short rep0 & full rep0..3
+            for r in 0..4 {
+                let d = cur_reps[r] as usize;
+                if d <= p_abs && data[p_abs - d] == data[p_abs] {
+                    let rl = 1 + lz_match_len(data, p_abs - d + 1, p_abs + 1, max_rem - 1);
+                    if r == 0 {
+                        let srp = cur_price + model.short_rep_price(&pt, cur_state, ps);
+                        if srp < opt[cur + 1].price {
+                            opt[cur + 1] = LzOptNode {
+                                price: srp,
+                                state: lz_state_short_rep(cur_state) as u8,
+                                prev_idx: cur as u16,
+                                kind: 1,
+                                dist: 0,
+                                reps: cur_reps,
+                            };
+                        }
+                    }
+                    if rl >= 2 {
+                        let base_p = cur_price + model.rep_price(&pt, r, cur_state, ps);
+                        let mut nreps = cur_reps;
+                        if r == 1 {
+                            nreps.swap(0, 1);
+                        } else if r == 2 {
+                            let x = nreps[2];
+                            nreps[2] = nreps[1];
+                            nreps[1] = nreps[0];
+                            nreps[0] = x;
+                        } else if r == 3 {
+                            let x = nreps[3];
+                            nreps[3] = nreps[2];
+                            nreps[2] = nreps[1];
+                            nreps[1] = nreps[0];
+                            nreps[0] = x;
+                        }
+                        let nst = lz_state_rep(cur_state) as u8;
+                        if cur + rl > len_end {
+                            for k in (len_end + 1)..=(cur + rl) {
+                                opt[k].price = LZ_INF_PRICE;
+                            }
+                            len_end = cur + rl;
+                        }
+                        for l in 2..=rl {
+                            let pr = base_p + model.rep_len.price(&pt, l, ps);
+                            if pr < opt[cur + l].price {
+                                opt[cur + l] = LzOptNode {
+                                    price: pr,
+                                    state: nst,
+                                    prev_idx: cur as u16,
+                                    kind: (2 + r) as u8,
+                                    dist: 0,
+                                    reps: nreps,
+                                };
+                            }
+                        }
+                    }
                 }
             }
-            pos = step_end;
+
+            // 3. Обычные матчи
+            if !matches.is_empty() {
+                let mhdr = cur_price
+                    + pt.bit_price(&model.is_match[cur_state * pos_states + ps], true)
+                    + pt.bit_price(&model.is_rep[cur_state], false);
+                let nst_m = lz_state_match(cur_state) as u8;
+                let mut pl = 2usize;
+                for &(ml_raw, md) in &matches {
+                    let ml = ml_raw.min(max_rem);
+                    if ml < 3 {
+                        continue;
+                    }
+                    if cur + ml > len_end {
+                        for k in (len_end + 1)..=(cur + ml) {
+                            opt[k].price = LZ_INF_PRICE;
+                        }
+                        len_end = cur + ml;
+                    }
+                    let mut nreps = cur_reps;
+                    nreps[3] = nreps[2];
+                    nreps[2] = nreps[1];
+                    nreps[1] = nreps[0];
+                    nreps[0] = md as u32;
+                    let start_l = (pl + 1).max(3);
+                    for l in start_l..=ml {
+                        let pr = mhdr + model.match_len.price(&pt, l, ps) + model.dist_price(&pt, md, l);
+                        if pr < opt[cur + l].price {
+                            opt[cur + l] = LzOptNode {
+                                price: pr,
+                                state: nst_m,
+                                prev_idx: cur as u16,
+                                kind: 6,
+                                dist: md as u32,
+                                reps: nreps,
+                            };
+                        }
+                    }
+                    pl = ml;
+                }
+            }
+
+            cur += 1;
+        }
+
+        // Обратный проход по оптимальному пути DP
+        actions.clear();
+        let mut back = len_end;
+        while back > 0 {
+            let node = opt[back];
+            let prev_i = node.prev_idx as usize;
+            let step_len = back - prev_i;
+            actions.push((node.kind, step_len, node.dist as usize));
+            back = prev_i;
+        }
+        actions.reverse();
+
+        for &(kind, step_len, dist) in &actions {
+            let ps = pos & pos_mask;
+            match kind {
+                0 => {
+                    lit_streak += 1;
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], false);
+                    let pb = if pos == 0 { 0 } else { data[pos - 1] };
+                    let mb = if state >= 7 { data[pos - reps[0]] } else { 0 };
+                    model.encode_lit(&mut rc, data[pos], pb, pos & 3, state, mb);
+                    state = lz_state_lit(state);
+                    pos += 1;
+                }
+                1 => {
+                    lit_streak = 0;
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * pos_states + ps], false);
+                    state = lz_state_short_rep(state);
+                    pos += 1;
+                }
+                2..=5 => {
+                    lit_streak = 0;
+                    let r = (kind - 2) as usize;
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
+                    if r == 0 {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * pos_states + ps], true);
+                    } else {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], false);
+                        if r == 1 {
+                            BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], true);
+                            reps.swap(0, 1);
+                        } else if r == 2 {
+                            BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], false);
+                            BwtNsModel::enc_bit(&mut rc, &mut model.is_rep2[state], true);
+                            let d = reps[2];
+                            reps[2] = reps[1];
+                            reps[1] = reps[0];
+                            reps[0] = d;
+                        } else {
+                            BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], false);
+                            BwtNsModel::enc_bit(&mut rc, &mut model.is_rep2[state], false);
+                            let d = reps[3];
+                            reps[3] = reps[2];
+                            reps[2] = reps[1];
+                            reps[1] = reps[0];
+                            reps[0] = d;
+                        }
+                    }
+                    model.rep_len.encode(&mut rc, step_len, ps);
+                    state = lz_state_rep(state);
+                    pos += step_len;
+                }
+                _ => {
+                    lit_streak = 0;
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * pos_states + ps], true);
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], false);
+                    model.match_len.encode(&mut rc, step_len, ps);
+                    model.encode_dist(&mut rc, dist, step_len);
+                    reps[3] = reps[2];
+                    reps[2] = reps[1];
+                    reps[1] = reps[0];
+                    reps[0] = dist;
+                    state = lz_state_match(state);
+                    pos += step_len;
+                }
+            }
         }
     }
 
@@ -4564,6 +5055,31 @@ fn decompress_block_lzp(data: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8
     Ok(out)
 }
 
+#[inline]
+fn encode_bwt_ns_v3_wrapped(flags: u8, esc: u8, filtered_len: usize, bwt: &[u8], primary: u32) -> Vec<u8> {
+    // v0.25.0: для текстов/XML без byte_shuffle (shuf_code == 0) используем свободный shuf_code=6:
+    // с Pre-LZP -> num_cap=0 (flags | 0xC0 | (6<<3)), без Pre-LZP -> num_cap=2 (flags | 0x40 | (6<<3)).
+    if (flags & 0x38) == 0 {
+        if (flags & 2) != 0 {
+            wrap_filtered_payload(
+                (flags & 0x07) | (6 << 3) | 0xC0,
+                esc,
+                filtered_len,
+                &encode_bwt_ns_v3_payload(bwt, primary, 0),
+            )
+        } else {
+            wrap_filtered_payload(
+                (flags & 0x07) | (6 << 3) | 0x40,
+                esc,
+                filtered_len,
+                &encode_bwt_ns_v3_payload(bwt, primary, 2),
+            )
+        }
+    } else {
+        wrap_filtered_payload(flags | 0xC0, esc, filtered_len, &encode_bwt_ns_v3_payload(bwt, primary, 3))
+    }
+}
+
 fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Vec<u8> {
     let n = data.len();
     match mode {
@@ -4572,10 +5088,10 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
             if p.len() < n { wrap_block(n, 2, &p) } else { wrap_block(n, 0, data) }
         }
         CompressMode::BwtNs => {
-            // Максимальный режим: пробуем BWT-NS v3 (num_cap=3) и LZ-DualProb и берём минимум!
+            // Максимальный режим: пробуем BWT-NS v3 (cap 0/2/3) и LZ-DualProb GetOptimum и берём минимум!
             let (filtered, flags, esc) = apply_bwt_prefilters(data);
             let (bwt, primary) = bwt_encode(&filtered);
-            let mut best_p = wrap_filtered_payload(flags | 0xC0, esc, filtered.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 3));
+            let mut best_p = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary);
             if (flags & 2) != 0
                 && (n <= 262_144 || ((flags & 0x38) == 0 && n <= 20 * 1024 * 1024 && filtered.len() * 100 >= n * 15))
             {
@@ -4592,7 +5108,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                     data.to_vec()
                 };
                 let (bwt0, prim0) = bwt_encode(&base_buf);
-                let p0 = wrap_filtered_payload(raw_flags | 0xC0, 0, base_buf.len(), &encode_bwt_ns_v3_payload(&bwt0, prim0, 3));
+                let p0 = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0);
                 if p0.len() < best_p.len() {
                     best_p = p0;
                 }
@@ -4690,12 +5206,12 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                     best_owned = Some(p_lzp);
                 }
 
-                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3 (Order-2 + mix2 + cap=3)
+                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3 (Order-2 + mix2 + cap=0/2/3)
                 let (filtered, flags, esc) = apply_bwt_prefilters(data);
                 let (bwt, primary) = bwt_encode(&filtered);
-                let mut p_ns = wrap_filtered_payload(flags | 0xC0, esc, filtered.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 3));
+                let mut p_ns = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary);
 
-                // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP (часто бьёт 7-Zip на JSON/XML!)
+                // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP
                 if (flags & 2) != 0
                     && (flags & 0x38) == 0
                     && (n <= 262_144 || (n <= 20 * 1024 * 1024 && filtered.len() * 100 >= n * 15))
@@ -4713,7 +5229,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                         data.to_vec()
                     };
                     let (bwt0, prim0) = bwt_encode(&base_buf);
-                    let p_ns0 = wrap_filtered_payload(raw_flags | 0xC0, 0, base_buf.len(), &encode_bwt_ns_v3_payload(&bwt0, prim0, 3));
+                    let p_ns0 = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0);
                     if p_ns0.len() < p_ns.len() {
                         p_ns = p_ns0;
                     }
@@ -4721,7 +5237,17 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
 
                 if p_ns.len() < best_len {
                     best_mode = 3;
+                    best_len = p_ns.len();
                     best_owned = Some(p_ns);
+                }
+
+                // На числовых/табличных текстах (где BWT-NS >= 7% размера, напр. 12.json) проверяем LZ-DualProb GetOptimum
+                if !is_bin && n <= 20 * 1024 * 1024 && best_len * 100 >= n * 7 {
+                    let p_lz = encode_lz_dp_payload(data);
+                    if p_lz.len() < best_len {
+                        best_mode = 4;
+                        best_owned = Some(p_lz);
+                    }
                 }
             }
 
@@ -4821,6 +5347,12 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     let primary = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
     *pos += 4;
     let m = read_varint(data, pos)?;
+    if n > orig_n.saturating_mul(2).saturating_add(64)
+        || m > n
+        || (n > 1 && (primary == 0 || (primary as usize) > n))
+    {
+        return Err("Повреждённый заголовок BWT блока NS12".into());
+    }
     if *pos + 32 > data.len() {
         return Err("Неожиданный конец маски алфавита".into());
     }
@@ -7095,5 +7627,20 @@ mod bwt_ns_v3_tests {
 
         // v3 должен сжимать не хуже v2 на структурированном JSON
         assert!(v3_c3.len() < v2_wrapped.len(), "v3 ({}) should beat v2 ({})", v3_c3.len(), v2_wrapped.len());
+
+        // 4. BWT-NS v3 cap=0 и cap=2 (v0.25.0 shuf_code == 6)
+        let v3_c0 = wrap_filtered_payload((6 << 3) | 0xC0, 0, sample.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 0));
+        let mut p0 = 0usize;
+        assert_eq!(decompress_block_bwt_ns_v2(&v3_c0, &mut p0, sample.len()).unwrap(), sample);
+
+        let v3_c2 = wrap_filtered_payload((6 << 3) | 0x40, 0, sample.len(), &encode_bwt_ns_v3_payload(&bwt, primary, 2));
+        let mut p2b = 0usize;
+        assert_eq!(decompress_block_bwt_ns_v2(&v3_c2, &mut p2b, sample.len()).unwrap(), sample);
+
+        // 5. Fuzz-защита: повреждённый primary == 0 или primary > n не паникует, а возвращает Err
+        let mut bad = v3_c3.clone();
+        bad[1..5].copy_from_slice(&0u32.to_le_bytes());
+        let mut pb = 0usize;
+        assert!(decompress_block_bwt_ns_v2(&bad, &mut pb, sample.len()).is_err());
     }
 }

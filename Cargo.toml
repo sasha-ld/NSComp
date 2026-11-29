@@ -1,0 +1,31 @@
+[package]
+name = "nscomp"
+version = "0.16.0"
+edition = "2021"
+description = "Lossless file archiver built around the custom numbers+symbols (BWT-NS) transform, SA-IS BWT, LRM, Pre-LZP, E8/E9, segmented rANS-14, solid multi-file container, and ChaCha20-Poly1305 encryption"
+license = "MIT"
+
+[lib]
+name = "nscomp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nscomp"
+path = "src/main.rs"
+
+[dependencies]
+crc32fast = "1"
+walkdir = "2"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+getrandom = "0.2"
+flate2 = "1"
+preflate-rs = "0.7"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
+sevenz-rust = { version = "0.6", features = ["aes256"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

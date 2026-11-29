@@ -1,0 +1,1065 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NSComp</title>
+  <style>
+    :root, [data-theme="dark"] {
+      --bg: #141517;
+      --panel: #1b1d20;
+      --panel2: #24272b;
+      --panel-hover: #2e3238;
+      --subbar: #17191c;
+      --border: #32363d;
+      --row-border: #23262b;
+      --row-hover: #212429;
+      --text: #e4e6eb;
+      --text-strong: #f8f9fa;
+      --muted: #8e95a2;
+      --accent: #3b71ca;
+      --accent-hover: #3260ad;
+      --green: #2e7d52;
+      --green-hover: #256642;
+      --pill-bg: #262b33;
+      --pill-fg: #c2cad6;
+      --lock-bg: #3a2e18;
+      --lock-fg: #f0c975;
+      --ok-fg: #6ee7a0;
+      --err-fg: #f87171;
+      --bar-bg: #101214;
+      --bar-fill: #4b83f0;
+      --bar-done: #2e9e62;
+    }
+
+    [data-theme="light"] {
+      --bg: #f2f3f5;
+      --panel: #ffffff;
+      --panel2: #e9ecef;
+      --panel-hover: #dde1e6;
+      --subbar: #f7f8fa;
+      --border: #d0d5dd;
+      --row-border: #e5e7eb;
+      --row-hover: #eef1f5;
+      --text: #22252a;
+      --text-strong: #111317;
+      --muted: #646c79;
+      --accent: #2f66c4;
+      --accent-hover: #2554a3;
+      --green: #24754a;
+      --green-hover: #1d5f3b;
+      --pill-bg: #e6e9ef;
+      --pill-fg: #343a44;
+      --lock-bg: #fef3c7;
+      --lock-fg: #92400e;
+      --ok-fg: #15803d;
+      --err-fg: #dc2626;
+      --bar-bg: #e2e5ea;
+      --bar-fill: #2f66c4;
+      --bar-done: #24754a;
+    }
+
+    * { box-sizing: border-box; user-select: none; }
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+
+    svg.lucide {
+      width: 17px;
+      height: 17px;
+      stroke: currentColor;
+      stroke-width: 1.85;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: none;
+      flex-shrink: 0;
+    }
+    svg.lucide-sm { width: 14px; height: 14px; }
+    svg.lucide-lg { width: 40px; height: 40px; stroke-width: 1.4; opacity: 0.55; }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 9px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .tool-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 8px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s, transform 0.05s;
+    }
+    .tool-btn:hover:not(:disabled) { background: var(--panel-hover); }
+    .tool-btn:active:not(:disabled) { transform: translateY(1px); }
+    .tool-btn:disabled { opacity: 0.36; cursor: not-allowed; }
+    .tool-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .tool-btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .tool-btn.success { background: var(--green); border-color: var(--green); color: #fff; }
+    .tool-btn.success:hover:not(:disabled) { background: var(--green-hover); }
+
+    .spacer { flex: 1; }
+
+    .pass-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 9px;
+      height: 34px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--muted);
+    }
+    .pass-wrap:focus-within { border-color: var(--accent); color: var(--text); }
+    .pass-wrap input {
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 12.5px;
+      width: 155px;
+      outline: none;
+    }
+
+    .theme-btn {
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .theme-btn:hover { background: var(--panel-hover); }
+
+    .info-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 14px;
+      background: var(--subbar);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .info-path {
+      font-family: "Consolas", monospace;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 9px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--pill-bg);
+      color: var(--pill-fg);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .pill.lock { background: var(--lock-bg); color: var(--lock-fg); border-color: transparent; }
+
+    .main {
+      flex: 1;
+      overflow: auto;
+      position: relative;
+      background: var(--bg);
+    }
+    .main.dragover::after {
+      content: "Отпустите файлы, папки или архив (.nsc / .zip / .7z / .tar.gz)";
+      position: absolute;
+      inset: 10px;
+      border: 2px dashed var(--accent);
+      border-radius: 10px;
+      background: rgba(20, 21, 23, 0.88);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      font-weight: 700;
+      color: #fff;
+      z-index: 20;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    thead th {
+      position: sticky;
+      top: 0;
+      background: var(--panel);
+      color: var(--muted);
+      text-align: left;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      font-weight: 700;
+      z-index: 5;
+    }
+    tbody td {
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--row-border);
+      vertical-align: middle;
+    }
+    tbody tr:hover { background: var(--row-hover); }
+    .name-cell { display: flex; align-items: center; gap: 8px; }
+    .name-cell svg { color: var(--muted); }
+    .num { text-align: right; font-family: "Consolas", monospace; color: var(--text); white-space: nowrap; }
+    .crc { font-family: "Consolas", monospace; color: var(--muted); font-size: 12px; }
+    .subpath { font-size: 11px; color: var(--muted); font-family: "Consolas", monospace; }
+    .rm-btn {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      cursor: pointer;
+      padding: 4px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+    }
+    .rm-btn:hover { color: var(--err-fg); background: var(--panel2); }
+
+    .empty-state {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      gap: 10px;
+      padding: 24px;
+      text-align: center;
+    }
+    .empty-state .title { font-size: 15.5px; font-weight: 700; color: var(--text-strong); }
+    .empty-state .sub { font-size: 13px; max-width: 460px; line-height: 1.55; }
+
+    .statusbar {
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 9px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .status-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12.5px;
+      gap: 10px;
+    }
+    .status-msg { font-weight: 600; color: var(--text); }
+    .status-msg.err { color: var(--err-fg); }
+    .status-msg.ok { color: var(--ok-fg); }
+    .status-right { display: flex; align-items: center; gap: 10px; font-family: "Consolas", monospace; color: var(--muted); }
+    .bar-track {
+      width: 100%;
+      height: 6px;
+      background: var(--bar-bg);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--bar-fill);
+      transition: width 0.1s ease-out;
+    }
+    .bar-fill.done { background: var(--bar-done); }
+    .bar-fill.err { background: var(--err-fg); }
+
+    .link-btn {
+      padding: 3px 9px;
+      font-size: 11.5px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .link-btn:hover { background: var(--panel-hover); }
+
+    .modal-bg {
+      position: fixed;
+      inset: 0;
+      background: rgba(10, 11, 13, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-bg.show { display: flex; }
+    .modal {
+      width: 370px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      box-shadow: 0 18px 44px rgba(0,0,0,0.45);
+    }
+    .modal h3 { margin: 0 0 8px; font-size: 15.5px; color: var(--text-strong); display: flex; align-items: center; gap: 8px; }
+    .modal p { margin: 0 0 12px; font-size: 13px; color: var(--muted); }
+    .modal input {
+      width: 100%;
+      padding: 8px 10px;
+      margin-bottom: 14px;
+      font-size: 13.5px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      outline: none;
+    }
+    .modal input:focus { border-color: var(--accent); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .modal-btn {
+      padding: 7px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .modal-btn.ok { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+    /* Компактное минималистичное окно прогресса (как в WinRAR) */
+    body.compact-mode > *:not(#compactView):not(#passModal) { display: none !important; }
+    #compactView {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 14px;
+      height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+    }
+    body.compact-mode #compactView { display: flex; }
+    .c-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 9px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .c-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+    }
+    .c-name {
+      color: var(--text-strong);
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .c-pct {
+      font-family: "Consolas", monospace;
+      color: var(--text-strong);
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .c-bar {
+      height: 10px;
+      border-radius: 4px;
+      background: var(--bar-bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .c-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--bar-fill);
+      transition: width 0.08s ease-out;
+    }
+    .c-bar-fill.done { background: var(--bar-done); }
+    .c-bar-fill.err { background: var(--err-fg); }
+    .c-grid {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 3px 12px;
+      font-size: 12px;
+    }
+    .c-grid .lbl { color: var(--muted); }
+    .c-grid .val {
+      font-family: "Consolas", monospace;
+      color: var(--text);
+      text-align: right;
+    }
+    .c-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: auto;
+    }
+    .c-btn {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .c-btn:hover { background: var(--panel-hover); }
+  </style>
+</head>
+<body>
+
+  <!-- Компактное окно прогресса для запуска из контекстного меню -->
+  <div id="compactView">
+    <div class="c-box">
+      <div class="c-top">
+        <span class="c-name" id="cTargetName">Подготовка...</span>
+        <span class="c-pct" id="cPct">0%</span>
+      </div>
+      <div class="c-bar"><div class="c-bar-fill" id="cBarFill"></div></div>
+    </div>
+    <div class="c-box">
+      <div class="c-grid">
+        <span class="lbl">Прошло времени</span><span class="val" id="cElapsed">00:00</span>
+        <span class="lbl">Скорость</span><span class="val" id="cSpeed">—</span>
+        <span class="lbl" id="cStatLbl">Обработано</span><span class="val" id="cStatVal">0%</span>
+      </div>
+    </div>
+    <div class="c-actions">
+      <button class="c-btn" id="cBtnMin">Свернуть</button>
+      <button class="c-btn" id="cBtnClose">Закрыть</button>
+    </div>
+  </div>
+
+  <!-- Верхняя панель (Lucide SVG icons) -->
+  <div class="toolbar">
+    <button class="tool-btn" id="btnAddFiles">
+      <svg class="lucide" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 15h6"/><path d="M12 18v-6"/></svg>
+      Файлы
+    </button>
+    <button class="tool-btn" id="btnAddFolder">
+      <svg class="lucide" viewBox="0 0 24 24"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+      Папка
+    </button>
+    <button class="tool-btn" id="btnOpenArchive">
+      <svg class="lucide" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
+      Открыть
+    </button>
+    <button class="tool-btn primary" id="btnPack" disabled>
+      <svg class="lucide" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+      Сжать
+    </button>
+    <button class="tool-btn success" id="btnExtract" disabled>
+      <svg class="lucide" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+      Извлечь
+    </button>
+    <button class="tool-btn" id="btnClear" disabled title="Очистить список">
+      <svg class="lucide" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+    </button>
+
+    <div class="spacer"></div>
+
+    <div class="pass-wrap" title="Опциональный пароль (шифрует имена файлов и данные, ChaCha20-Poly1305)">
+      <svg class="lucide lucide-sm" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      <input type="password" id="packPassword" placeholder="Пароль (опционально)" />
+    </div>
+
+    <button class="theme-btn" id="btnTheme" title="Переключить тему"></button>
+  </div>
+
+  <!-- Информационная строка -->
+  <div class="info-bar">
+    <div class="info-path" id="infoPath">Перетащите файлы, папки или архив (.nsc, .zip, .7z, .tar.gz)</div>
+    <div style="display:flex; gap:6px; align-items:center;" id="infoBadges"></div>
+  </div>
+
+  <!-- Таблица файлов -->
+  <div class="main" id="mainArea">
+    <div class="empty-state" id="emptyState">
+      <svg class="lucide lucide-lg" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/></svg>
+      <div class="title">NSComp</div>
+      <div class="sub">
+        Добавьте файлы или папку для создания архива <code>.nsc</code>,
+        либо откройте существующий <code>.nsc</code>, <code>.zip</code>, <code>.7z</code>, <code>.tar</code>, <code>.tar.gz</code>.
+      </div>
+    </div>
+
+    <table id="fileTable" style="display:none;">
+      <thead>
+        <tr>
+          <th style="width: 55%;">Имя / Путь</th>
+          <th style="width: 15%; text-align:right;">Размер</th>
+          <th style="width: 15%; text-align:right;" id="colThird">Сжатый</th>
+          <th style="width: 15%;" id="colFourth">CRC32</th>
+        </tr>
+      </thead>
+      <tbody id="tableBody"></tbody>
+    </table>
+  </div>
+
+  <!-- Нижняя панель статуса -->
+  <div class="statusbar">
+    <div class="status-top">
+      <span class="status-msg" id="statusMsg">Готов к работе</span>
+      <div class="status-right">
+        <span id="statusSpeed"></span>
+        <span id="statusPct">0%</span>
+        <button class="link-btn" id="btnReveal" style="display:none;">Показать в папке</button>
+      </div>
+    </div>
+    <div class="bar-track"><div class="bar-fill" id="barFill"></div></div>
+  </div>
+
+  <!-- Модалка ввода пароля -->
+  <div class="modal-bg" id="passModal">
+    <div class="modal">
+      <h3>
+        <svg class="lucide" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        Архив защищён паролем
+      </h3>
+      <p>Введите пароль, чтобы увидеть содержимое и распаковать архив:</p>
+      <input type="password" id="modalPassInput" placeholder="Пароль..." />
+      <div class="modal-actions">
+        <button class="modal-btn" id="btnPassCancel">Отмена</button>
+        <button class="modal-btn ok" id="btnPassOk">Открыть</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const { invoke } = window.__TAURI__.core;
+    const { listen } = window.__TAURI__.event;
+    const { open, save } = window.__TAURI__.dialog;
+
+    const ICO_SUN = '<svg class="lucide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
+    const ICO_MOON = '<svg class="lucide" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+    const ICO_FILE = '<svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
+    const ICO_FOLDER = '<svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+    const ICO_X = '<svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+    const ICO_LOCK = '<svg class="lucide lucide-sm" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+
+    const btnTheme = document.getElementById('btnTheme');
+    function applyTheme(t) {
+      document.documentElement.setAttribute('data-theme', t);
+      btnTheme.innerHTML = t === 'dark' ? ICO_SUN : ICO_MOON;
+      btnTheme.title = t === 'dark' ? 'Светлая тема' : 'Тёмная тема (гранит)';
+      try { localStorage.setItem('nscomp_theme', t); } catch {}
+    }
+    applyTheme((() => { try { return localStorage.getItem('nscomp_theme') || 'dark'; } catch { return 'dark'; } })());
+    btnTheme.onclick = () => {
+      const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    };
+
+    let viewMode = 'empty';
+    let queuedPaths = [];
+    let currentArchive = null;
+    let currentPassword = null;
+    let lastRevealPath = null;
+    let busy = false;
+    let pendingArchivePath = null;
+
+    const btnAddFiles = document.getElementById('btnAddFiles');
+    const btnAddFolder = document.getElementById('btnAddFolder');
+    const btnOpenArchive = document.getElementById('btnOpenArchive');
+    const btnPack = document.getElementById('btnPack');
+    const btnExtract = document.getElementById('btnExtract');
+    const btnClear = document.getElementById('btnClear');
+    const packPassword = document.getElementById('packPassword');
+    const infoPath = document.getElementById('infoPath');
+    const infoBadges = document.getElementById('infoBadges');
+    const mainArea = document.getElementById('mainArea');
+    const emptyState = document.getElementById('emptyState');
+    const fileTable = document.getElementById('fileTable');
+    const tableBody = document.getElementById('tableBody');
+    const colThird = document.getElementById('colThird');
+    const colFourth = document.getElementById('colFourth');
+    const statusMsg = document.getElementById('statusMsg');
+    const statusSpeed = document.getElementById('statusSpeed');
+    const statusPct = document.getElementById('statusPct');
+    const barFill = document.getElementById('barFill');
+    const btnReveal = document.getElementById('btnReveal');
+    const passModal = document.getElementById('passModal');
+    const modalPassInput = document.getElementById('modalPassInput');
+    const btnPassCancel = document.getElementById('btnPassCancel');
+    const btnPassOk = document.getElementById('btnPassOk');
+
+    function escHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function fmtSize(b) {
+      if (b === null || b === undefined) return '—';
+      if (b < 1024) return `${b} Б`;
+      if (b < 1048576) return `${(b / 1024).toFixed(1)} КБ`;
+      if (b < 1073741824) return `${(b / 1048576).toFixed(2)} МБ`;
+      return `${(b / 1073741824).toFixed(2)} ГБ`;
+    }
+
+    function isArchiveFile(p) {
+      const l = p.toLowerCase();
+      return l.endsWith('.nsc') || l.endsWith('.zip') || l.endsWith('.7z') || l.endsWith('.tar') || l.endsWith('.tar.gz') || l.endsWith('.tgz');
+    }
+
+    function setBusy(state) {
+      busy = state;
+      btnAddFiles.disabled = state;
+      btnAddFolder.disabled = state;
+      btnOpenArchive.disabled = state;
+      btnPack.disabled = state || viewMode !== 'queue' || queuedPaths.length === 0;
+      btnExtract.disabled = state || viewMode !== 'view' || !currentArchive;
+      btnClear.disabled = state || viewMode === 'empty';
+    }
+
+    function setStatus(msg, kind = '') {
+      statusMsg.textContent = msg;
+      statusMsg.className = 'status-msg' + (kind ? ' ' + kind : '');
+    }
+
+    function render() {
+      infoBadges.innerHTML = '';
+      tableBody.innerHTML = '';
+
+      if (viewMode === 'empty') {
+        emptyState.style.display = 'flex';
+        fileTable.style.display = 'none';
+        infoPath.textContent = 'Перетащите файлы, папки или архив (.nsc, .zip, .7z, .tar.gz)';
+      } else if (viewMode === 'queue') {
+        emptyState.style.display = 'none';
+        fileTable.style.display = 'table';
+        colThird.textContent = 'Тип';
+        colFourth.textContent = '';
+        infoPath.textContent = `Новый архив .nsc (${queuedPaths.length} объектов)`;
+        infoBadges.innerHTML = `<span class="pill">Упаковка · 32 МБ</span>`;
+
+        queuedPaths.forEach((p, idx) => {
+          const name = p.split(/[\\/]/).pop() || p;
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td><div class="name-cell">${ICO_FILE}<div><b>${escHtml(name)}</b><br><span class="subpath">${escHtml(p)}</span></div></div></td>
+            <td class="num">—</td>
+            <td class="num">Объект</td>
+            <td style="text-align:right;"><button class="rm-btn" data-idx="${idx}" title="Убрать">${ICO_X}</button></td>
+          `;
+          tableBody.appendChild(tr);
+        });
+        tableBody.querySelectorAll('.rm-btn').forEach(btn => {
+          btn.onclick = () => {
+            queuedPaths.splice(Number(btn.dataset.idx), 1);
+            if (queuedPaths.length === 0) viewMode = 'empty';
+            render();
+          };
+        });
+      } else if (viewMode === 'view' && currentArchive) {
+        emptyState.style.display = 'none';
+        fileTable.style.display = 'table';
+        colThird.textContent = 'Сжатый';
+        colFourth.textContent = 'CRC32';
+        infoPath.textContent = currentArchive.archive_path;
+
+        const ratio = currentArchive.total_uncompressed > 0
+          ? ((currentArchive.archive_size / currentArchive.total_uncompressed) * 100).toFixed(1) + '%'
+          : '—';
+        infoBadges.innerHTML = `
+          <span class="pill">${currentArchive.format}</span>
+          ${currentArchive.encrypted ? `<span class="pill lock">${ICO_LOCK} Зашифрован</span>` : ''}
+          <span class="pill">${fmtSize(currentArchive.archive_size)} / ${fmtSize(currentArchive.total_uncompressed)} (${ratio})</span>
+        `;
+
+        for (const e of currentArchive.entries) {
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td><div class="name-cell">${e.is_dir ? ICO_FOLDER : ICO_FILE}<span>${escHtml(e.path)}</span></div></td>
+            <td class="num">${e.is_dir ? '&lt;ПАПКА&gt;' : fmtSize(e.size)}</td>
+            <td class="num">${e.compressed_size != null ? fmtSize(e.compressed_size) : 'solid'}</td>
+            <td class="crc">${escHtml(e.crc32)}</td>
+          `;
+          tableBody.appendChild(tr);
+        }
+      }
+      setBusy(busy);
+    }
+
+    async function loadArchive(path, pwd = null) {
+      setBusy(true);
+      setStatus('Чтение оглавления архива...');
+      btnReveal.style.display = 'none';
+      try {
+        const info = await invoke('open_archive_info', { archivePath: path, password: pwd });
+        currentArchive = info;
+        currentPassword = pwd;
+        queuedPaths = [];
+        viewMode = 'view';
+        setStatus(`Открыт архив: ${info.entries.length} объектов (${info.format})`, 'ok');
+        barFill.style.width = '100%';
+        barFill.className = 'bar-fill done';
+        statusPct.textContent = '100%';
+        render();
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes('PASSWORD_REQUIRED')) {
+          pendingArchivePath = path;
+          modalPassInput.value = '';
+          passModal.classList.add('show');
+          modalPassInput.focus();
+          setStatus('Требуется пароль для просмотра архива', '');
+        } else {
+          setStatus('Ошибка: ' + msg, 'err');
+          barFill.className = 'bar-fill err';
+        }
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    let isCompactMode = false;
+    let compactStartTs = 0;
+    let compactTimer = null;
+    let pendingCompactExtract = null;
+
+    const cTargetName = document.getElementById('cTargetName');
+    const cPct = document.getElementById('cPct');
+    const cBarFill = document.getElementById('cBarFill');
+    const cElapsed = document.getElementById('cElapsed');
+    const cSpeed = document.getElementById('cSpeed');
+    const cStatLbl = document.getElementById('cStatLbl');
+    const cStatVal = document.getElementById('cStatVal');
+    const cBtnMin = document.getElementById('cBtnMin');
+    const cBtnClose = document.getElementById('cBtnClose');
+
+    cBtnMin.onclick = () => invoke('minimize_window').catch(() => {});
+    cBtnClose.onclick = () => invoke('close_window').catch(() => {});
+
+    function fmtElapsed(ms) {
+      const s = Math.floor(ms / 1000);
+      const m = Math.floor(s / 60);
+      const sec = s % 60;
+      return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+    }
+
+    function startCompactTimer() {
+      compactStartTs = Date.now();
+      cElapsed.textContent = '00:00';
+      if (compactTimer) clearInterval(compactTimer);
+      compactTimer = setInterval(() => {
+        cElapsed.textContent = fmtElapsed(Date.now() - compactStartTs);
+      }, 250);
+    }
+
+    function stopCompactTimer() {
+      if (compactTimer) { clearInterval(compactTimer); compactTimer = null; }
+      if (compactStartTs > 0) cElapsed.textContent = fmtElapsed(Date.now() - compactStartTs);
+    }
+
+    async function runCompactPack(srcPath, outPath) {
+      isCompactMode = true;
+      document.body.classList.add('compact-mode');
+      cTargetName.textContent = outPath.split(/[\\/]/).pop() || outPath;
+      cStatLbl.textContent = 'Обработано';
+      cStatVal.textContent = 'Подготовка...';
+      startCompactTimer();
+      try {
+        const res = await invoke('pack_archive', {
+          inputs: [srcPath],
+          outputPath: outPath,
+          algo: 'auto',
+          blockMb: 32,
+          password: null
+        });
+        stopCompactTimer();
+        cBarFill.style.width = '100%';
+        cBarFill.className = 'c-bar-fill done';
+        cPct.textContent = '100%';
+        cSpeed.textContent = `${res.speed_mb_s.toFixed(1)} МБ/с`;
+        cStatLbl.textContent = 'Степень сжатия';
+        cStatVal.textContent = `${res.ratio_percent.toFixed(1)}% (${fmtSize(res.output_size)})`;
+        setTimeout(() => invoke('close_window').catch(() => {}), 750);
+      } catch (err) {
+        stopCompactTimer();
+        cBarFill.className = 'c-bar-fill err';
+        cStatLbl.textContent = 'Ошибка';
+        cStatVal.textContent = String(err);
+      }
+    }
+
+    async function runCompactExtract(arcPath, destDir, pwd = null) {
+      isCompactMode = true;
+      document.body.classList.add('compact-mode');
+      cTargetName.textContent = arcPath.split(/[\\/]/).pop() || arcPath;
+      cStatLbl.textContent = 'Извлечение';
+      cStatVal.textContent = 'Чтение архива...';
+      startCompactTimer();
+      try {
+        const res = await invoke('extract_archive', {
+          archivePath: arcPath,
+          destDir: destDir,
+          password: pwd
+        });
+        stopCompactTimer();
+        cBarFill.style.width = '100%';
+        cBarFill.className = 'c-bar-fill done';
+        cPct.textContent = '100%';
+        cSpeed.textContent = `${res.speed_mb_s.toFixed(1)} МБ/с`;
+        cStatLbl.textContent = 'Извлечено';
+        cStatVal.textContent = `${res.files_count} ф. (${fmtSize(res.bytes_extracted)})`;
+        setTimeout(() => invoke('close_window').catch(() => {}), 750);
+      } catch (err) {
+        stopCompactTimer();
+        const msg = String(err);
+        if (msg.includes('PASSWORD_REQUIRED')) {
+          pendingCompactExtract = { arcPath, destDir };
+          modalPassInput.value = '';
+          passModal.classList.add('show');
+          modalPassInput.focus();
+          cStatLbl.textContent = 'Пароль';
+          cStatVal.textContent = 'Требуется пароль';
+        } else {
+          cBarFill.className = 'c-bar-fill err';
+          cStatLbl.textContent = 'Ошибка';
+          cStatVal.textContent = msg;
+        }
+      }
+    }
+
+    btnPassCancel.onclick = () => {
+      passModal.classList.remove('show');
+      pendingArchivePath = null;
+      if (pendingCompactExtract) {
+        pendingCompactExtract = null;
+        invoke('close_window').catch(() => {});
+      }
+    };
+    btnPassOk.onclick = () => {
+      const p = modalPassInput.value;
+      passModal.classList.remove('show');
+      if (pendingCompactExtract) {
+        const { arcPath, destDir } = pendingCompactExtract;
+        pendingCompactExtract = null;
+        runCompactExtract(arcPath, destDir, p);
+        return;
+      }
+      const target = pendingArchivePath;
+      if (target) loadArchive(target, p);
+    };
+    modalPassInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') btnPassOk.click();
+      if (e.key === 'Escape') btnPassCancel.click();
+    });
+
+    function addPathsToQueue(paths, forceQueue = false) {
+      if (!paths || paths.length === 0) return;
+      if (!forceQueue && paths.length === 1 && isArchiveFile(paths[0]) && viewMode !== 'queue') {
+        loadArchive(paths[0], null);
+        return;
+      }
+      currentArchive = null;
+      currentPassword = null;
+      viewMode = 'queue';
+      for (const p of paths) {
+        if (!queuedPaths.includes(p)) queuedPaths.push(p);
+      }
+      setStatus(`В очереди на сжатие: ${queuedPaths.length} объектов`);
+      render();
+    }
+
+    btnAddFiles.onclick = async () => {
+      const sel = await open({ multiple: true, directory: false, title: 'Выберите файлы для сжатия' });
+      if (!sel) return;
+      addPathsToQueue(Array.isArray(sel) ? sel : [sel], true);
+    };
+
+    btnAddFolder.onclick = async () => {
+      const sel = await open({ multiple: true, directory: true, title: 'Выберите папку для сжатия' });
+      if (!sel) return;
+      addPathsToQueue(Array.isArray(sel) ? sel : [sel], true);
+    };
+
+    btnOpenArchive.onclick = async () => {
+      const sel = await open({
+        multiple: false,
+        directory: false,
+        title: 'Открыть архив',
+        filters: [{ name: 'Архивы', extensions: ['nsc', 'zip', '7z', 'tar', 'gz', 'tgz'] }]
+      });
+      if (typeof sel === 'string') loadArchive(sel, null);
+    };
+
+    btnClear.onclick = () => {
+      queuedPaths = [];
+      currentArchive = null;
+      currentPassword = null;
+      viewMode = 'empty';
+      btnReveal.style.display = 'none';
+      barFill.style.width = '0%';
+      barFill.className = 'bar-fill';
+      statusPct.textContent = '0%';
+      statusSpeed.textContent = '';
+      setStatus('Готов к работе');
+      render();
+    };
+
+    async function runPack(paths, outPath, pwd) {
+      if (!paths || paths.length === 0 || !outPath || busy) return;
+      setBusy(true);
+      btnReveal.style.display = 'none';
+      barFill.className = 'bar-fill';
+      barFill.style.width = '0%';
+      setStatus(`Сжатие в ${outPath.split(/[\\/]/).pop()}...`);
+      try {
+        const res = await invoke('pack_archive', {
+          inputs: paths,
+          outputPath: outPath,
+          algo: 'auto',
+          blockMb: 32,
+          password: pwd ? pwd : null
+        });
+        lastRevealPath = res.output_path;
+        btnReveal.style.display = 'inline-block';
+        barFill.style.width = '100%';
+        barFill.className = 'bar-fill done';
+        statusPct.textContent = '100%';
+        statusSpeed.textContent = `${res.speed_mb_s.toFixed(1)} МБ/с`;
+        setStatus(
+          `Готово: ${res.files_count} файлов → ${fmtSize(res.output_size)} (${res.ratio_percent.toFixed(2)}%, ${res.blocks_summary})`,
+          'ok'
+        );
+        await loadArchive(res.output_path, pwd ? pwd : null);
+      } catch (err) {
+        setStatus('Ошибка сжатия: ' + String(err), 'err');
+        barFill.className = 'bar-fill err';
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    btnPack.onclick = async () => {
+      if (queuedPaths.length === 0 || busy) return;
+      const first = queuedPaths[0];
+      const defaultName = (first.split(/[\\/]/).pop() || 'archive') + '.nsc';
+      const outPath = await save({
+        title: 'Сохранить архив NSComp',
+        defaultPath: defaultName,
+        filters: [{ name: 'NSComp Archive', extensions: ['nsc'] }]
+      });
+      if (!outPath) return;
+      const pwd = packPassword.value.trim();
+      await runPack(queuedPaths, outPath, pwd);
+    };
+
+    btnExtract.onclick = async () => {
+      if (!currentArchive || busy) return;
+      const dest = await open({ directory: true, multiple: false, title: 'Выберите папку для извлечения' });
+      if (typeof dest !== 'string') return;
+
+      setBusy(true);
+      btnReveal.style.display = 'none';
+      barFill.className = 'bar-fill';
+      barFill.style.width = '0%';
+      try {
+        const res = await invoke('extract_archive', {
+          archivePath: currentArchive.archive_path,
+          destDir: dest,
+          password: currentPassword
+        });
+        lastRevealPath = res.dest_dir;
+        btnReveal.style.display = 'inline-block';
+        barFill.style.width = '100%';
+        barFill.className = 'bar-fill done';
+        statusPct.textContent = '100%';
+        statusSpeed.textContent = `${res.speed_mb_s.toFixed(1)} МБ/с`;
+        setStatus(
+          `Извлечено: ${res.files_count} файлов (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с — CRC32 OK`,
+          'ok'
+        );
+      } catch (err) {
+        setStatus('Ошибка извлечения: ' + String(err), 'err');
+        barFill.className = 'bar-fill err';
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    btnReveal.onclick = () => {
+      if (lastRevealPath) invoke('open_in_explorer', { path: lastRevealPath });
+    };
+
+    listen('nscomp-progress', (ev) => {
+      const p = ev.payload;
+      const pct = Math.max(0, Math.min(100, p.percent || 0));
+      if (isCompactMode) {
+        cPct.textContent = `${Math.round(pct)}%`;
+        cBarFill.style.width = `${pct}%`;
+        if (p.speed_mb_s > 0) cSpeed.textContent = `${p.speed_mb_s.toFixed(1)} МБ/с`;
+        if (p.total_bytes > 0) {
+          cStatVal.textContent = `${fmtSize(p.done_bytes)} / ${fmtSize(p.total_bytes)}`;
+        } else if (p.stage) {
+          cStatVal.textContent = p.stage;
+        }
+        return;
+      }
+      setStatus(p.stage);
+      statusPct.textContent = `${pct.toFixed(1)}%`;
+      barFill.style.width = `${pct}%`;
+      if (p.speed_mb_s > 0) statusSpeed.textContent = `${p.speed_mb_s.toFixed(1)} МБ/с`;
+    });
+
+    listen('tauri://drag-enter', () => mainArea.classList.add('dragover'));
+    listen('tauri://drag-leave', () => mainArea.classList.remove('dragover'));
+    listen('tauri://drag-drop', (ev) => {
+      mainArea.classList.remove('dragover');
+      const paths = ev.payload && ev.payload.paths;
+      if (paths && paths.length > 0 && !busy && !isCompactMode) addPathsToQueue(paths);
+    });
+
+    invoke('get_startup_args').then((arg) => {
+      if (arg && arg.path) {
+        if (arg.mode === 'pack' && arg.output_path) {
+          runCompactPack(arg.path, arg.output_path);
+        } else if ((arg.mode === 'extract-here' || arg.mode === 'extract-folder') && arg.output_path) {
+          runCompactExtract(arg.path, arg.output_path, null);
+        } else if (arg.mode === 'queue') {
+          addPathsToQueue([arg.path], true);
+        } else if (arg.mode === 'open') {
+          addPathsToQueue([arg.path], false);
+        }
+      }
+    }).catch(() => {});
+
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,989 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NSComp (NS12) — Интерактивный визуализатор BWT-NS (DualProb + barrier + ewma_gap + last_after)</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel2: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --blue: #38bdf8;
+      --green: #4ade80;
+      --amber: #fbbf24;
+      --purple: #c084fc;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 16px 60px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, sans-serif;
+    }
+    .wrap { max-width: 1140px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    header {
+      background: linear-gradient(135deg, #0f172a, #1e1b4b);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 22px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    header h1 { margin: 0; font-size: 21px; color: #fff; }
+    header p { margin: 4px 0 0; font-size: 13px; color: #cbd5e1; }
+    .badge {
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: #1e3a8a;
+      color: #93c5fd;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .card-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--blue);
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    input[type="text"] {
+      flex: 1 1 280px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: #fff;
+      font-family: "Consolas", monospace;
+      font-size: 13.5px;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--blue); }
+    select, button {
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: #293548; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    button.primary:hover:not(:disabled) { background: #1d4ed8; }
+    button.green { background: #16a34a; border-color: #16a34a; color: #fff; }
+    label.chk {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+
+    /* Блок BWT + RLE */
+    .stage-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-family: "Consolas", monospace;
+      font-size: 12.5px;
+    }
+    .stage-pill {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      flex: 1 1 240px;
+    }
+    .stage-pill .lbl { color: var(--muted); font-size: 11px; font-family: "Segoe UI", sans-serif; margin-bottom: 3px; }
+    .stage-pill .val { color: #f8fafc; word-break: break-all; }
+
+    /* Объяснение текущего шага */
+    .explain {
+      background: #0f172a;
+      border-left: 4px solid var(--amber);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 13.5px;
+      color: #fef3c7;
+      line-height: 1.5;
+    }
+    .explain strong { color: var(--amber); }
+
+    /* Поле fixed[0..m] */
+    .cells {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .cell {
+      width: 44px;
+      padding: 4px 2px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      text-align: center;
+      font-family: "Consolas", monospace;
+      transition: transform 0.12s, border-color 0.12s;
+    }
+    .cell .idx { font-size: 10px; color: var(--muted); }
+    .cell .ch { font-size: 15px; font-weight: 700; color: #e2e8f0; height: 20px; line-height: 20px; }
+    .cell .ex { font-size: 10px; color: #60a5fa; height: 13px; }
+    .cell.cur { border-color: var(--amber); background: #451a03; transform: scale(1.08); box-shadow: 0 0 0 2px rgba(251,191,36,0.35); }
+    .cell.prefilled { border-color: #2563eb; background: #172554; }
+    .cell.done { border-color: #15803d; background: #052e16; }
+    .cell.target { border-color: var(--purple); background: #3b0764; box-shadow: 0 0 0 2px rgba(192,132,252,0.4); }
+
+    /* Две колонки: numbers и symbols */
+    .grid2 {
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 14px;
+    }
+    @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+
+    .num-list { display: flex; flex-wrap: wrap; gap: 6px; }
+    .num-item {
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid #1d4ed8;
+      background: #172554;
+      font-family: "Consolas", monospace;
+      font-size: 12.5px;
+      text-align: center;
+    }
+    .num-item small { display: block; font-size: 10px; color: #93c5fd; }
+    .num-item.skipped {
+      border-color: #475569;
+      background: #0f172a;
+      color: #64748b;
+      text-decoration: line-through;
+    }
+    .num-item.hit {
+      border-color: var(--green);
+      background: #14532d;
+      color: #fff;
+      font-weight: 700;
+    }
+
+    .sym-grid { display: flex; flex-wrap: wrap; gap: 7px; }
+    .sym-card {
+      padding: 6px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      font-family: "Consolas", monospace;
+      font-size: 12px;
+      min-width: 118px;
+    }
+    .sym-card.blocked {
+      opacity: 0.45;
+      border-style: dashed;
+      border-color: #7f1d1d;
+      background: #1c1012;
+    }
+    .sym-card.eligible {
+      border-color: #0284c7;
+      background: #0c233a;
+    }
+    .sym-card.chosen {
+      border-color: var(--green);
+      background: #14532d;
+      box-shadow: 0 0 0 2px rgba(74,222,128,0.35);
+    }
+    .sym-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
+    .sym-char { font-size: 14px; font-weight: 800; color: #fff; }
+    .sym-rank {
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #1e3a8a;
+      color: #bfdbfe;
+      font-weight: 700;
+    }
+    .sym-card.blocked .sym-rank { background: #7f1d1d; color: #fecaca; }
+    .sym-card.chosen .sym-rank { background: #16a34a; color: #fff; }
+    .sym-meta { font-size: 10.5px; color: #94a3b8; line-height: 1.35; }
+
+    /* Потоки токенов */
+    .tokens { display: flex; flex-wrap: wrap; gap: 4px; font-family: "Consolas", monospace; font-size: 11.5px; }
+    .tok { padding: 2px 6px; border-radius: 5px; font-weight: 600; }
+    .tok-run { background: #14532d; color: #86efac; }
+    .tok-num { background: #1e3a8a; color: #93c5fd; }
+    .tok-sym { background: #78350f; color: #fde68a; }
+    .tok-end { background: #4c1d95; color: #e9d5ff; }
+    .tok-rank { background: #0f766e; color: #99f6e4; }
+    .tok-zero { background: #064e3b; color: #6ee7b7; border: 1px dashed #34d399; }
+
+    .stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 13px;
+      color: #cbd5e1;
+    }
+    .stat-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+    }
+    .stat-box b { color: var(--blue); font-family: "Consolas", monospace; }
+    .size-banner {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 10px;
+    }
+    .size-card {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    .size-card.accent {
+      border-color: #16a34a;
+      background: linear-gradient(135deg, #052e16, #0f172a);
+    }
+    .size-card .s-lbl {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .size-card .s-val {
+      font-family: "Consolas", monospace;
+      font-size: 20px;
+      font-weight: 800;
+      color: #fff;
+    }
+    .size-card.accent .s-val { color: var(--green); }
+    .size-card .s-sub {
+      font-size: 11.5px;
+      color: #94a3b8;
+      margin-top: 2px;
+      font-family: "Consolas", monospace;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>NSComp (NS12) — Визуализатор алгоритма <code>BWT-NS</code></h1>
+      <p>Наглядный пошаговый разбор: <b>BWT</b> → <b>RLE</b> → <b>numbers (NUM_CAP=5, пропуск pos+1)</b> + <b>symbols (barrier + ewma_gap + last_after)</b> → <b>DualProb Range Coder</b></p>
+    </div>
+    <div class="badge">A. Ksenofontov · NS12</div>
+  </header>
+
+  <div class="card">
+    <div class="controls-row">
+      <input type="text" id="inputStr" value="abracadabra abracadabra" placeholder="Введите текст для визуализации..." />
+      <select id="presetSelect">
+        <option value="">Примеры...</option>
+        <option value="banana">banana</option>
+        <option value="abracadabra abracadabra">abracadabra ×2</option>
+        <option value="abababababababab">Чередование: abababab...</option>
+        <option value='{"id":1,"ok":true},{"id":2,"ok":true}'>JSON-фрагмент</option>
+        <option value="the cat sat on the mat and the rat">Текст: the cat sat...</option>
+        <option value='{"user":"alex","role":"admin","active":true},{"user":"ivan","role":"admin","active":true},{"user":"olga","role":"admin","active":true}'>Длинный JSON (140 Б)</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="chkBwt" checked /> Применить BWT</label>
+      <button class="primary" id="btnBuild">Запустить</button>
+    </div>
+    <div class="controls-row" style="margin-top: 10px;">
+      <button id="btnStart">⏮ Начало</button>
+      <button id="btnPrev">◀ Шаг назад</button>
+      <button class="green" id="btnPlay">▶ Старт</button>
+      <button id="btnNext">Шаг вперёд ▶</button>
+      <button id="btnEnd">Конец ⏭</button>
+      <label class="chk" style="margin-left:8px;">Скорость:
+        <input type="range" id="speedRange" min="150" max="1500" value="700" style="width:100px;" />
+      </label>
+      <span id="stepCounter" style="margin-left:auto; font-family:Consolas,monospace; color:#38bdf8; font-weight:700;">Шаг 0 / 0</span>
+    </div>
+  </div>
+
+  <!-- Сводка размеров: Исходный -> Конечный -->
+  <div class="size-banner" id="sizeBanner"></div>
+
+  <!-- BWT + RLE -->
+  <div class="card">
+    <div class="card-title"><span>1. Преобразование BWT и схлопывание серий (RLE)</span><span id="bwtMeta" style="color:#94a3b8;font-size:11.5px;"></span></div>
+    <div class="stage-strip">
+      <div class="stage-pill"><div class="lbl">Исходная строка</div><div class="val" id="origView"></div></div>
+      <div class="stage-pill"><div class="lbl">После BWT (одинаковые буквы склеились)</div><div class="val" id="bwtView"></div></div>
+      <div class="stage-pill"><div class="lbl">RLE: run_chars (соседи никогда не равны!)</div><div class="val" id="rleView"></div></div>
+    </div>
+  </div>
+
+  <!-- Объяснение текущего шага -->
+  <div class="explain" id="explainBox">Нажмите «Шаг вперёд» или «Старт», чтобы увидеть работу алгоритма.</div>
+
+  <!-- Поле fixed -->
+  <div class="card">
+    <div class="card-title">
+      <span>2. Поле ячеек <code>fixed[0..m]</code> (сверху номер, в центре буква, снизу <code>+extra</code>)</span>
+      <span style="font-size:11px; color:#94a3b8;">🟡 текущий pos · 🔵 предсказан заранее · 🟣 цель NUM(k) · 🟢 пройден</span>
+    </div>
+    <div class="cells" id="cellsArea"></div>
+  </div>
+
+  <!-- numbers и symbols -->
+  <div class="grid2">
+    <div class="card">
+      <div class="card-title"><span>3. Окно <code>numbers</code> (NUM_CAP = 5)</span><span style="font-size:11px;color:#94a3b8;"><code>pos+1</code> пропущен!</span></div>
+      <div class="num-list" id="numbersArea"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>4. Очередь <code>symbols</code> (отсечение <code>barrier</code> + рейтинг <code>Bar + ewma_gap</code>)</span>
+      </div>
+      <div class="sym-grid" id="symbolsArea"></div>
+    </div>
+  </div>
+
+  <!-- Потоки токенов и статистика -->
+  <div class="card">
+    <div class="card-title"><span>5. Выходные потоки токенов и сравнение с классическим MTF</span></div>
+    <div style="margin-bottom:8px;">
+      <div style="font-size:11.5px;color:#94a3b8;margin-bottom:4px;"><code>op_tokens</code> (RUNA, RUNB, SYM, END, NUM0..5):</div>
+      <div class="tokens" id="opTokensArea"></div>
+    </div>
+    <div style="margin-bottom:10px;">
+      <div style="font-size:11.5px;color:#94a3b8;margin-bottom:4px;"><code>sym_tokens</code> (ранги из eligible; при 1 кандидате — 0 бит!):</div>
+      <div class="tokens" id="symTokensArea"></div>
+    </div>
+    <div class="stats-row" id="statsArea"></div>
+  </div>
+</div>
+
+<script>
+  const NUM_CAP = 5;
+
+  // Точная модель DualProb из NS12 (считает реальную стоимость в битах и байтах Range Coder)
+  function makeDualProb(init12) {
+    const v = init12 << 4;
+    return { fast: v, slow: v };
+  }
+  function dpProb(dp) {
+    const p = (dp.fast + dp.slow) >>> 5;
+    return p < 1 ? 1 : (p > 4095 ? 4095 : p);
+  }
+  function dpUpdate(dp, bit) {
+    if (bit) {
+      dp.fast += (65535 - dp.fast) >>> 4;
+      dp.slow += (65535 - dp.slow) >>> 7;
+    } else {
+      dp.fast -= dp.fast >>> 4;
+      dp.slow -= dp.slow >>> 7;
+    }
+  }
+  function dpCostAndUpdate(dp, bit) {
+    const p = dpProb(dp) / 4096.0;
+    const bits = -Math.log2(bit ? p : (1.0 - p));
+    dpUpdate(dp, bit);
+    return bits;
+  }
+  function symLenCtx(el) {
+    if (el <= 2) return 0;
+    if (el <= 4) return 1;
+    if (el <= 8) return 2;
+    if (el <= 16) return 3;
+    if (el <= 32) return 4;
+    return 5;
+  }
+  function gapBucket(g) {
+    if (g <= 3) return 0;
+    if (g <= 7) return 1;
+    if (g <= 15) return 2;
+    if (g <= 31) return 3;
+    if (g <= 63) return 4;
+    return 5;
+  }
+  function runBucket(r) {
+    if (r <= 4) return 0;
+    if (r <= 16) return 1;
+    if (r <= 48) return 2;
+    return 3;
+  }
+  function rankOctave(rem) {
+    return Math.floor(Math.log2(rem + 2)) - 1;
+  }
+
+  function makeModel() {
+    const arr = (n, init) => Array.from({ length: n }, () => makeDualProb(init));
+    return {
+      rank0: arr(24, 2048),
+      rank1: arr(6, 1536),
+      rank2: arr(6, 1280),
+      rank3: arr(6, 1024),
+      rankOct: arr(7, 2048),
+      rankMsb: arr(7, 2048),
+      hasRun: arr(16, 1024),
+      runDigit: arr(16, 2048),
+      runCont: arr(16, 1024),
+      isNum: arr(48, 2048),
+      numIdx: arr(30, 1536),
+      isEnd: arr(2, 32),
+      r0Hist: 0
+    };
+  }
+
+  function encodeRankBits(model, rank, elLen) {
+    let bits = 0;
+    const elB = symLenCtx(elLen);
+    const isR0 = rank === 0;
+    bits += dpCostAndUpdate(model.rank0[elB * 4 + model.r0Hist], isR0);
+    model.r0Hist = ((model.r0Hist << 1) | (isR0 ? 1 : 0)) & 3;
+    if (isR0 || elLen === 2) return bits;
+    const isR1 = rank === 1;
+    bits += dpCostAndUpdate(model.rank1[elB], isR1);
+    if (isR1 || elLen === 3) return bits;
+    const isR2 = rank === 2;
+    bits += dpCostAndUpdate(model.rank2[elB], isR2);
+    if (isR2 || elLen === 4) return bits;
+    const isR3 = rank === 3;
+    bits += dpCostAndUpdate(model.rank3[elB], isR3);
+    if (isR3 || elLen === 5) return bits;
+    const rem = rank - 4;
+    const maxRem = elLen - 5;
+    const oct = rankOctave(rem);
+    const maxOct = rankOctave(maxRem);
+    for (let o = 0; o < maxOct; o++) {
+      const eq = oct === o;
+      bits += dpCostAndUpdate(model.rankOct[o], eq);
+      if (eq) break;
+    }
+    const base = (2 << oct) - 2;
+    const b = oct + 1;
+    const half = 1 << (b - 1);
+    const off = rem - base;
+    const maxOff = Math.min(maxRem - base, (1 << b) - 1);
+    if (maxOff >= half) {
+      bits += dpCostAndUpdate(model.rankMsb[oct], off >= half);
+      if (b > 1) bits += (b - 1);
+    } else if (b > 1) {
+      bits += (b - 1);
+    }
+    return bits;
+  }
+
+  function shannonBits(str) {
+    const cnt = {};
+    for (const c of str) cnt[c] = (cnt[c] || 0) + 1;
+    const n = str.length;
+    let h = 0;
+    for (const k in cnt) {
+      const p = cnt[k] / n;
+      h -= cnt[k] * Math.log2(p);
+    }
+    return h;
+  }
+
+  function fmtChar(c) {
+    if (c === ' ') return '␣';
+    if (c === '\n') return '↵';
+    if (c === '\t') return '⇥';
+    return c;
+  }
+
+  function bwtTransform(str) {
+    const n = str.length;
+    if (n <= 1) return { bwt: str, primary: 0 };
+    const s = str + '\0';
+    const rot = [];
+    for (let i = 0; i <= n; i++) rot.push(i);
+    rot.sort((a, b) => {
+      for (let k = 0; k <= n; k++) {
+        const ca = s.charCodeAt((a + k) % (n + 1));
+        const cb = s.charCodeAt((b + k) % (n + 1));
+        if (ca !== cb) return ca - cb;
+      }
+      return 0;
+    });
+    let out = '';
+    let primary = 0;
+    for (let i = 0; i <= n; i++) {
+      const p = rot[i];
+      if (p === 0) primary = i;
+      else out += str[p - 1];
+    }
+    return { bwt: out, primary };
+  }
+
+  function computeMtfZeroCount(str) {
+    const alpha = Array.from(new Set(str.split(''))).sort();
+    const mtf = [...alpha];
+    let zeros = 0, sumIdx = 0;
+    for (const ch of str) {
+      const idx = mtf.indexOf(ch);
+      if (idx === 0) zeros++;
+      sumIdx += idx;
+      if (idx > 0) {
+        mtf.splice(idx, 1);
+        mtf.unshift(ch);
+      }
+    }
+    return { zeros, sumIdx };
+  }
+
+  function pushRunAB(extra) {
+    const res = [];
+    let e = extra;
+    while (e > 0) {
+      if (e % 2 === 1) { res.push('RUNA'); e = (e - 1) / 2; }
+      else { res.push('RUNB'); e = (e - 2) / 2; }
+    }
+    return res;
+  }
+
+  function buildSimulation(rawStr, useBwt) {
+    const { bwt, primary } = useBwt ? bwtTransform(rawStr) : { bwt: rawStr, primary: 0 };
+    const runChars = [];
+    const runExtra = [];
+    let i = 0;
+    while (i < bwt.length) {
+      const ch = bwt[i];
+      let j = i + 1;
+      while (j < bwt.length && bwt[j] === ch) j++;
+      runChars.push(ch);
+      runExtra.push(j - i - 1);
+      i = j;
+    }
+
+    const m = runChars.length;
+    const nextOcc = new Array(m).fill(-1);
+    const lastSeen = {};
+    for (let p = m - 1; p >= 0; p--) {
+      const ch = runChars[p];
+      nextOcc[p] = lastSeen[ch] !== undefined ? lastSeen[ch] : -1;
+      lastSeen[ch] = p;
+    }
+
+    const unique = Array.from(new Set(runChars)).sort();
+    const symbols = unique.map(c => ({ ch: c, barrier: -1 }));
+    const fixed = new Array(m).fill(null);
+    const numbers = [];
+    let freePtr = 0;
+    const prevPos = {};
+    const ewmaGap = {};
+    const ewmaRun = {};
+    const lastAfter = {};
+    unique.forEach(c => { prevPos[c] = -1; ewmaGap[c] = 64; ewmaRun[c] = 0; lastAfter[c] = [null, null]; });
+
+    const model = makeModel();
+    let totalBits = 0;
+    let prevCh = null;
+    let prevHadRun = false;
+    let prevWasNum = false;
+
+    const opTokens = [];
+    const symTokens = [];
+    const snapshots = [];
+
+    for (let pos = 0; pos < m; pos++) {
+      const ch = runChars[pos];
+      const nextPos = nextOcc[pos];
+      let stepBits = 0;
+
+      while (numbers.length <= NUM_CAP + 1 && freePtr < m) {
+        numbers.push(freePtr++);
+      }
+
+      const fromSym = fixed[pos] === null;
+      let chosenInfo = null;
+      let eligibleCards = [];
+
+      if (fromSym) {
+        numbers.shift(); // remove pos
+        const la = prevCh !== null ? lastAfter[prevCh] : [null, null];
+        const allCards = [];
+        let elOrder = 0;
+        for (let k = symbols.length - 1; k >= 0; k--) {
+          const s = symbols[k];
+          const blocked = s.barrier >= pos;
+          let sc = s.barrier < 0 ? 1e9 : (pos - s.barrier) + ewmaGap[s.ch];
+          if (s.barrier >= 0 && pos > 0) {
+            if (s.ch === la[0]) sc = Math.floor(sc / 4);
+            else if (s.ch === la[1]) sc = Math.floor((sc * 2) / 3);
+          }
+          allCards.push({
+            symIdx: k,
+            ch: s.ch,
+            barrier: s.barrier,
+            ewma: ewmaGap[s.ch],
+            blocked,
+            score: sc,
+            lifoOrder: blocked ? 9999 : elOrder++
+          });
+        }
+        const elig = allCards.filter(x => !x.blocked);
+        elig.sort((a, b) => a.score !== b.score ? a.score - b.score : a.lifoOrder - b.lifoOrder);
+        elig.forEach((item, r) => item.rank = r);
+        const winner = elig.find(x => x.ch === ch);
+        eligibleCards = allCards;
+
+        if (elig.length === 1) {
+          symTokens.push({ text: '0 бит', zero: true });
+          chosenInfo = { rank: 0, elLen: 1, zeroBit: true, score: winner.score, ewma: winner.ewma };
+        } else {
+          stepBits += encodeRankBits(model, winner.rank, elig.length);
+          symTokens.push({ text: `r=${winner.rank}/${elig.length}`, zero: false });
+          chosenInfo = { rank: winner.rank, elLen: elig.length, zeroBit: false, score: winner.score, ewma: winner.ewma };
+        }
+
+        symbols.splice(winner.symIdx, 1);
+        fixed[pos] = ch;
+        while (numbers.length <= NUM_CAP + 1 && freePtr < m) {
+          numbers.push(freePtr++);
+        }
+      } else {
+        for (let k = symbols.length - 1; k >= 0; k--) {
+          const s = symbols[k];
+          eligibleCards.push({
+            symIdx: k, ch: s.ch, barrier: s.barrier, ewma: ewmaGap[s.ch],
+            blocked: s.barrier >= pos, score: s.barrier < 0 ? 1e9 : (pos - s.barrier) + ewmaGap[s.ch],
+            rank: null
+          });
+        }
+      }
+
+      if (pos > 0 && prevCh !== null) {
+        const la = lastAfter[prevCh];
+        if (la[0] !== ch) { la[1] = la[0]; la[0] = ch; }
+      }
+      prevCh = ch;
+
+      if (prevPos[ch] >= 0) {
+        const g = pos - prevPos[ch];
+        ewmaGap[ch] = Math.floor((ewmaGap[ch] * 3 + g) / 4);
+      }
+      prevPos[ch] = pos;
+
+      // RLE extra + DualProb bits
+      const rawExtra = runExtra[pos];
+      const hadRun = rawExtra > 0;
+      const runCtx = (fromSym ? 8 : 0) + runBucket(ewmaRun[ch]) * 2 + (prevHadRun ? 1 : 0);
+      stepBits += dpCostAndUpdate(model.hasRun[runCtx], hadRun);
+      const runToks = pushRunAB(rawExtra);
+      if (hadRun) {
+        let ex = rawExtra, depth = 0;
+        while (true) {
+          let dBit;
+          if (ex % 2 === 1) { ex = (ex - 1) / 2; dBit = false; }
+          else { ex = (ex - 2) / 2; dBit = true; }
+          const dIdx = Math.min(depth, 15);
+          stepBits += dpCostAndUpdate(model.runDigit[dIdx], dBit);
+          const cont = ex > 0;
+          stepBits += dpCostAndUpdate(model.runCont[dIdx], cont);
+          if (!cont) break;
+          depth++;
+        }
+        for (const rt of runToks) opTokens.push({ text: rt, cls: 'tok-run' });
+      }
+      ewmaRun[ch] = Math.floor((ewmaRun[ch] * 3 + Math.min(rawExtra, 64) * 16) / 4);
+      prevHadRun = hadRun;
+
+      // Отображение окна numbers до удаления target
+      const numView = [];
+      let vIdx = 0;
+      let hitRaw = -1;
+      let hitValid = -1;
+      for (let ri = 0; ri < numbers.length; ri++) {
+        const slot = numbers[ri];
+        if (slot === pos + 1) {
+          numView.push({ slot, skipped: true, vIdx: null, hit: false });
+          continue;
+        }
+        if (vIdx > NUM_CAP) break;
+        const isHit = (slot === nextPos);
+        if (isHit) { hitRaw = ri; hitValid = vIdx; }
+        numView.push({ slot, skipped: false, vIdx, hit: isHit });
+        vIdx++;
+      }
+
+      const availSlots = vIdx;
+      const gB = gapBucket(ewmaGap[ch]);
+      const numCtx = (((fromSym ? 1 : 0) * 2 + (hadRun ? 1 : 0)) * 2 + (prevWasNum ? 1 : 0)) * 6 + gB;
+
+      let actionText = '';
+      let targetCell = -1;
+      if (availSlots > 0) {
+        const isNum = hitRaw >= 0;
+        stepBits += dpCostAndUpdate(model.isNum[numCtx], isNum);
+        if (isNum) {
+          for (let k = 0; k < availSlots - 1; k++) {
+            const eq = hitValid === k;
+            stepBits += dpCostAndUpdate(model.numIdx[k * 6 + gB], eq);
+            if (eq) break;
+          }
+          numbers.splice(hitRaw, 1);
+          fixed[nextPos] = ch;
+          targetCell = nextPos;
+          opTokens.push({ text: `NUM(${hitValid})`, cls: 'tok-num' });
+          actionText = `Следующая <b>${fmtChar(ch)}</b> в ячейке <code>${nextPos}</code> — попала в ближний прицел под номером <code>NUM(${hitValid})</code>! Заранее заполняем <code>fixed[${nextPos}] = ${fmtChar(ch)}</code>.`;
+          prevWasNum = true;
+        } else {
+          const isEnd = nextPos === -1;
+          stepBits += dpCostAndUpdate(model.isEnd[fromSym ? 1 : 0], isEnd);
+          if (isEnd) {
+            opTokens.push({ text: 'END', cls: 'tok-end' });
+            actionText = `Буква <b>${fmtChar(ch)}</b> больше не встретится → пишем <code>END</code>.`;
+          } else {
+            let barrier = pos;
+            let vv = 0;
+            for (const slot of numbers) {
+              if (slot === pos + 1) continue;
+              if (vv > NUM_CAP) break;
+              barrier = slot;
+              vv++;
+            }
+            symbols.push({ ch, barrier });
+            opTokens.push({ text: 'SYM', cls: 'tok-sym' });
+            actionText = `Следующая <b>${fmtChar(ch)}</b> далеко (ячейка <code>${nextPos}</code>) → пишем <code>SYM</code> и отправляем в <code>symbols</code> с барьером <code>barrier = ${barrier}</code>.`;
+          }
+          prevWasNum = false;
+        }
+      } else {
+        opTokens.push({ text: 'END', cls: 'tok-end' });
+        actionText = `Свободных слотов больше нет → <code>END</code> (<b>0 бит!</b>).`;
+        prevWasNum = false;
+      }
+
+      totalBits += stepBits;
+
+      let resolveText = '';
+      if (!fromSym) {
+        resolveText = `Ячейка <code>${pos}</code> уже была заполнена заранее (<b>${fmtChar(ch)}</b>) → <b>0 бит!</b>`;
+      } else if (chosenInfo.zeroBit) {
+        resolveText = `Ячейка <code>${pos}</code> пустая, но в <code>eligible</code> ровно 1 кандидат (<b>${fmtChar(ch)}</b>) → <b>0 бит!</b>`;
+      } else {
+        resolveText = `Ячейка <code>${pos}</code> пустая → выбрали <b>${fmtChar(ch)}</b> из ${chosenInfo.elLen} кандидатов (ранг <b>${chosenInfo.rank}</b>, <code>ewma_gap=${chosenInfo.ewma}</code>).`;
+      }
+      if (rawExtra > 0) {
+        resolveText += ` Длина серии +${rawExtra} → <code>${runToks.join(', ')}</code>.`;
+      }
+      resolveText += ` <span style="color:#4ade80;font-family:Consolas,monospace;">(+${stepBits.toFixed(2)} бит)</span>`;
+
+      snapshots.push({
+        pos, ch, targetCell,
+        stepBits, cumBits: totalBits,
+        fixed: [...fixed],
+        numView,
+        eligibleCards,
+        opTokens: [...opTokens],
+        symTokens: [...symTokens],
+        explain: resolveText + ' ' + actionText
+      });
+    }
+
+    const origBytes = new TextEncoder().encode(rawStr).length;
+    const finalBits = totalBits;
+    const finalBytes = Math.ceil(finalBits / 8);
+    const shannon = shannonBits(rawStr);
+
+    return {
+      rawStr, origBytes, finalBits, finalBytes, shannon,
+      bwt, primary, useBwt,
+      runChars, runExtra, snapshots,
+      mtf: computeMtfZeroCount(bwt)
+    };
+  }
+
+  let sim = null;
+  let curStep = 0;
+  let timer = null;
+
+  function renderStep() {
+    if (!sim || sim.snapshots.length === 0) return;
+    const snap = sim.snapshots[curStep];
+    document.getElementById('stepCounter').textContent = `Шаг ${curStep + 1} / ${sim.snapshots.length}`;
+    document.getElementById('explainBox').innerHTML = snap.explain;
+
+    // Cells
+    const cellsArea = document.getElementById('cellsArea');
+    cellsArea.innerHTML = '';
+    for (let i = 0; i < sim.runChars.length; i++) {
+      const div = document.createElement('div');
+      let cls = 'cell';
+      if (i === snap.pos) cls += ' cur';
+      else if (i === snap.targetCell) cls += ' target';
+      else if (i < snap.pos) cls += ' done';
+      else if (snap.fixed[i] !== null) cls += ' prefilled';
+      div.className = cls;
+      div.innerHTML = `
+        <div class="idx">${i}</div>
+        <div class="ch">${snap.fixed[i] !== null ? fmtChar(snap.fixed[i]) : '·'}</div>
+        <div class="ex">${sim.runExtra[i] > 0 ? '+' + sim.runExtra[i] : ''}</div>
+      `;
+      cellsArea.appendChild(div);
+    }
+
+    // Numbers
+    const numArea = document.getElementById('numbersArea');
+    numArea.innerHTML = '';
+    if (snap.numView.length === 0) {
+      numArea.innerHTML = '<span style="color:#64748b;font-size:12.5px;">Окно пустое</span>';
+    } else {
+      for (const n of snap.numView) {
+        const d = document.createElement('div');
+        d.className = 'num-item' + (n.skipped ? ' skipped' : '') + (n.hit ? ' hit' : '');
+        d.innerHTML = n.skipped
+          ? `яч. ${n.slot}<small>pos+1 (пропуск)</small>`
+          : `яч. ${n.slot}<small>NUM(${n.vIdx})</small>`;
+        numArea.appendChild(d);
+      }
+    }
+
+    // Symbols
+    const symArea = document.getElementById('symbolsArea');
+    symArea.innerHTML = '';
+    if (snap.eligibleCards.length === 0) {
+      symArea.innerHTML = '<span style="color:#64748b;font-size:12.5px;">Очередь symbols пуста</span>';
+    } else {
+      // Сначала eligible по рангу, потом blocked
+      const sorted = [...snap.eligibleCards].sort((a, b) => {
+        if (a.blocked !== b.blocked) return a.blocked ? 1 : -1;
+        return (a.rank ?? 999) - (b.rank ?? 999);
+      });
+      for (const c of sorted) {
+        const isChosen = (!c.blocked && c.ch === snap.ch && c.rank !== null);
+        const d = document.createElement('div');
+        d.className = 'sym-card ' + (c.blocked ? 'blocked' : isChosen ? 'chosen' : 'eligible');
+        const badge = c.blocked ? '🔒 barrier' : (c.rank !== null ? `rank #${c.rank}` : 'доступен');
+        const scoreTxt = c.barrier < 0 ? 'старт' : c.score;
+        d.innerHTML = `
+          <div class="sym-top"><span class="sym-char">${fmtChar(c.ch)}</span><span class="sym-rank">${badge}</span></div>
+          <div class="sym-meta">bar: ${c.barrier} · gap: ${c.ewma}<br>score: ${scoreTxt}</div>
+        `;
+        symArea.appendChild(d);
+      }
+    }
+
+    // Tokens
+    const opArea = document.getElementById('opTokensArea');
+    opArea.innerHTML = snap.opTokens.map(t => `<span class="tok ${t.cls}">${t.text}</span>`).join('');
+    const symTokArea = document.getElementById('symTokensArea');
+    symTokArea.innerHTML = snap.symTokens.map(t => `<span class="tok ${t.zero ? 'tok-zero' : 'tok-rank'}">${t.text}</span>`).join('');
+
+    // Size banner (Исходный -> Конечный)
+    const ratio = sim.origBytes > 0 ? (sim.finalBytes / sim.origBytes * 100) : 0;
+    const saved = 100 - ratio;
+    const bpb = sim.origBytes > 0 ? (sim.finalBits / sim.origBytes) : 0;
+    const curBytes = (snap.cumBits / 8).toFixed(1);
+    document.getElementById('sizeBanner').innerHTML = `
+      <div class="size-card">
+        <div class="s-lbl">Исходный размер</div>
+        <div class="s-val">${sim.origBytes} Б</div>
+        <div class="s-sub">${sim.rawStr.length} симв. · ${sim.origBytes * 8} бит</div>
+      </div>
+      <div class="size-card accent">
+        <div class="s-lbl">Конечный размер (NS12)</div>
+        <div class="s-val">${sim.finalBytes} Б <span style="font-size:13px;font-weight:600;">(${ratio.toFixed(1)}%)</span></div>
+        <div class="s-sub">${sim.finalBits.toFixed(1)} бит · ${bpb.toFixed(2)} бит/байт · ${saved >= 0 ? '−' + saved.toFixed(1) + '%' : '+' + (-saved).toFixed(1) + '%'}</div>
+      </div>
+      <div class="size-card">
+        <div class="s-lbl">Накоплено к шагу ${curStep + 1}</div>
+        <div class="s-val">${curBytes} Б</div>
+        <div class="s-sub">${snap.cumBits.toFixed(1)} бит (+${snap.stepBits.toFixed(2)} на этом шаге)</div>
+      </div>
+      <div class="size-card">
+        <div class="s-lbl">Энтропия Шеннона (Order-0)</div>
+        <div class="s-val">${Math.ceil(sim.shannon / 8)} Б</div>
+        <div class="s-sub">${sim.shannon.toFixed(1)} бит (${(sim.shannon / Math.max(1, sim.origBytes)).toFixed(2)} бит/байт)</div>
+      </div>
+    `;
+
+    // Stats
+    const num0Cnt = snap.opTokens.filter(t => t.text === 'NUM(0)').length;
+    const zeroBitCnt = snap.symTokens.filter(t => t.zero).length;
+    document.getElementById('statsArea').innerHTML = `
+      <div class="stat-box">Исходный размер: <b>${sim.origBytes} Б</b> → Конечный (поток NS12): <b>${sim.finalBytes} Б</b> (${bpb.toFixed(2)} бит/байт)</div>
+      <div class="stat-box">Серий RLE: <b>${sim.runChars.length}</b></div>
+      <div class="stat-box">Токенов op: <b>${snap.opTokens.length}</b> (NUM(0): <b>${num0Cnt}</b>)</div>
+      <div class="stat-box">Токенов sym: <b>${snap.symTokens.length - zeroBitCnt}</b> (0-бит пропусков: <b>${zeroBitCnt}</b>)</div>
+      <div class="stat-box">Для сравнения MTF: <b>${sim.mtf.zeros}</b> нулей, сумма индексов <b>${sim.mtf.sumIdx}</b></div>
+    `;
+  }
+
+  function rebuild() {
+    stopPlay();
+    const raw = document.getElementById('inputStr').value || 'banana';
+    const useBwt = document.getElementById('chkBwt').checked;
+    sim = buildSimulation(raw.slice(0, 200), useBwt);
+    curStep = 0;
+
+    document.getElementById('origView').textContent = sim.rawStr.split('').map(fmtChar).join('');
+    document.getElementById('bwtView').textContent = sim.bwt.split('').map(fmtChar).join('');
+    document.getElementById('bwtMeta').textContent = useBwt ? `primary = ${sim.primary}` : 'BWT выключен';
+    document.getElementById('rleView').textContent = sim.runChars.map((c, idx) =>
+      sim.runExtra[idx] > 0 ? `${fmtChar(c)}×${sim.runExtra[idx] + 1}` : fmtChar(c)
+    ).join(' ');
+
+    renderStep();
+  }
+
+  function stopPlay() {
+    if (timer) { clearInterval(timer); timer = null; }
+    document.getElementById('btnPlay').textContent = '▶ Старт';
+  }
+
+  document.getElementById('btnBuild').onclick = rebuild;
+  document.getElementById('chkBwt').onchange = rebuild;
+  document.getElementById('presetSelect').onchange = (e) => {
+    if (e.target.value) {
+      document.getElementById('inputStr').value = e.target.value;
+      rebuild();
+    }
+  };
+  document.getElementById('btnStart').onclick = () => { stopPlay(); curStep = 0; renderStep(); };
+  document.getElementById('btnEnd').onclick = () => { stopPlay(); curStep = sim.snapshots.length - 1; renderStep(); };
+  document.getElementById('btnPrev').onclick = () => { stopPlay(); if (curStep > 0) { curStep--; renderStep(); } };
+  document.getElementById('btnNext').onclick = () => { stopPlay(); if (curStep < sim.snapshots.length - 1) { curStep++; renderStep(); } };
+  document.getElementById('btnPlay').onclick = () => {
+    if (timer) { stopPlay(); return; }
+    if (curStep >= sim.snapshots.length - 1) curStep = 0;
+    document.getElementById('btnPlay').textContent = '⏸ Пауза';
+    const delay = 1650 - Number(document.getElementById('speedRange').value);
+    timer = setInterval(() => {
+      if (curStep < sim.snapshots.length - 1) {
+        curStep++;
+        renderStep();
+      } else {
+        stopPlay();
+      }
+    }, delay);
+  };
+
+  rebuild();
+</script>
+</body>
+</html>

@@ -1,0 +1,236 @@
+// Архиватор nscomp (формат NS12 + потоковый многофайловый зашифрованный контейнер NSCA)
+use nscomp::archive;
+use nscomp::codec::{self, BlockStats, CompressMode};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn format_blocks(st: BlockStats) -> String {
+    let mut parts = Vec::new();
+    if st.bwt_ns > 0 { parts.push(format!("NS:{}", st.bwt_ns)); }
+    if st.lz > 0 { parts.push(format!("LZ:{}", st.lz)); }
+    if st.lzp > 0 { parts.push(format!("LZP:{}", st.lzp)); }
+    if st.raw > 0 { parts.push(format!("RAW:{}", st.raw)); }
+    if st.precomp > 0 { parts.push(format!("PRE:{}", st.precomp)); }
+    if parts.is_empty() { "-".into() } else { parts.join(", ") }
+}
+
+fn print_usage() {
+    println!("NSComp v0.16 (формат NS12 / BWT-NS + LZ-DualProb + Preflate + LRM)");
+    println!();
+    println!("Многофайловые архивы (папки, CRC32, пароль на просмотр и распаковку):");
+    println!("  nscomp a  <out.nsc> <file_or_dir...> [-b MB] [-p PASS]  Создать solid-архив");
+    println!("  nscomp l  <archive> [-p PASS]                           Показать содержимое (.nsc/.zip/.7z/.tar.gz)");
+    println!("  nscomp x  <archive> <dest_dir> [-p PASS]                Извлечь архив (.nsc/.zip/.7z/.tar.gz)");
+    println!();
+    println!("Одиночный файл (сырой поток NS12, обратная совместимость с NS11):");
+    println!("  nscomp c  <in> <out.nsc> [-b MB]   Сжать (Auto: BWT-NS / LZP-4 / RAW)");
+    println!("  nscomp cn <in> <out.nsc> [-b MB]   Сжать (Максимум: BWT-NS без отсева)");
+    println!("  nscomp cf <in> <out.nsc> [-b MB]   Сжать (Быстрый LZP-4)");
+    println!("  nscomp d  <in.nsc> <out>           Распаковать одиночный файл");
+    println!("  nscomp t  <in> [-b MB]             Тест сжатия и 100% проверки");
+    println!("  -b MB                              Размер блока 1..32 МБ (по умолчанию 4)");
+    println!("  -p PASS                            Пароль (шифрует имена файлов и данные)");
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        print_usage();
+        return;
+    }
+
+    let mut block_mb = 4usize;
+    let mut password: Option<String> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "-b" && i + 1 < args.len() {
+            block_mb = args[i + 1].parse::<usize>().unwrap_or(4).clamp(1, 32);
+            i += 2;
+        } else if args[i] == "-p" && i + 1 < args.len() {
+            password = Some(args[i + 1].clone());
+            i += 2;
+        } else {
+            positional.push(&args[i]);
+            i += 1;
+        }
+    }
+
+    if positional.len() < 2 {
+        print_usage();
+        return;
+    }
+
+    let cmd = positional[0];
+    let block_size = block_mb * 1_048_576;
+
+    match cmd {
+        "a" => {
+            if positional.len() < 3 {
+                print_usage();
+                return;
+            }
+            let out_path = Path::new(positional[1]);
+            let inputs: Vec<PathBuf> = positional[2..].iter().map(PathBuf::from).collect();
+            let t0 = Instant::now();
+            match archive::create_nsc_archive(
+                &inputs,
+                out_path,
+                CompressMode::Auto,
+                block_size,
+                password.as_deref(),
+                |_, _, _, _| {},
+            ) {
+                Ok(s) => {
+                    let dt = t0.elapsed().as_secs_f64();
+                    let ratio = if s.total_input_bytes == 0 {
+                        0.0
+                    } else {
+                        s.archive_bytes as f64 / s.total_input_bytes as f64 * 100.0
+                    };
+                    println!(
+                        "Архив создан: {} | файлов: {}, папок: {} | {} -> {} байт ({:.2}%) | {:.1} мс | блоки: [{}]{}",
+                        out_path.display(),
+                        s.files_count,
+                        s.dirs_count,
+                        s.total_input_bytes,
+                        s.archive_bytes,
+                        ratio,
+                        dt * 1000.0,
+                        format_blocks(s.stats),
+                        if s.encrypted { " | ЗАШИФРОВАН" } else { "" }
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Ошибка: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "l" => {
+            let arc = Path::new(positional[1]);
+            match archive::list_any_archive(arc, password.as_deref()) {
+                Ok(info) => {
+                    println!(
+                        "Архив: {} | Формат: {} | Размер: {} байт | Распакован: {} байт{}",
+                        arc.display(),
+                        info.format,
+                        info.archive_size,
+                        info.total_uncompressed,
+                        if info.encrypted { " | [ЗАШИФРОВАН]" } else { "" }
+                    );
+                    println!("{:>12}  {:>8}  {}", "Размер", "CRC32", "Путь");
+                    println!("{}", "-".repeat(60));
+                    for e in &info.entries {
+                        if e.is_dir {
+                            println!("{:>12}  {:>8}  {}/", "<DIR>", "-", e.path);
+                        } else {
+                            println!("{:>12}  {:08X}  {}", e.size, e.crc32, e.path);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Ошибка: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "x" => {
+            if positional.len() < 3 {
+                print_usage();
+                return;
+            }
+            let arc = Path::new(positional[1]);
+            let dest = Path::new(positional[2]);
+            let t0 = Instant::now();
+            match archive::extract_any_archive(arc, dest, password.as_deref(), |_, _, _, _| {}) {
+                Ok((files, bytes)) => {
+                    let dt = t0.elapsed().as_secs_f64();
+                    println!(
+                        "Извлечено: {} файлов ({} байт) в {} за {:.1} мс",
+                        files,
+                        bytes,
+                        dest.display(),
+                        dt * 1000.0
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Ошибка: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "c" | "cn" | "cf" => {
+            if positional.len() < 3 {
+                print_usage();
+                return;
+            }
+            let mode = match cmd {
+                "cn" => CompressMode::BwtNs,
+                "cf" => CompressMode::Lzp,
+                _ => CompressMode::Auto,
+            };
+            let data = fs::read(positional[1]).expect("Не удалось прочитать входной файл");
+            let t0 = Instant::now();
+            let (comp, stats) =
+                codec::compress_bytes_with_progress(&data, mode, block_size, |_, _, _, _| {});
+            let dt = t0.elapsed().as_secs_f64();
+            fs::write(positional[2], &comp).expect("Не удалось записать архив");
+
+            let ratio = if data.is_empty() { 0.0 } else { comp.len() as f64 / data.len() as f64 * 100.0 };
+            let bpb = if data.is_empty() { 0.0 } else { comp.len() as f64 * 8.0 / data.len() as f64 };
+            let speed = (data.len() as f64 / 1_048_576.0) / dt.max(0.0001);
+            println!(
+                "Сжато [{}]: {} -> {} байт ({:.2}%, {:.3} бит/байт) за {:.1} мс ({:.1} МБ/с) [блоки: {}]",
+                cmd, data.len(), comp.len(), ratio, bpb, dt * 1000.0, speed, format_blocks(stats)
+            );
+        }
+        "d" => {
+            if positional.len() < 3 {
+                print_usage();
+                return;
+            }
+            let data = fs::read(positional[1]).expect("Не удалось прочитать архив");
+            let t0 = Instant::now();
+            let dec = codec::decompress_bytes_with_progress(&data, |_, _, _, _| {})
+                .expect("Ошибка распаковки");
+            let dt = t0.elapsed().as_secs_f64();
+            fs::write(positional[2], &dec).expect("Не удалось записать выходной файл");
+            let speed = (dec.len() as f64 / 1_048_576.0) / dt.max(0.0001);
+            println!(
+                "Распаковано: {} -> {} байт за {:.1} мс ({:.1} МБ/с)",
+                data.len(), dec.len(), dt * 1000.0, speed
+            );
+        }
+        "t" | "tn" | "tf" => {
+            let mode = match cmd {
+                "tn" => CompressMode::BwtNs,
+                "tf" => CompressMode::Lzp,
+                _ => CompressMode::Auto,
+            };
+            let data = fs::read(positional[1]).expect("Не удалось прочитать файл");
+            let t0 = Instant::now();
+            let (comp, stats) =
+                codec::compress_bytes_with_progress(&data, mode, block_size, |_, _, _, _| {});
+            let dt_c = t0.elapsed().as_secs_f64();
+
+            let t1 = Instant::now();
+            let dec = codec::decompress_bytes_with_progress(&comp, |_, _, _, _| {})
+                .expect("Ошибка распаковки");
+            let dt_d = t1.elapsed().as_secs_f64();
+
+            let ok = dec == data;
+            let ratio = if data.is_empty() { 0.0 } else { comp.len() as f64 / data.len() as f64 * 100.0 };
+            let bpb = if data.is_empty() { 0.0 } else { comp.len() as f64 * 8.0 / data.len() as f64 };
+            println!(
+                "[{}] {}: {} -> {} байт ({:.2}%, {:.3} бит/байт) | сж: {:.1} мс, расп: {:.1} мс | блоки: [{}] | {}",
+                cmd, positional[1], data.len(), comp.len(), ratio, bpb, dt_c * 1000.0, dt_d * 1000.0,
+                format_blocks(stats), if ok { "OK (100%)" } else { "MISMATCH!" }
+            );
+            if !ok { std::process::exit(1); }
+        }
+        _ => print_usage(),
+    }
+}

@@ -1,0 +1,10 @@
+/target/
+/gui/src-tauri/target/
+/dist/
+*.exe
+*.pdb
+*.nsc
+*.rar
+*.7z
+*.zip
+Cargo.lock

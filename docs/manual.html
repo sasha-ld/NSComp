@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NSComp (NS12) — Полный технический и пошаговый мануал</title>
+  <style>
+    :root {
+      --bg: #0a0f1d;
+      --card: #111827;
+      --card2: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --blue: #38bdf8;
+      --green: #4ade80;
+      --amber: #fbbf24;
+      --purple: #c084fc;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 26px 18px 90px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      line-height: 1.65;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; }
+    header {
+      background: linear-gradient(135deg, #0f172a, #1e1b4b 60%, #172554);
+      border: 1px solid #334155;
+      border-radius: 16px;
+      padding: 28px 32px;
+      margin-bottom: 24px;
+    }
+    header h1 { margin: 0 0 8px; font-size: 28px; color: #fff; }
+    header p { margin: 0; color: #cbd5e1; font-size: 15px; }
+    .toc {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 24px;
+      margin-bottom: 24px;
+    }
+    .toc h2 { margin: 0 0 10px; font-size: 16px; color: var(--blue); }
+    .toc ol {
+      margin: 0;
+      padding-left: 22px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 6px 24px;
+    }
+    .toc a { color: #cbd5e1; text-decoration: none; }
+    .toc a:hover { color: var(--blue); text-decoration: underline; }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 28px;
+      margin-bottom: 22px;
+    }
+    h2 {
+      margin: 0 0 14px;
+      font-size: 21px;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .badge {
+      display: inline-block;
+      background: #1d4ed8;
+      color: #fff;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 3px 10px;
+      border-radius: 999px;
+      letter-spacing: 0.4px;
+    }
+    .badge.hero { background: #7c3aed; }
+    .badge.green { background: #15803d; }
+    .badge.amber { background: #b45309; }
+    h3 { margin: 20px 0 8px; font-size: 16.5px; color: var(--blue); }
+    h4 { margin: 14px 0 6px; font-size: 14.5px; color: var(--purple); }
+    p { margin: 8px 0 12px; }
+    ul, ol { margin: 8px 0 12px; padding-left: 22px; }
+    li { margin-bottom: 6px; }
+    .analogy {
+      background: #0f172a;
+      border-left: 4px solid var(--amber);
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin: 12px 0;
+      color: #fef3c7;
+      font-size: 14.2px;
+    }
+    .analogy strong { color: var(--amber); }
+    .math-box {
+      background: #0f172a;
+      border: 1px solid #1e3a8a;
+      border-left: 4px solid var(--blue);
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin: 12px 0;
+      font-family: "Consolas", "Cascadia Code", monospace;
+      font-size: 13px;
+      color: #bae6fd;
+      white-space: pre-wrap;
+      overflow-x: auto;
+    }
+    .tip {
+      background: #052e16;
+      border-left: 4px solid var(--green);
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin: 12px 0;
+      color: #dcfce7;
+      font-size: 14.2px;
+    }
+    .pipeline {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin: 16px 0;
+    }
+    .pipe-box {
+      background: var(--card2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 13px;
+      font-size: 13px;
+      font-weight: 600;
+      text-align: center;
+      min-width: 112px;
+    }
+    .pipe-box.hero {
+      border-color: var(--purple);
+      background: #2e1065;
+      color: #f3e8ff;
+    }
+    .pipe-box small {
+      display: block;
+      font-weight: 400;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .pipe-arrow { color: var(--blue); font-size: 18px; font-weight: 700; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0;
+      font-size: 13.3px;
+      overflow-x: auto;
+      display: block;
+    }
+    thead { background: #1e293b; }
+    th, td {
+      border: 1px solid #334155;
+      padding: 8px 11px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { color: #93c5fd; font-weight: 600; }
+    tbody tr:nth-child(even) { background: #0f172a; }
+    code {
+      background: #1e293b;
+      color: #7dd3fc;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-family: "Consolas", "Cascadia Code", monospace;
+      font-size: 12.6px;
+    }
+    .tag {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 5px;
+      font-size: 11.8px;
+      font-weight: 600;
+      font-family: "Consolas", monospace;
+    }
+    .t-blue { background: #1e3a8a; color: #bfdbfe; }
+    .t-green { background: #14532d; color: #bbf7d0; }
+    .t-purple { background: #4c1d95; color: #e9d5ff; }
+    .t-amber { background: #78350f; color: #fde68a; }
+    .t-red { background: #7f1d1d; color: #fecaca; }
+    .mono { font-family: "Consolas", monospace; font-size: 12.8px; }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 32px;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>NSComp (формат NS12) — Полный мануал по всем алгоритмам и оптимизациям</h1>
+    <p>Исчерпывающий пошаговый разбор каждой стадии сжатия, каждой математической оптимизации, работы декодера и бинарного формата <code>.nsc</code> (`NS12` + потоковый контейнер `NSCA Chunked`) — от простого объяснения «на пальцах» до точных формул и битов.</p>
+  </header>
+
+  <nav class="toc">
+    <h2>Оглавление</h2>
+    <ol>
+      <li><a href="#s0">Общая архитектура и 3 режима работы</a></li>
+      <li><a href="#s1">Базовые кирпичики: Varint и BitWriter/BitReader</a></li>
+      <li><a href="#s2">Этап 1: LRM — межблочная дедупликация по всему файлу</a></li>
+      <li><a href="#s3">Этап 2: Нарезка на блоки и многопоточность</a></li>
+      <li><a href="#s4">Этап 3: Детектор шума (classify_noise + has_long_repeats)</a></li>
+      <li><a href="#s5">Этап 4: Префильтры перед BWT (E8/E9 и Pre-LZP(12))</a></li>
+      <li><a href="#s6">Этап 5: SA-IS BWT и обратное LF-mapping</a></li>
+      <li><a href="#s7">Этап 6 (ГЛАВНЫЙ): Твой алгоритм BWT-NS и все 9 его оптимизаций</a></li>
+      <li><a href="#s8">Этап 7: Запасной быстрый кодек LZP-4</a></li>
+      <li><a href="#s9">Этап 8: Энтропийный кодер rANS-14 (сегменты + контексты)</a></li>
+      <li><a href="#s10">Полная спецификация формата NS11 байт за байтом</a></li>
+      <li><a href="#s11">Эволюция оптимизаций (NSC4 → NS11) и карта кода</a></li>
+    </ol>
+  </nav>
+
+  <!-- 0 -->
+  <section id="s0">
+    <h2><span class="badge">0. ОБЗОР</span> Общая архитектура конвейера NS12</h2>
+    <p>Архиватор состоит из единого ядра <code>codec.rs</code> (без внешних библиотек сжатия — чистый Rust), потокового solid-контейнера <code>archive.rs</code> (`NSCA Chunked`) и двух оболочек: консольной <code>nscomp.exe</code> и графической Tauri v2 <code>nscomp-gui.exe</code>.</p>
+    <div class="tip">
+      <strong>Что добавлено в v0.13 (формат NS12):</strong> адаптивный 64-битный бинарный <code>Range Coder (DualProb)</code> вместо статического rANS-14 в блоках <code>BWT-NS</code> (<code>mode = 3</code>), марковский бонус <code>last_after[prev_ch]</code>, <code>NUM_CAP = 5</code>, 8-оконный <code>classify_noise</code>, расширенный x86-64 фильтр (<code>E8/E9 + Jcc + RIP-LEA + FF 15/25</code>) и потоковая чанковая упаковка <code>NSCA Chunked</code> (~128 МБ ОЗУ на многогигабайтных папках). Рекорд на 68.5 МБ JSON: <b>7 519 КБ (0.899 бит/байт)</b>. Полная обратная совместимость с <code>NS11</code> сохранена.
+    </div>
+
+    <div class="pipeline">
+      <div class="pipe-box">Файл / Папка<small>NSCA Chunked</small></div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-box">1. LRM<small>повторы ≥ 128 Б</small></div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-box">2. Блоки<small>1..32 МБ × ядра</small></div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-box">3. Шум?<small>8 окон × 4 КБ</small></div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-box">4. Фильтры<small>x86-64 + Pre-LZP</small></div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-box">5. SA-IS BWT<small>O(n) сортировка</small></div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-box hero">6. BWT-NS v2<small>NUM5 + last_after</small></div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-box">7. Range Coder<small>DualProb (0 Б таблиц)</small></div>
+    </div>
+
+    <table>
+      <thead>
+        <tr><th>Режим</th><th>CLI</th><th>Логика выбора блока</th><th>Когда использовать</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Auto</strong></td>
+          <td><code>c</code> / <code>t</code></td>
+          <td>LRM → детектор шума → сравнивает готовые блоки <code>BWT-NS</code>, <code>LZP-4</code> и <code>RAW</code>, записывает минимальный</td>
+          <td>Основной режим (быстро на шуме + максимум сжатия на данных)</td>
+        </tr>
+        <tr>
+          <td><strong>Максимум BWT-NS</strong></td>
+          <td><code>cn</code> / <code>tn</code></td>
+          <td>LRM → <strong>без отсева шума</strong> всегда прогоняет <code>BWT-NS</code> (если вышло ≥ n, откатывает в <code>RAW</code>)</td>
+          <td>Для искусственных данных с хитрыми зависимостями, где детектор шума не нужен</td>
+        </tr>
+        <tr>
+          <td><strong>Быстрый LZP-4</strong></td>
+          <td><code>cf</code> / <code>tf</code></td>
+          <td>Без LRM и без BWT: только 4-байтный <code>LZP-4 + rANS</code></td>
+          <td>Максимальная скорость сжатия (100+ МБ/с)</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 1 -->
+  <section id="s1">
+    <h2><span class="badge">1. БАЗА</span> Базовые кирпичики: <code>varint</code> и <code>BitWriter / BitReader</code></h2>
+    <h3>1.1. Кодирование целых чисел переменной длины (LEB128 <code>varint</code>)</h3>
+    <div class="analogy">
+      <strong>На пальцах:</strong> маленькое число (например, <code>5</code>) глупо хранить в 8 байтах. Мы режем число на кусочки по 7 бит. В старший (8-й) бит каждого байта ставим <code>1</code>, если дальше ещё есть продолжение, и <code>0</code>, если это последний байт числа.
+    </div>
+    <ul>
+      <li>Числа <code>0..127</code> занимают ровно <strong>1 байт</strong>.</li>
+      <li>Числа <code>128..16 383</code> занимают <strong>2 байта</strong>.</li>
+      <li>Числа до <code>2 097 151</code> — <strong>3 байта</strong>.</li>
+    </ul>
+
+    <h3>1.2. Битовый поток (<code>BitWriter / BitReader</code>)</h3>
+    <p>Используется для упаковки «хвостовых» уточняющих бит <code>sym_extra</code> в <code>BWT-NS</code>. Биты складываются в текущий байт от младшего к старшему (<code>bit 0..7</code>); как только накопилось 8 бит — байт уходит в буфер. В конце неполный последний байт дополняется нулями.</p>
+  </section>
+
+  <!-- 2 -->
+  <section id="s2">
+    <h2><span class="badge">2. ЭТАП 1</span> <code>LRM</code> — межблочный дедупликатор (Long-Range Matcher)</h2>
+    <p><strong>Зачем нужен:</strong> файл режется на независимые блоки 1–32 МБ. Если в 75 МБ PDF на 23-м мегабайте и на 50-м мегабайте лежит одинаковая картинка на 26.8 МБ (или в 344 МБ <code>Install Termius.exe</code> повторяются куски через 100 МБ), обычные блоки их не увидят. <code>LRM</code> находит такие повторы <strong>по всему файлу целиком</strong> ещё до нарезки на блоки.</p>
+
+    <h3>Как работает алгоритм <code>lrm_encode</code></h3>
+    <ol>
+      <li>Запускается для файлов <code>256 КБ ≤ n &lt; 4 ГБ</code> (в режимах <code>Auto</code> и <code>BwtNs</code>).</li>
+      <li>Выделяется хеш-таблица <code>table</code> на <code>2<sup>20</sup> = 1 048 576</code> ячеек (4 МБ RAM), заполненная <code>u32::MAX</code>.</li>
+      <li>Идём указателем <code>i</code> по всему файлу. На каждом шаге читаем 8 байт как число <code>v: u64</code>.</li>
+      <li><strong>Оптимизация «фазонезависимый якорь»:</strong> мы НЕ хешируем каждый байт (это было бы медленно) и НЕ шагаем ровно через 64 байта (это сломалось бы при сдвиге на 1 байт). Вместо этого проверяем условие <code>(v &amp; 0x3F) == 0</code> — оно срабатывает в среднем раз в 64 байта и зависит <strong>только от содержимого байтов</strong>!</li>
+      <li>Если якорь сработал, вычисляем 20-битный хеш Фибоначчи:
+        <div class="math-box">h = (v.wrapping_mul(0x9E37_79B1_85EB_CA87) &gt;&gt; 44) as usize</div>
+        Запоминаем старую позицию <code>prev = table[h]</code> и записываем <code>table[h] = i</code>.
+      </li>
+      <li>Если <code>prev</code> не пуст и 8 байт по адресу <code>prev</code> и <code>i</code> совпали:
+        <ul>
+          <li><strong>Расширение назад:</strong> двигаем <code>m_start</code> и <code>p_start</code> влево, пока байты равны (но не левее <code>lit_start</code> и <code>0</code>).</li>
+          <li><strong>Расширение вперёд:</strong> двигаем <code>m_end</code> и <code>p_end</code> вправо, пока байты равны — может протянуться хоть на 30 мегабайт за один проход!</li>
+        </ul>
+      </li>
+      <li>Если длина совпадения <code>mlen ≥ 128</code> байт — копируем неповторяющийся кусок <code>data[lit_start..m_start]</code> в массив <code>literals</code>, а сам повтор записываем в <code>meta</code> тремя числами: <code>(lit_len, dist, mlen - 128)</code>. Перескакиваем сразу в <code>i = m_end</code>!</li>
+      <li><strong>Порог включения:</strong> если <code>literals.len() + meta.len() &lt; n * 98 / 100</code> (экономия ≥ 2%), пишем <code>lrm_flag = 1</code>, сохраняем <code>meta</code> и дальше сжимаем уже уменьшенный <code>literals</code>. Иначе пишем <code>lrm_flag = 0</code> (1 байт цены) и сжимаем исходный файл.</li>
+    </ol>
+
+    <h3>Как работает декодер <code>lrm_decode</code></h3>
+    <p>После распаковки блоков мы получаем <code>literals</code>. Читаем из <code>meta</code> тройки <code>(lit_len, dist, mlen)</code>: копируем <code>lit_len</code> байт из <code>literals</code>, затем копируем <code>mlen</code> байт из уже собранного выхода <code>out</code> со смещением <code>dist</code> назад. Если <code>dist ≥ mlen</code>, используется один быстрый <code>out.extend_from_within</code> (<code>memcpy</code> на скорости &gt; 1 ГБ/с); если <code>dist &lt; mlen</code> (перекрывающийся повтор) — побайтовый цикл.</p>
+  </section>
+
+  <!-- 3 -->
+  <section id="s3">
+    <h2><span class="badge">3. ЭТАП 2</span> Нарезка на блоки и параллелизм</h2>
+    <p>Поток режется на куски по <code>block_size</code> (1, 2, 4, 8, 16 или 32 МБ). Блоки запускаются батчами по числу логических ядер процессора (<code>available_parallelism()</code>) внутри <code>std::thread::scope</code>. Атомарные счётчики <code>done_blocks</code> и <code>done_bytes</code> в реальном времени шлют события <code>nscomp-progress</code> в интерфейс Tauri.</p>
+    <p><strong>Зачем нужны батчи по числу ядер?</strong> Если файл весит 500 МБ и блок 32 МБ (16 блоков), мы держим в памяти одновременно только <code>cores</code> блоков BWT, а не все 16 сразу — это экономит гигабайты ОЗУ.</p>
+  </section>
+
+  <!-- 4 -->
+  <section id="s4">
+    <h2><span class="badge">4. ЭТАП 3</span> Детектор шума (<code>classify_noise</code> + <code>has_long_repeats</code>)</h2>
+    <p><strong>Задача:</strong> мгновенно распознать уже сжатые данные (видео, JPEG, 7z/ZIP внутри инсталляторов) и не тратить на них десятки секунд работы <code>SA-IS BWT</code>, но при этом <strong>никогда</strong> не ошибиться на сжимаемых данных (зависимых парах или повторяющемся шуме).</p>
+
+    <h3>Как устроена 3-ступенчатая проверка</h3>
+    <ol>
+      <li>Берём 3 непересекающихся среза по <strong>16 КБ</strong> (для блоков ≥ 64 КБ): начало <code>[0..16K]</code>, середина <code>[mid..mid+16K]</code>, конец <code>[n-16K..n]</code>.</li>
+      <li>На каждом срезе функция <code>slice_entropies</code> считает <strong>две энтропии Шеннона</strong>:
+        <div class="math-box">h0 = -Σ p(b) · log2(p(b))              // частоты одиночных байтов b[i]
+hd = -Σ p(d) · log2(p(d))              // частоты разностей d = b[i] - b[i-1] (mod 256)</div>
+        <strong>Почему именно пороги <code>7.970</code> и <code>7.965</code> на 16 КБ?</strong> У оценки Шеннона на конечной выборке в 16 384 байта есть математическое смещение <code>-255 / (2 · 16384 · ln 2) ≈ -0.0112</code> бита, поэтому идеальный белый шум на 16 КБ даёт <code>~7.989</code> бит/байт. Порог <code>7.970 / 7.965</code> гарантированно ловит любой криптошум и при этом отсекает любые таблицы/графики/зависимые пары (где <code>hd &lt; 7.5</code>).
+      </li>
+      <li>Если <strong>середина и конец</strong> — шум, а <strong>начало</strong> сжимаемо (типичный инсталлятор: 300 КБ <code>MZ</code>-загрузчика + 3.7 МБ LZMA-архива) → возвращаем <code>MixedTailNoise</code> (запускаем только быстрый <code>LZP-4</code> против <code>RAW</code>, экономя 4.5 секунды на Блоке 0!).</li>
+      <li>Если <strong>все 3 среза</strong> — шум, запускаем фазонезависимый пробник <code>has_long_repeats</code> (якорь <code>(v &amp; 0x0F) == 0</code>, ~0.5 мс/МБ): если нашли ≥ 4 совпадений по 8 байт (как 16 копий по 65 537 байт случайного шума!) → отправляем в <code>LZP-4</code>. Иначе → <code>PureNoise</code> → мгновенный <code>RAW</code>!</li>
+    </ol>
+  </section>
+
+  <!-- 5 -->
+  <section id="s5">
+    <h2><span class="badge">5. ЭТАП 4</span> Префильтры перед BWT: <code>E8/E9</code> и <code>Pre-LZP(12)</code></h2>
+    <p>Оба префильтра применяются к блоку до запуска BWT и кодируются 1 байтом <code>flags</code> (бит 0 = <code>E8/E9</code>, бит 1 = <code>Pre-LZP</code>).</p>
+
+    <h3>5.1. Биективный x86/x64 фильтр <code>E8/E9</code> (0 бит оверхеда)</h3>
+    <ul>
+      <li><strong>Эвристика включения (<code>e8e9_should_apply</code>):</strong> считаем байты <code>0xE8</code> (<code>CALL</code>) и <code>0xE9</code> (<code>JMP</code>), у которых старший байт 32-битного смещения равен <code>0x00</code> или <code>0xFF</code>. Включается только если <code>hits ≥ 64</code> и плотность <code>≥ 0.05%</code> (на текстах/JSON/PDB не включается, на <code>.exe/.dll</code> даёт <strong>−9% размера</strong>!).</li>
+      <li><strong>Точная биективная формула</strong> (работает на любом массиве без escape-байтов, <code>n = buf.len() as i32</code>):
+        <div class="math-box">// Кодирование (вперёд):
+если v ∈ [-pos, n - pos)  →  v' = v + pos     (попадает в [0, n))
+если v ∈ [n - pos, n)     →  v' = v - n       (попадает в [-pos, 0))
+иначе                     →  v' = v           (без изменений)
+
+// Декодирование (назад):
+если v' ∈ [0, n)          →  v  = v' - pos    (возвращает в [-pos, n - pos))
+если v' ∈ [-pos, 0)       →  v  = v' + n      (возвращает в [n - pos, n))
+иначе                     →  v  = v'</div>
+        Шаг цикла: если <code>buf[i] == 0xE8 || 0xE9</code>, прыгаем <code>i += 5</code> (иначе <code>i += 1</code>). Поскольку сам байт <code>0xE8/0xE9</code> не меняется, кодер и декодер посещают <strong>строго одни и те же позиции <code>i</code></strong>!
+      </li>
+    </ul>
+
+    <h3>5.2. Префильтр <code>Pre-LZP(min_match = 12)</code> (архитектура <code>libbsc</code>)</h3>
+    <ul>
+      <li>Находим самый редкий байт блока <code>esc</code> (часто он вообще не встречается 0 раз!).</li>
+      <li>4-байтный мультипликативный хеш на таблицу <code>262 144</code> слотов (1 МБ в <code>u32</code>):
+        <div class="math-box">h = (u32::from_ne_bytes(data[i-4..i]).wrapping_mul(0x9E37_79B1) &gt;&gt; 14) as usize</div>
+      </li>
+      <li>Если по прошлой позиции <code>pred = table[h]</code> совпало <code>mlen ≥ 12</code> байт:
+        <ul>
+          <li>Пишем <code>esc</code>, затем кодируем <code>rem = mlen - 11</code> (всегда ≥ 1!): пока <code>rem ≥ 255</code>, пишем байт <code>255</code> и вычитаем 255; в конце пишем остаток <code>rem as u8</code>.</li>
+          <li>Перепрыгиваем сразу <code>i += mlen</code> (внутри совпадения таблицу не обновляем — декодер делает строго то же самое!).</li>
+        </ul>
+      </li>
+      <li>Иначе пишем литерал <code>b</code>; если <code>b == esc</code>, дописываем <code>0</code> (поэтому <code>[esc, 0]</code> — всегда литерал, а <code>[esc, ≥1]</code> — всегда совпадение!).</li>
+      <li><strong>Двойная защита от регрессии:</strong>
+        <ol>
+          <li>Порог: включается только если <code>out.len() &lt; n * 88 / 100</code> (сжал вход для BWT минимум на <strong>12%</strong>!).</li>
+          <li>На небольших блоках <code>≤ 256 КБ</code>, даже если порог пройден, мы дополнительно прогоняем BWT-NS <strong>без Pre-LZP</strong> и выбираем меньший финальный блок!</li>
+        </ol>
+      </li>
+      <li><strong>Эффект:</strong> на 68.5 МБ JSON <code>Pre-LZP(12)</code> срезал <strong>−10% размера</strong> и ускорил BWT в 1.5 раза (вход для <code>SA-IS</code> уменьшился вдвое!).</li>
+    </ul>
+  </section>
+
+  <!-- 6 -->
+  <section id="s6">
+    <h2><span class="badge">6. ЭТАП 5</span> Преобразование BWT (<code>SA-IS</code> + <code>LF-mapping</code>)</h2>
+    <p><strong>BWT</strong> переставляет байты так, чтобы байты с похожим правым контекстом оказались рядом. Мы используем линейный алгоритм построения суффиксного массива <strong><code>SA-IS</code></strong> (Suffix Array — Induced Sorting, Nong–Zhang–Chan 2009), который работает за строгое <code>O(n)</code> даже на худших повторяющихся данных.</p>
+
+    <h3>Как работает <code>bwt_encode</code></h3>
+    <ol>
+      <li>Дописываем в конец блока уникальный терминатор <code>0</code> (все реальные байты сдвигаются в <code>1..=256</code>).</li>
+      <li><code>sais(&amp;text, 257)</code> строит суффиксный массив <code>sa</code> за линейное время (классификация S/L-типов → LMS-подстроки → индуцированная сортировка L и S).</li>
+      <li>Для каждого <code>p = sa[i]</code>: если <code>p == 0</code>, запоминаем <code>primary = i</code>; иначе кладём <code>data[p - 1]</code> в выходной массив <code>bwt</code>.</li>
+    </ol>
+
+    <h3>Как работает обратное <code>bwt_decode</code> (без ограничения 15 МБ!)</h3>
+    <ol>
+      <li>Считаем частоты <code>cnt[0..256]</code> и стартовые позиции <code>starts[b]</code> каждого байта в отсортированном столбце <code>F</code> (начиная с <code>1</code>, т.к. строка <code>0</code> — терминатор).</li>
+      <li>Строим таблицу переходов <code>lf: Vec&lt;u32&gt;</code> размером <code>n + 1</code> (полные 32-битные индексы → поддержка блоков до 4 ГБ, а не только 15 МБ!):
+        <div class="math-box">row = if i &lt; primary { i } else { i + 1 };
+lf[row] = pos[last[i]];  pos[last[i]] += 1;</div>
+      </li>
+      <li>Восстанавливаем исходный блок с конца к началу за 1 проход:
+        <div class="math-box">cur = 0;
+for i in (0..n).rev() {
+    let last_idx = if cur &lt; primary { cur } else { cur - 1 };
+    out[i] = last[last_idx];
+    cur = lf[cur] as usize;
+}</div>
+      </li>
+    </ol>
+  </section>
+
+  <!-- 7: ГЛАВНЫЙ РАЗДЕЛ -->
+  <section id="s7">
+    <h2><span class="badge hero">7. ЭТАП 6 — ГЛАВНЫЙ</span> Твой алгоритм <code>BWT-NS</code> и все 9 его оптимизаций</h2>
+    <p>Классические BWT-архиваторы (<code>bzip2</code>) после BWT используют <code>Move-To-Front (MTF)</code>. В <strong>NS11</strong> вместо MTF работает полностью твой алгоритм <strong><code>numbers + symbols</code></strong> — и после 9 математических оптимизаций он <strong>побеждает MTF на 100% реальных файлов</strong> (текст, код, JSON, <code>.pdb</code>, <code>.exe</code>)!</p>
+
+    <h3>Полный список всех 9 оптимизаций ядра <code>BWT-NS</code></h3>
+    <table>
+      <thead>
+        <tr><th>№</th><th>Оптимизация</th><th>Суть «на пальцах» и математика</th><th>Что дала</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1</strong></td>
+          <td><strong>RLE-схлопывание серий BWT</strong></td>
+          <td>До запуска <code>numbers/symbols</code> режем BWT на серии одинаковых байт: <code>run_chars[0..m]</code> (где <code>run_chars[i] ≠ run_chars[i+1]</code>) и <code>run_extra[0..m]</code> (<code>len - 1</code>).</td>
+          <td>Расстояния в <code>numbers</code> сжались в 3–5×! (<strong>−600 КБ</strong> на 68.5 МБ JSON!)</td>
+        </tr>
+        <tr>
+          <td><strong>2</strong></td>
+          <td><strong>32-байтная битовая маска</strong></td>
+          <td>Вместо таблицы позиций первых вхождений <code>firstPos</code> пишем 256 бит (32 байта). Все присутствующие байты сразу кладутся в <code>symbols</code> с <code>barrier = -1</code>.</td>
+          <td>Убрала 200–400 Б лишнего заголовка на малых файлах</td>
+        </tr>
+        <tr>
+          <td><strong>3</strong></td>
+          <td><strong>Исключение слота <code>pos + 1</code></strong></td>
+          <td>Раз в <code>run_chars</code> две соседние буквы <em>никогда</em> не равны, <code>next_pos</code> <strong>не может</strong> быть равен <code>pos + 1</code>. Пропускаем <code>pos + 1</code> при поиске в <code>numbers</code>!</td>
+          <td>Все индексы <code>NUM</code> сдвинулись вниз на 1 — <code>BWT-NS</code> обогнал <code>MTF</code> на всех файлах!</td>
+        </tr>
+        <tr>
+          <td><strong>4</strong></td>
+          <td><strong>Фиксированное окно <code>NUM_CAP = 3</code></strong></td>
+          <td>Держим в <code>numbers</code> ровно 4 валидных слота (<code>0..3</code>, алфавит <code>op_tokens</code> — всего <strong>8 символов</strong>!). Дальние прыжки дешевле отдавать в умный <code>symbols</code>.</td>
+          <td>Крошечные таблицы rANS (9 контекстов × 8 символов) + ещё <strong>−150 КБ</strong> на JSON</td>
+        </tr>
+        <tr>
+          <td><strong>5</strong></td>
+          <td><strong>Барьер отсечения (<code>barrier</code>)</strong></td>
+          <td>Если буква не попала в <code>numbers</code>, её <code>next_pos</code> строго больше последнего проверенного слота <code>barrier</code>. Пока <code>pos ≤ barrier</code>, эта буква исключена из кандидатов <code>eligible</code> с 0 бит затрат!</td>
+          <td>Резко сократило длину списка кандидатов <code>eligible</code></td>
+        </tr>
+        <tr>
+          <td><strong>6</strong></td>
+          <td><strong>Ранжирование <code>Bar + ewma_gap</code></strong></td>
+          <td>И кодер, и декодер бесплатно обновляют средний прошлый шаг каждой буквы: <code>ewma_gap[ch] = (ewma_gap[ch] * 3 + gap) / 4</code>. Кандидаты в <code>eligible</code> ранжируются по ключу <code>((pos - barrier) + ewma_gap[ch], lifo_order)</code>.</td>
+          <td>Частые буквы с коротким шагом сразу получают ранг 0 — ещё <strong>−235 КБ</strong> на 68.5 МБ JSON при 0 Б заголовка!</td>
+        </tr>
+        <tr>
+          <td><strong>7</strong></td>
+          <td><strong>Линейный <code>O(k)</code> поиск ранга</strong></td>
+          <td>В кодере ранг считается одним циклом подсчёта <code>keys[j] &lt; target_key</code> без сортировки. В декодере: при <code>rank == 0</code> — один проход <code>min</code>, иначе <code>select_nth_unstable(rank)</code> на стековом массиве <code>[_; 256]</code>.</td>
+          <td>Ускорение в <strong>5–7×</strong> при побайтово идентичном результате</td>
+        </tr>
+        <tr>
+          <td><strong>8</strong></td>
+          <td><strong>0-битный пропуск + 16 корзин <code>sym</code></strong></td>
+          <td>Если <code>el_len == 1</code>, в <code>sym_tokens</code> пишется <strong>0 бит</strong>! Иначе ранг <code>0..255</code> кодируется 16 символами rANS (<code>0..7</code> точно, <code>8..15</code> — лог-корзины + доп. биты в <code>sym_extra</code>).</td>
+          <td>Алфавит <code>sym_tokens</code> ужался с 256 до 16 символов → крошечные таблицы на 6 контекстах</td>
+        </tr>
+        <tr>
+          <td><strong>9</strong></td>
+          <td><strong>Встроенный <code>RUNA / RUNB</code></strong></td>
+          <td>Лишние повторы серии <code>run_extra[pos] &gt; 0</code> пишутся биективным <code>RUNA</code> (1) / <code>RUNB</code> (2) прямо перед командой <code>next_op</code> позиции <code>pos</code>. Каждая серия <code>RUNA/B</code> гарантированно завершается не-RUN командой!</td>
+          <td>Нет отдельного потока длин, нет lookahead-буфера в декодере</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3>Полный алфавит <code>op_tokens</code> (всего 8 символов!)</h3>
+    <table>
+      <thead>
+        <tr><th>Токен</th><th>0</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Имя</td>
+          <td><span class="tag t-green">TOK_RUNA</span></td>
+          <td><span class="tag t-green">TOK_RUNB</span></td>
+          <td><span class="tag t-amber">TOK_SYM</span></td>
+          <td><span class="tag t-purple">TOK_END</span></td>
+          <td><span class="tag t-blue">NUM(0)</span></td>
+          <td><span class="tag t-blue">NUM(1)</span></td>
+          <td><span class="tag t-blue">NUM(2)</span></td>
+          <td><span class="tag t-blue">NUM(3)</span></td>
+        </tr>
+        <tr>
+          <td>Смысл</td>
+          <td>Цифра 1 длины серии</td>
+          <td>Цифра 2 длины серии</td>
+          <td>Убрать букву в <code>symbols</code> с <code>barrier</code></td>
+          <td>Последнее вхождение буквы</td>
+          <td>1-й валидный слот</td>
+          <td>2-й валидный слот</td>
+          <td>3-й валидный слот</td>
+          <td>4-й валидный слот</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3>Таблица 16 корзин <code>sym_tokens</code> (<code>encode_sym_rank</code>)</h3>
+    <table>
+      <thead>
+        <tr><th>Символ rANS</th><th>0..7</th><th>8</th><th>9</th><th>10</th><th>11</th><th>12</th><th>13</th><th>14</th><th>15</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Ранг <code>0..255</code></td><td class="mono">0..7</td><td class="mono">8..9</td><td class="mono">10..11</td><td class="mono">12..15</td><td class="mono">16..23</td><td class="mono">24..39</td><td class="mono">40..71</td><td class="mono">72..135</td><td class="mono">136..263</td></tr>
+        <tr><td>Доп. бит в <code>sym_extra</code></td><td class="mono">0</td><td class="mono">1</td><td class="mono">1</td><td class="mono">2</td><td class="mono">3</td><td class="mono">4</td><td class="mono">5</td><td class="mono">6</td><td class="mono">7</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 8 -->
+  <section id="s8">
+    <h2><span class="badge">8. ЭТАП 7</span> Запасной быстрый режим <code>LZP-4</code> (<code>mode = 2</code>)</h2>
+    <p>Используется в быстром режиме <code>cf/tf</code>, а также в <code>Auto</code> на блоках с длинными повторами (например, повторяющийся криптошум или смешанный Блок 0 инсталляторов).</p>
+    <ul>
+      <li>Хеширует предыдущие 4 байта в таблицу на <code>262 144</code> слота (<code>lzp_hash4</code>).</li>
+      <li>Если по прошлой позиции совпало <code>mlen ≥ 1</code> байт — пишем <code>mlen</code> в поток <code>fl_tokens</code> (если <code>mlen ≥ 255</code>, пишем <code>255</code>, а <code>mlen - 255</code> кладём в <code>extra_lens</code>).</li>
+      <li>Если совпадения нет — пишем <code>0</code> в <code>fl_tokens</code> и сам байт в поток <code>literals</code>.</li>
+      <li>Оба потока сжимаются сегментным rANS-14 (сегменты по <code>131 072</code> токенов).</li>
+    </ul>
+  </section>
+
+  <!-- 9 -->
+  <section id="s9">
+    <h2><span class="badge">9. ЭТАП 8</span> Энтропийный кодер <code>rANS-14</code> (сегменты + контексты)</h2>
+    <div class="analogy">
+      <strong>На пальцах:</strong> rANS (range Asymmetric Numeral Systems, Ярек Дуда, 2014) — современный стандарт сжатия (используется в Zstd, LZFSE, JPEG XL). В отличие от Хаффмана, который тратит минимум 1 целый бит на символ, rANS кодирует поток в одно 32-битное число-состояние <code>x</code>, позволяя частому символу занимать <strong>0.05 бита</strong>, и работает со скоростью сотни мегабайт в секунду.
+    </div>
+
+    <h3>Точная математика нашего <code>rANS-14</code></h3>
+    <div class="math-box">RANS_SCALE_BITS = 14   →   M = 16 384 (сумма всех частот в таблице)
+RANS_L = 1 &lt;&lt; 23       →   диапазон состояния x ∈ [2^23, 2^31)
+
+// Кодирование (идёт с КОНЦА сегмента к началу, т.к. rANS — стек LIFO):
+x_max = ((RANS_L &gt;&gt; 14) &lt;&lt; 8) * freq[s];
+while x &gt;= x_max { buf.push((x &amp; 0xFF) as u8); x &gt;&gt;= 8; }
+x = ((x / freq[s]) &lt;&lt; 14) + (x % freq[s]) + cum[s];
+
+// Декодирование (идёт с НАЧАЛА сегмента к концу):
+slot = x &amp; 16383;
+s = slot_to_sym[slot];                          // O(1) поиск по таблице!
+x = freq[s] * (x &gt;&gt; 14) + (slot - cum[s]);
+while x &lt; RANS_L { x = (x &lt;&lt; 8) | buf[ptr]; ptr += 1; }</div>
+
+    <h3>4 ключевых улучшения в нашем rANS</h3>
+    <ol>
+      <li><strong>Нормализация методом наибольших остатков (<code>normalize_freqs</code>):</strong> каждая ненулевая частота получает минимум <code>1</code>, а остаток до <code>M = 16 384</code> раздаётся символам с наибольшей дробной частью <code>(c * M) % total</code> — минимально возможная ошибка квантования.</li>
+      <li><strong>Пропуск последней ненулевой частоты:</strong> раз сумма всех частот всегда равна <code>16 384</code>, последнюю ненулевую частоту не пишем — декодер вычисляет её сам как <code>16384 - sum_prev</code>. Если в таблице всего 1 символ, он кодируется за <strong>0 бит</strong>!</li>
+      <li><strong>Сегментация (<code>SEG_SIZE_O0 = 65 536</code>, <code>SEG_SIZE_O1 = 131 072</code>):</strong> внутри большого BWT-блока статистика резко меняется между зонами (ключи JSON → цифры → текст). Свой набор таблиц на каждый сегмент дал <strong>−10% размера</strong> на 68.5 МБ JSON!</li>
+      <li><strong>Контекстное моделирование (<code>RansCtxSegDecoder</code> — потоковый декодер на лету):</strong>
+        <ul>
+          <li>Для <code>sym_tokens</code> (16 символов): <strong>6 контекстов</strong> по текущей длине <code>eligible</code> (<code>≤2</code>, <code>3..4</code>, <code>5..8</code>, <code>9..16</code>, <code>17..32</code>, <code>≥33</code>). Автовыбор между <code>sym_mode = 0</code> (Order-0) и <code>sym_mode = 1</code> (6 контекстов).</li>
+          <li>Для <code>op_tokens</code> (8 символов): <strong>9 контекстов</strong> <code>op_state_context(prev_op, from_sym)</code>:
+            <code>0</code> если <code>prev ∈ {RUNA, RUNB}</code>; <code>1/2</code> если <code>prev == TOK_SYM</code> (<code>from_sym = true/false</code>); <code>3/4</code> если <code>prev == NUM(0)</code>; <code>5/6</code> если <code>prev == TOK_END</code>; <code>7/8</code> если <code>prev == NUM(1..3)</code>. Автовыбор лучшего из <code>op_mode ∈ {0, 1, 2}</code>!</li>
+        </ul>
+      </li>
+    </ol>
+  </section>
+
+  <!-- 10 -->
+  <section id="s10">
+    <h2><span class="badge green">10. ФОРМАТ</span> Спецификация бинарного файла <code>.nsc</code> (формат <code>NS11</code>)</h2>
+    <table>
+      <thead>
+        <tr><th>Секция</th><th>Поле</th><th>Тип</th><th>Описание</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td rowspan="4"><strong>Заголовок архива</strong></td>
+          <td class="mono">magic</td>
+          <td>4 байта</td>
+          <td>ASCII <code>"NS11"</code></td>
+        </tr>
+        <tr>
+          <td class="mono">orig_len</td>
+          <td><code>u64</code> LE</td>
+          <td>Исходный размер файла в байтах</td>
+        </tr>
+        <tr>
+          <td class="mono">lrm_flag</td>
+          <td><code>u8</code></td>
+          <td><code>0</code> = без LRM, <code>1</code> = включён LRM</td>
+        </tr>
+        <tr>
+          <td class="mono">lrm_header</td>
+          <td>если <code>lrm_flag == 1</code></td>
+          <td><code>meta_len</code> (varint) + <code>meta</code> (<code>count</code>, затем <code>lit_len, dist, mlen-128</code>) + <code>lits_len</code> (varint)</td>
+        </tr>
+        <tr>
+          <td rowspan="4"><strong>Блок</strong><br>(повторяется до заполнения <code>target_len</code>;<br>распаковывается многопоточно!)</td>
+          <td class="mono">block_n</td>
+          <td><code>u32</code> LE</td>
+          <td>Исходная длина этого блока</td>
+        </tr>
+        <tr>
+          <td class="mono">comp_len</td>
+          <td><code>u32</code> LE</td>
+          <td>Сжатая длина <code>payload</code> (позволяет нарезать блоки и распаковывать их параллельно на всех ядрах!)</td>
+        </tr>
+        <tr>
+          <td class="mono">mode</td>
+          <td><code>u8</code></td>
+          <td><code>0</code> = RAW · <code>1</code> = BWT-NS · <code>2</code> = LZP-4</td>
+        </tr>
+        <tr>
+          <td class="mono">payload</td>
+          <td>переменная</td>
+          <td>
+            <strong>mode 0:</strong> <code>block_n</code> сырых байт.<br>
+            <strong>mode 2:</strong> <code>fl_rans</code> (seg0) + <code>lit_rans</code> (seg0) + <code>ex_count</code> + <code>extra_lens[]</code>.<br>
+            <strong>mode 1 (BWT-NS):</strong>
+            <code>flags</code> (u8: бит 0 = E8/E9, бит 1 = Pre-LZP) →
+            [если бит 1: <code>esc</code> (u8) + <code>bwt_n</code> (varint)] →
+            <code>primary</code> (u32 LE) → <code>m</code> (varint, число серий) → <code>mask</code> (32 байта) →
+            <code>sym_mode</code> (u8: 0/1) + <code>sym_rans</code> →
+            <code>sym_extra_len</code> (varint) + <code>sym_extra</code> →
+            <code>op_mode</code> (u8: 0/1/2) + <code>op_rans</code>.
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 11 -->
+  <section id="s11">
+    <h2><span class="badge amber">11. ИТОГИ</span> Эволюция от <code>NSC4</code> до <code>NS11</code> и карта кода</h2>
+    <h3>Как каждая оптимизация уменьшала 68.5 МБ JSON (<code>6330a399023ba36b.json</code>)</h3>
+    <table>
+      <thead>
+        <tr><th>Версия</th><th>Ключевая оптимизация</th><th>Размер 68.5 МБ JSON</th><th>Сравнение с WinRAR (10 401 КБ) и 7-Zip (9 320 КБ)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>NSC5</code></td><td><code>barrier</code> + LIFO + 0-bit skip + rANS-14</td><td>10 022 КБ</td><td>Обогнали WinRAR (−379 КБ)</td></tr>
+        <tr><td><code>NSC6</code></td><td>Сегментный + контекстный rANS + блоки до 32 МБ</td><td>9 008 КБ</td><td>Обогнали 7-Zip (−312 КБ)</td></tr>
+        <tr><td><code>NSC7</code></td><td>RLE-серии BWT + пропуск <code>pos+1</code> + 32Б маска + 16 корзин <code>sym</code></td><td>8 957 КБ</td><td><strong>Твой BWT-NS обогнал MTF на 100% файлов!</strong></td></tr>
+        <tr><td><code>NSC8</code></td><td>Префильтры <code>Pre-LZP(12)</code> + <code>E8/E9</code> + детектор шума</td><td>8 178 КБ</td><td>Пробили &lt; 1 бит/байт (−1.14 МБ к 7-Zip!)</td></tr>
+        <tr><td><code>NSC9</code></td><td>Межблочный <code>LRM</code> + удаление MTF</td><td>8 154 КБ</td><td>Победили WinRAR на 75 МБ PDF и −31.8 МБ на 344 МБ Termius!</td></tr>
+        <tr><td><strong><code>NS11</code></strong></td><td><strong>Твоя идея <code>Bar + ewma_gap</code> + <code>NUM_CAP = 3</code> + <code>O(k)</code> ранг</strong></td><td><strong>7 925 КБ (`0.947` б/Б)</strong></td><td><strong>−1.39 МБ (−15%) к 7-Zip и −2.48 МБ (−24%) к WinRAR!</strong></td></tr>
+      </tbody>
+    </table>
+
+    <h3>Карта всех функций в <code>tools/nscomp-gui/src-tauri/src/codec.rs</code></h3>
+    <table>
+      <thead>
+        <tr><th>Функция / структура</th><th>Роль в конвейере</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="mono">write_varint / read_varint</td><td>Кодирование/декодирование целых чисел LEB128</td></tr>
+        <tr><td class="mono">BitWriter / BitReader</td><td>Побайтовая упаковка уточняющих бит <code>sym_extra</code></td></tr>
+        <tr><td class="mono">encode_sym_rank / sym_rank_base_bits</td><td>Разбиение ранга <code>0..255</code> на 16 корзин + доп. биты</td></tr>
+        <tr><td class="mono">slice_entropies / has_long_repeats / classify_noise</td><td>Детектор шума (Order-0 + Order-1 разности + фазонезависимый якорь повторов)</td></tr>
+        <tr><td class="mono">e8e9_should_apply / e8e9_encode / e8e9_decode</td><td>Биективный x86/x64 фильтр <code>CALL/JMP</code></td></tr>
+        <tr><td class="mono">pre_lzp_encode / pre_lzp_decode</td><td>Префильтр <code>Pre-LZP(12)</code> с редчайшим байтом <code>esc</code></td></tr>
+        <tr><td class="mono">normalize_freqs / rans_encode_u16 / rans_decode_u16</td><td>Базовый 14-битный rANS с наибольшими остатками</td></tr>
+        <tr><td class="mono">rans_encode_seg0 / seg_order1 / ctx_seg</td><td>Сегментный и контекстный rANS (65К / 131К сегменты)</td></tr>
+        <tr><td class="mono">RansCtxSegDecoder</td><td>Потоковый декодер rANS по 1 токену на лету с контекстом</td></tr>
+        <tr><td class="mono">sais / bwt_encode / bwt_decode</td><td>Линейный <code>O(n)</code> SA-IS BWT и обратное 32-битное <code>LF-mapping</code></td></tr>
+        <tr><td class="mono">encode_bwt_ns_payload / decompress_block</td><td><strong>Ядро BWT-NS:</strong> RLE + <code>numbers/symbols</code> + <code>pos+1</code> + <code>barrier</code> + <code>Bar+ewma_gap</code> <code>O(k)</code></td></tr>
+        <tr><td class="mono">encode_lzp_payload / decompress_block_lzp</td><td>Быстрый кодек <code>LZP-4 + rANS</code></td></tr>
+        <tr><td class="mono">lrm_encode / lrm_decode</td><td>Межблочный дедупликатор по всему файлу (якорь <code>v &amp; 0x3F == 0</code>)</td></tr>
+        <tr><td class="mono">compress_bytes_with_progress / decompress_bytes_with_progress</td><td>Точки входа: LRM + многопоточная обработка блоков + live-прогресс</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <footer>
+    NSComp (формат NS11) · Полный технический мануал · Rust + Tauri v2 · Авторская схема <code>numbers + symbols</code>
+  </footer>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,67 @@
+# NSComp (`NS12` Hybrid: `BWT-NS` + `LZ-DualProb` / `NSCA Stream`)
+
+A fast, lossless file archiver in pure Rust built around an original forward-looking post-BWT transform **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** (proposed by **A. Ksenofontov, 2026**) paired with a hybrid **`LZ-DualProb`** binary engine.
+
+## Key Features
+- **Hybrid `NS12` Compression Engine (`v0.14`, 100% backward-compatible with `NS11`):**
+  - **Text / JSON / Code / Structured Data → `BWT-NS v2` (`mode = 3`):**
+    - BWT run-collapsing + `pos + 1` skip + `NUM_CAP = 5` + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]` bonus
+    - `Byte-Shuffle (stride 2/4/8)` prefilter for `f16`/`f32`/`f64` arrays & numeric tables + `Pre-BWT LZP(12)`
+  - **Executables / Binaries / PDB → `LZ-DualProb` (`mode = 4`):**
+    - UTF-8-safe binary block detector (`is_binary_block`, never false-triggers on Russian/CJK UTF-8 text)
+    - Extended bijective x86-64 filter (`E8/E9` + `0F 80..8F Jcc` + `48/4C 8D RIP-LEA` + `FF 15/25`)
+    - 4-slot repeat distance cache (`rep0..rep3` + 1-byte `rep0_short`), `pos & 3` alignment contexts, `match_byte` literal tree, `hash3 + hash4` chains, `align_probs` LSB-first distance bits, and 1-step lazy matching
+  - **Shared 64-bit Adaptive Binary Range Coder (`DualProb`)** (`>> 4` fast + `>> 7` slow, 0 bytes of frequency tables)
+  - **Transparent `Deflate / Zlib` Preflate (`v0.15`, `preflate-rs`):**
+    - Automatically unpacks `Deflate` (`PK\x03\x04`: `.docx`, `.xlsx`, `.pptx`, `.epub`, `.jar`, `.apk`, `.zip`) and `Zlib` (`78 01/5E/9C/DA`: `.pdf`, `.png`, `zlib`) streams into the solid `LRM + BWT-NS` pipeline with **100% bit-for-bit verified reconstruction** (`−20%..−75%` on already-deflated containers where WinRAR/7-Zip get `~0%`)
+  - Whole-file content-defined **Long-Range Matcher (`LRM`)**, multi-threaded block compression & decompression, 8-window noise classifier
+- **Streaming Solid Multi-File Container (`NSCA Chunked`) & Encryption:**
+  - Streaming chunked solid packing & extraction (bounded ~128 MB RAM even on multi-GB folders) with per-file **CRC32** verification and `< 1 ms` TOC seek
+  - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
+  - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
+- **Minimalist Granite Desktop GUI (Tauri v2, Lucide icons, dark/light theme)** + cascading Explorer context menu (`NSComp ›`) + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.16.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
+
+## Prior Art & Originality
+`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Markov Order-1 `last_after[prev_ch]`.
+
+## Benchmarks (`v0.16.0` vs `7-Zip`, `-b 32`)
+
+Across a 20-file mixed real-world corpus (`~2.93 GB` total: JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp v0.16.0`** beats **`7-Zip`** on **13 / 20 files** and saves **`−205.7 MB` (`−11.5%`)** in total archive size (`1 582.7 MB` vs `1 787.6 MB`):
+
+| File | Raw | `7-Zip` | **`NSComp v0.16`** | vs `7-Zip` |
+|---|---:|---:|---:|---:|
+| `11.json` | 33.2 MB | 421 KB | **151 KB** (`NS`) | **−64.1%** *(2.8× smaller)* |
+| `14.xlsx` | 13.5 MB | 616 KB | **426 KB** (`NS`) | **−30.7%** |
+| `17.exe` | 1 085 MB | 1 078 MB | **864 MB** (`LRM`) | **−19.9%** *(−220 MB)* |
+| `7.json` | 66.9 MB | 9 320 KB | **7 519 KB** (`NS`, `0.899` b/B) | **−19.3%** |
+| `9.json` | 37.5 MB | 2 199 KB | **1 798 KB** (`NS`) | **−18.3%** |
+| `10.json` | 33.0 MB | 2 143 KB | **1 771 KB** (`NS`) | **−17.4%** |
+| `16.exe` | 335.8 MB | 335.6 MB | **304.7 MB** (`LRM`) | **−9.2%** *(−31.6 MB)* |
+| `13.xlsx` | 9.1 MB | 2 579 KB | **2 491 KB** (`NS+PRE`) | **−3.4%** |
+| `1.pdf` | 22.4 MB | 18 571 KB | **18 104 KB** (`NS+PRE`) | **−2.5%** |
+| `4.pdf` | 20.5 MB | 16 946 KB | **16 655 KB** (`NS+PRE`) | **−1.7%** |
+| `6.docx` | 8.3 MB | 8 045 KB | **7 906 KB** (`LZ+PRE`) | **−1.7%** |
+| `3.pdf` | 30.5 MB | 28 799 KB | **28 743 KB** (`NS+PRE`) | **−0.2%** |
+| `19.dll` / `18.dll` | 377 / 763 MB | **119.7 / 117.6 MB** | 137.4 / 137.9 MB (`LZ`) | +14.7% / +17.3% |
+
+## Build & Run
+
+### CLI & Tests
+```bash
+cargo test --release
+cargo build --release
+./target/release/nscomp c input.json output.nsc -b 32
+./target/release/nscomp d output.nsc restored.json
+./target/release/nscomp t input.json -b 8
+```
+
+### Desktop GUI (Tauri v2)
+```bash
+cd gui/src-tauri
+cargo build --release
+```
+
+## Documentation
+- `docs/ALGORITHM.md` — public technical specification of `BWT-NS`, `NS11`, and `NSCA`
+- `docs/manual.html` — step-by-step visual guide (Russian)
+- `docs/visualizer.html` — interactive visualizer of the `numbers + symbols` algorithm

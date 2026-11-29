@@ -1,0 +1,438 @@
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use nscomp::archive;
+use nscomp::codec::{BlockStats, CompressMode};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Instant;
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size};
+
+#[derive(Clone, Serialize)]
+struct ProgressPayload {
+    stage: String,
+    percent: f64,
+    done_blocks: usize,
+    total_blocks: usize,
+    done_bytes: usize,
+    total_bytes: usize,
+    speed_mb_s: f64,
+}
+
+#[derive(Clone, Serialize)]
+struct GuiEntry {
+    path: String,
+    is_dir: bool,
+    size: u64,
+    compressed_size: Option<u64>,
+    crc32: String,
+}
+
+#[derive(Clone, Serialize)]
+struct GuiArchiveInfo {
+    archive_path: String,
+    format: String,
+    encrypted: bool,
+    archive_size: u64,
+    total_uncompressed: u64,
+    entries: Vec<GuiEntry>,
+}
+
+#[derive(Clone, Serialize)]
+struct GuiPackResult {
+    output_path: String,
+    files_count: usize,
+    dirs_count: usize,
+    input_size: u64,
+    output_size: u64,
+    ratio_percent: f64,
+    elapsed_ms: f64,
+    speed_mb_s: f64,
+    blocks_summary: String,
+    encrypted: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct GuiExtractResult {
+    dest_dir: String,
+    files_count: usize,
+    bytes_extracted: u64,
+    elapsed_ms: f64,
+    speed_mb_s: f64,
+}
+
+fn parse_mode(s: &str) -> CompressMode {
+    match s {
+        "bwt_ns" => CompressMode::BwtNs,
+        "lzp" => CompressMode::Lzp,
+        _ => CompressMode::Auto,
+    }
+}
+
+fn format_blocks(st: BlockStats) -> String {
+    let mut parts = Vec::new();
+    if st.bwt_ns > 0 { parts.push(format!("NS: {}", st.bwt_ns)); }
+    if st.lz > 0 { parts.push(format!("LZ: {}", st.lz)); }
+    if st.lzp > 0 { parts.push(format!("LZP: {}", st.lzp)); }
+    if st.raw > 0 { parts.push(format!("RAW: {}", st.raw)); }
+    if st.precomp > 0 { parts.push(format!("PRE: {}", st.precomp)); }
+    if parts.is_empty() { "—".into() } else { parts.join(" · ") }
+}
+
+fn emit_progress(
+    app: &AppHandle,
+    stage: &str,
+    done_blocks: usize,
+    total_blocks: usize,
+    done_bytes: usize,
+    total_bytes: usize,
+    started: Instant,
+) {
+    let percent = if total_bytes == 0 {
+        100.0
+    } else {
+        ((done_bytes as f64 / total_bytes as f64) * 100.0).min(100.0)
+    };
+    let secs = started.elapsed().as_secs_f64().max(0.0001);
+    let speed_mb_s = (done_bytes as f64 / 1_048_576.0) / secs;
+    let _ = app.emit(
+        "nscomp-progress",
+        ProgressPayload {
+            stage: stage.to_string(),
+            percent,
+            done_blocks,
+            total_blocks,
+            done_bytes,
+            total_bytes,
+            speed_mb_s,
+        },
+    );
+}
+
+#[tauri::command]
+async fn open_archive_info(
+    archive_path: String,
+    password: Option<String>,
+) -> Result<GuiArchiveInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&archive_path);
+        let info = archive::list_any_archive(&p, password.as_deref())?;
+        Ok(GuiArchiveInfo {
+            archive_path,
+            format: info.format,
+            encrypted: info.encrypted,
+            archive_size: info.archive_size,
+            total_uncompressed: info.total_uncompressed,
+            entries: info
+                .entries
+                .into_iter()
+                .map(|e| GuiEntry {
+                    path: e.path,
+                    is_dir: e.is_dir,
+                    size: e.size,
+                    compressed_size: e.compressed_size,
+                    crc32: if e.is_dir || e.crc32 == 0 {
+                        "—".into()
+                    } else {
+                        format!("{:08X}", e.crc32)
+                    },
+                })
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока: {}", e))?
+}
+
+#[tauri::command]
+async fn pack_archive(
+    app: AppHandle,
+    inputs: Vec<String>,
+    output_path: String,
+    algo: String,
+    block_mb: usize,
+    password: Option<String>,
+) -> Result<GuiPackResult, String> {
+    let mode = parse_mode(&algo);
+    let block_size = block_mb.clamp(1, 32) * 1_048_576;
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
+        let out = PathBuf::from(&output_path);
+        let t0 = Instant::now();
+        emit_progress(&app, "Сбор файлов и сжатие...", 0, 0, 0, 1, t0);
+
+        let app_c = app.clone();
+        let summary = archive::create_nsc_archive(
+            &paths,
+            &out,
+            mode,
+            block_size,
+            password.as_deref(),
+            move |db, tb, dbytes, tbytes| {
+                emit_progress(&app_c, "Сжатие блоков (NS12)...", db, tb, dbytes, tbytes, t0);
+            },
+        )?;
+
+        let dt = t0.elapsed().as_secs_f64();
+        let ratio = if summary.total_input_bytes == 0 {
+            100.0
+        } else {
+            (summary.archive_bytes as f64 / summary.total_input_bytes as f64) * 100.0
+        };
+        let speed = (summary.total_input_bytes as f64 / 1_048_576.0) / dt.max(0.0001);
+
+        emit_progress(
+            &app,
+            "Архив успешно создан",
+            1,
+            1,
+            summary.total_input_bytes as usize,
+            summary.total_input_bytes.max(1) as usize,
+            t0,
+        );
+
+        Ok(GuiPackResult {
+            output_path,
+            files_count: summary.files_count,
+            dirs_count: summary.dirs_count,
+            input_size: summary.total_input_bytes,
+            output_size: summary.archive_bytes,
+            ratio_percent: ratio,
+            elapsed_ms: dt * 1000.0,
+            speed_mb_s: speed,
+            blocks_summary: format_blocks(summary.stats),
+            encrypted: summary.encrypted,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока: {}", e))?
+}
+
+#[tauri::command]
+async fn extract_archive(
+    app: AppHandle,
+    archive_path: String,
+    dest_dir: String,
+    password: Option<String>,
+) -> Result<GuiExtractResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let arc = PathBuf::from(&archive_path);
+        let dest = PathBuf::from(&dest_dir);
+        let t0 = Instant::now();
+        emit_progress(&app, "Извлечение и проверка CRC32...", 0, 0, 0, 1, t0);
+
+        let app_c = app.clone();
+        let (files_count, bytes_extracted) = archive::extract_any_archive(
+            &arc,
+            &dest,
+            password.as_deref(),
+            move |db, tb, dbytes, tbytes| {
+                emit_progress(&app_c, "Распаковка...", db, tb, dbytes, tbytes, t0);
+            },
+        )?;
+
+        let dt = t0.elapsed().as_secs_f64();
+        let speed = (bytes_extracted as f64 / 1_048_576.0) / dt.max(0.0001);
+        emit_progress(
+            &app,
+            "Извлечение завершено (CRC32 OK)",
+            1,
+            1,
+            bytes_extracted as usize,
+            bytes_extracted.max(1) as usize,
+            t0,
+        );
+
+        Ok(GuiExtractResult {
+            dest_dir,
+            files_count,
+            bytes_extracted,
+            elapsed_ms: dt * 1000.0,
+            speed_mb_s: speed,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока: {}", e))?
+}
+
+#[tauri::command]
+fn open_in_explorer(path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let p = PathBuf::from(&path);
+        if p.is_dir() {
+            Command::new("explorer")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            Command::new("explorer")
+                .args(["/select,", &path])
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Serialize)]
+struct StartupArgs {
+    mode: String, // "none" | "open" | "queue" | "pack" | "extract-here" | "extract-folder"
+    path: Option<String>,
+    output_path: Option<String>,
+    compact: bool,
+}
+
+fn build_default_nsc_path(src: &str) -> String {
+    let trimmed = src.trim_end_matches(|c| c == '\\' || c == '/');
+    let p = PathBuf::from(trimmed);
+    let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = if p.is_dir() {
+        p.file_name()
+    } else {
+        p.file_stem().or_else(|| p.file_name())
+    }
+    .map(|s| s.to_string_lossy().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "archive".to_string());
+
+    let mut candidate = parent.join(format!("{}.nsc", stem));
+    let mut n = 2usize;
+    while candidate.exists() {
+        candidate = parent.join(format!("{} ({}).nsc", stem, n));
+        n += 1;
+    }
+    candidate.to_string_lossy().to_string()
+}
+
+fn build_extract_dest(src: &str, into_subfolder: bool) -> String {
+    let p = PathBuf::from(src);
+    let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+    if !into_subfolder {
+        return parent.to_string_lossy().to_string();
+    }
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "extracted".to_string());
+    parent.join(stem).to_string_lossy().to_string()
+}
+
+fn parse_startup_args() -> StartupArgs {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() >= 2 {
+        match args[0].as_str() {
+            "--pack" => {
+                let src = args[1].clone();
+                let out = build_default_nsc_path(&src);
+                return StartupArgs {
+                    mode: "pack".into(),
+                    path: Some(src),
+                    output_path: Some(out),
+                    compact: true,
+                };
+            }
+            "--queue" => {
+                return StartupArgs {
+                    mode: "queue".into(),
+                    path: Some(args[1].clone()),
+                    output_path: None,
+                    compact: false,
+                };
+            }
+            "--extract-here" => {
+                let src = args[1].clone();
+                let dest = build_extract_dest(&src, false);
+                return StartupArgs {
+                    mode: "extract-here".into(),
+                    path: Some(src),
+                    output_path: Some(dest),
+                    compact: true,
+                };
+            }
+            "--extract-folder" => {
+                let src = args[1].clone();
+                let dest = build_extract_dest(&src, true);
+                return StartupArgs {
+                    mode: "extract-folder".into(),
+                    path: Some(src),
+                    output_path: Some(dest),
+                    compact: true,
+                };
+            }
+            _ => {}
+        }
+    }
+    if let Some(first) = args.first() {
+        if !first.starts_with('-') {
+            return StartupArgs {
+                mode: "open".into(),
+                path: Some(first.clone()),
+                output_path: None,
+                compact: false,
+            };
+        }
+    }
+    StartupArgs {
+        mode: "none".into(),
+        path: None,
+        output_path: None,
+        compact: false,
+    }
+}
+
+#[tauri::command]
+fn get_startup_args() -> StartupArgs {
+    parse_startup_args()
+}
+
+#[tauri::command]
+fn minimize_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("main") {
+        w.minimize().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn close_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("main") {
+        w.close().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let st = parse_startup_args();
+            if st.compact {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.set_min_size(Some(Size::Logical(LogicalSize::new(400.0, 210.0))));
+                    let _ = w.set_size(Size::Logical(LogicalSize::new(430.0, 224.0)));
+                    let _ = w.set_resizable(false);
+                    let title = if st.mode == "pack" {
+                        "NSComp — Сжатие..."
+                    } else {
+                        "NSComp — Извлечение..."
+                    };
+                    let _ = w.set_title(title);
+                    let _ = w.center();
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_startup_args,
+            open_archive_info,
+            pack_archive,
+            extract_archive,
+            open_in_explorer,
+            minimize_window,
+            close_window
+        ])
+        .run(tauri::generate_context!())
+        .expect("Ошибка запуска NSComp GUI");
+}

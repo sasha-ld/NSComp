@@ -1,0 +1,4387 @@
+use flate2::{Decompress, FlushDecompress, Status};
+use preflate_rs::{preflate_whole_deflate_stream, recreate_whole_deflate_stream, PreflateConfig};
+use std::convert::TryInto;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const MAGIC_V11: &[u8; 4] = b"NS11";
+pub const MAGIC: &[u8; 4] = b"NS12";
+pub const NUM_CAP: usize = 3;
+const NUM_CAP_V2: usize = 5;
+const PRE_LZP_MIN_MATCH: usize = 12;
+const LRM_MIN_MATCH: usize = 128;
+const OP_CONTEXTS: usize = 5;
+const OP_STATE_CONTEXTS: usize = 9;
+const SYM_CONTEXTS: usize = 6;
+const SYM_ALPHABET: usize = 16;
+#[allow(dead_code)]
+const SEG_SIZE_O0: usize = 65_536;
+const SEG_SIZE_O1: usize = 131_072;
+
+const TOK_RUNA: u16 = 0;
+const TOK_RUNB: u16 = 1;
+const TOK_SYM: u16 = 2;
+const TOK_END: u16 = 3;
+const TOK_NUM_BASE: u16 = 4;
+const OP_ALPHABET: usize = TOK_NUM_BASE as usize + NUM_CAP + 1; // 4 + 4 = 8 (n_idx 0..=3)
+
+// Повышенная точность шкалы rANS: 14 бит (M = 16384) -> в 4 раза ниже ошибка квантования
+const RANS_SCALE_BITS: u32 = 14;
+const RANS_M: usize = 1 << RANS_SCALE_BITS; // 16384
+const RANS_L: u32 = 1 << 23;                // (L >> 14) << 8 = 1 << 17; 1<<17 * 16384 = 1<<31 < u32::MAX
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CompressMode {
+    Auto,
+    BwtNs,
+    Lzp,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct BlockStats {
+    pub raw: usize,
+    pub bwt_ns: usize,
+    pub lzp: usize,
+    pub lz: usize,
+    pub precomp: usize,
+}
+
+#[inline]
+fn op_context(prev: u16) -> usize {
+    match prev {
+        TOK_RUNA | TOK_RUNB => 0,
+        TOK_SYM => 1,
+        TOK_END => 4,
+        TOK_NUM_BASE => 2,
+        _ => 3,
+    }
+}
+
+#[inline]
+fn op_state_context(prev: u16, from_sym: bool) -> u8 {
+    match prev {
+        TOK_RUNA | TOK_RUNB => 0,
+        TOK_SYM => if from_sym { 1 } else { 2 },
+        TOK_NUM_BASE => if from_sym { 3 } else { 4 },
+        TOK_END => if from_sym { 5 } else { 6 },
+        _ => if from_sym { 7 } else { 8 },
+    }
+}
+
+#[inline]
+fn sym_len_context(eligible_len: usize) -> u8 {
+    match eligible_len {
+        0..=2 => 0,
+        3..=4 => 1,
+        5..=8 => 2,
+        9..=16 => 3,
+        17..=32 => 4,
+        _ => 5,
+    }
+}
+
+// 16-символьное кодирование ранга 0..=255 + доп. биты (минимальная таблица rANS)
+#[allow(dead_code)]
+#[inline]
+fn encode_sym_rank(rank: usize) -> (u16, u32, u8) {
+    match rank {
+        0..=7 => (rank as u16, 0, 0),
+        8..=9 => (8, (rank - 8) as u32, 1),
+        10..=11 => (9, (rank - 10) as u32, 1),
+        12..=15 => (10, (rank - 12) as u32, 2),
+        16..=23 => (11, (rank - 16) as u32, 3),
+        24..=39 => (12, (rank - 24) as u32, 4),
+        40..=71 => (13, (rank - 40) as u32, 5),
+        72..=135 => (14, (rank - 72) as u32, 6),
+        _ => (15, (rank - 136) as u32, 7),
+    }
+}
+
+#[inline]
+fn sym_rank_base_bits(sym: u16) -> (usize, u8) {
+    match sym {
+        0..=7 => (sym as usize, 0),
+        8 => (8, 1),
+        9 => (10, 1),
+        10 => (12, 2),
+        11 => (16, 3),
+        12 => (24, 4),
+        13 => (40, 5),
+        14 => (72, 6),
+        _ => (136, 7),
+    }
+}
+
+#[allow(dead_code)]
+struct BitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { bytes: Vec::new(), cur: 0, bits: 0 }
+    }
+    #[inline]
+    fn push(&mut self, val: u32, nbits: u8) {
+        for i in 0..nbits {
+            if ((val >> i) & 1) != 0 {
+                self.cur |= 1 << self.bits;
+            }
+            self.bits += 1;
+            if self.bits == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bits = 0;
+            }
+        }
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
+}
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    byte_pos: usize,
+    bit_pos: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, byte_pos: 0, bit_pos: 0 }
+    }
+    #[inline]
+    fn read(&mut self, nbits: u8) -> Result<usize, String> {
+        let mut val = 0usize;
+        for i in 0..nbits {
+            if self.byte_pos >= self.bytes.len() {
+                return Err("Неожиданный конец битового потока sym_extra".into());
+            }
+            let bit = (self.bytes[self.byte_pos] >> self.bit_pos) & 1;
+            val |= (bit as usize) << i;
+            self.bit_pos += 1;
+            if self.bit_pos == 8 {
+                self.bit_pos = 0;
+                self.byte_pos += 1;
+            }
+        }
+        Ok(val)
+    }
+}
+
+fn slice_entropies(s: &[u8]) -> (f64, f64) {
+    let n = s.len();
+    if n < 2 {
+        return (0.0, 0.0);
+    }
+    let mut cnt0 = [0u32; 256];
+    let mut cnt_d = [0u32; 256];
+    cnt0[s[0] as usize] += 1;
+    for i in 1..n {
+        let b = s[i];
+        cnt0[b as usize] += 1;
+        cnt_d[b.wrapping_sub(s[i - 1]) as usize] += 1;
+    }
+    let t0 = n as f64;
+    let td = (n - 1) as f64;
+    let mut h0 = 0.0f64;
+    let mut hd = 0.0f64;
+    for i in 0..256 {
+        if cnt0[i] > 0 {
+            let p = (cnt0[i] as f64) / t0;
+            h0 -= p * p.log2();
+        }
+        if cnt_d[i] > 0 {
+            let p = (cnt_d[i] as f64) / td;
+            hd -= p * p.log2();
+        }
+    }
+    (h0, hd)
+}
+
+// Сверхбыстрый фазонезависимый пробник дальних 8-байтных повторов (content-defined anchor: v & 0x0F == 0)
+// Ловит повторы с ЛЮБЫМ периодом (включая 65 537 и другие некратные 16) за ~0.5 мс/МБ!
+fn has_long_repeats(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 64 {
+        return false;
+    }
+    let mut table = vec![u32::MAX; 65_536];
+    let mut hits = 0usize;
+    for i in 4..=n - 8 {
+        let v = u32::from_ne_bytes([data[i - 4], data[i - 3], data[i - 2], data[i - 1]]);
+        if (v & 0x0F) != 0 {
+            continue;
+        }
+        let h = (v.wrapping_mul(0x9E37_79B1) >> 16) as usize;
+        let prev = table[h];
+        table[h] = i as u32;
+        if prev != u32::MAX {
+            let p = prev as usize;
+            if data[p..p + 8] == data[i..i + 8] {
+                hits += 1;
+                if hits >= 4 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+enum NoiseClass {
+    Normal,
+    MixedTailNoise, // Начало сжимаемо (напр. MZ-загрузчик), середина и конец — криптошум -> только LZP vs RAW
+    PureNoise,      // Весь блок криптошум без повторов -> сразу RAW
+}
+
+fn classify_noise(data: &[u8]) -> NoiseClass {
+    let n = data.len();
+    if n < 65_536 {
+        return NoiseClass::Normal;
+    }
+    // 8 равномерных срезов по 4 КБ: не срывается в тяжёлый BWT из-за случайных 200Б заголовков в PDF!
+    // Смещение Шеннона на 4 КБ равномерного шума ~ -0.045 бит -> шум даёт ~7.955 бит/байт
+    const WINDOWS: usize = 8;
+    const SL: usize = 4_096;
+    let step = (n - SL) / (WINDOWS - 1);
+    let mut noisy_cnt = 0usize;
+    for w in 0..WINDOWS {
+        let off = w * step;
+        let (h0, hd) = slice_entropies(&data[off..off + SL]);
+        if h0 > 7.925 && hd > 7.915 {
+            noisy_cnt += 1;
+        }
+    }
+    if noisy_cnt == WINDOWS {
+        if has_long_repeats(data) {
+            NoiseClass::MixedTailNoise
+        } else {
+            NoiseClass::PureNoise
+        }
+    } else if noisy_cnt >= 6 {
+        NoiseClass::MixedTailNoise
+    } else {
+        NoiseClass::Normal
+    }
+}
+
+// --- UTF-8-безопасный детектор бинарного блока по 8 срезам (~0.1 мс) ---
+// Не ломается на 30-байтных заголовках PK\x03\x04 внутри .xlsx/.docx/Preflate и на русском/CJK UTF-8 тексте!
+pub(crate) fn is_binary_block(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 256 {
+        return false;
+    }
+    if e8e9_should_apply(data) {
+        return true;
+    }
+
+    const WINDOWS: usize = 8;
+    const SL: usize = 2048;
+    let mut total_bytes = 0usize;
+    let mut text_bytes = 0usize;
+    let mut zero_bytes = 0usize;
+
+    let count_slice = |s: &[u8], total: &mut usize, text: &mut usize, zeros: &mut usize| {
+        let len = s.len();
+        *total += len;
+        let mut i = 0usize;
+        while i < len {
+            let b = s[i];
+            if b == 0 {
+                *zeros += 1;
+                i += 1;
+            } else if (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t' {
+                *text += 1;
+                i += 1;
+            } else if (b & 0xE0) == 0xC0 && i + 1 < len && (s[i + 1] & 0xC0) == 0x80 && b >= 0xC2 {
+                *text += 2;
+                i += 2;
+            } else if (b & 0xF0) == 0xE0
+                && i + 2 < len
+                && (s[i + 1] & 0xC0) == 0x80
+                && (s[i + 2] & 0xC0) == 0x80
+            {
+                *text += 3;
+                i += 3;
+            } else if (b & 0xF8) == 0xF0
+                && i + 3 < len
+                && b <= 0xF4
+                && (s[i + 1] & 0xC0) == 0x80
+                && (s[i + 2] & 0xC0) == 0x80
+                && (s[i + 3] & 0xC0) == 0x80
+            {
+                *text += 4;
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+    };
+
+    if n <= WINDOWS * SL {
+        count_slice(data, &mut total_bytes, &mut text_bytes, &mut zero_bytes);
+    } else {
+        let step = (n - SL) / (WINDOWS - 1);
+        for w in 0..WINDOWS {
+            let off = w * step;
+            count_slice(&data[off..off + SL], &mut total_bytes, &mut text_bytes, &mut zero_bytes);
+        }
+    }
+
+    // Если >= 80% байтов по всему блоку — текст/UTF-8 (даже при наличии PK-заголовков!), это текстовый блок -> BWT-NS!
+    if text_bytes * 100 >= total_bytes * 80 {
+        return false;
+    }
+    zero_bytes > total_bytes / 512 || text_bytes * 100 < total_bytes * 70
+}
+
+// --- Биективный Byte-Shuffle (stride = 2, 4, 8) для массивов f16/f32/f64, PCM и таблиц ---
+fn stride_delta_entropy(s: &[u8], stride: usize) -> f64 {
+    let n = s.len();
+    if n <= stride {
+        return 8.0;
+    }
+    let mut cnt = [0u32; 256];
+    let total = n - stride;
+    for i in stride..n {
+        cnt[s[i].wrapping_sub(s[i - stride]) as usize] += 1;
+    }
+    let tf = total as f64;
+    let mut h = 0.0f64;
+    for &c in &cnt {
+        if c > 0 {
+            let p = (c as f64) / tf;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
+fn choose_byte_shuffle_stride(data: &[u8]) -> usize {
+    let n = data.len();
+    if n < 4096 {
+        return 1;
+    }
+    let sl = n.min(16_384);
+    let off = (n - sl) / 2;
+    let sample = &data[off..off + sl];
+    let hd1 = stride_delta_entropy(sample, 1);
+    let mut best_s = 1usize;
+    let mut best_h = hd1 - 0.45;
+    for &s in &[2usize, 4, 8, 16] {
+        let hs = stride_delta_entropy(sample, s);
+        if hs < best_h {
+            best_h = hs;
+            best_s = s;
+        }
+    }
+    best_s
+}
+
+fn byte_shuffle_encode(data: &[u8], stride: usize) -> Vec<u8> {
+    let n = data.len();
+    let mut out = Vec::with_capacity(n);
+    for lane in 0..stride {
+        let mut i = lane;
+        while i < n {
+            out.push(data[i]);
+            i += stride;
+        }
+    }
+    out
+}
+
+fn byte_shuffle_decode(data: &[u8], stride: usize) -> Vec<u8> {
+    let n = data.len();
+    let mut out = vec![0u8; n];
+    let mut pos = 0usize;
+    for lane in 0..stride {
+        let mut i = lane;
+        while i < n {
+            out[i] = data[pos];
+            pos += 1;
+            i += stride;
+        }
+    }
+    out
+}
+
+// --- Биективный x86/x64 фильтр (E8/E9 + 0F 80..8F Jcc + 48/4C 8D RIP-LEA + FF 15/25 RIP-CALL/JMP) ---
+#[inline]
+fn x64_transform_rel32(buf: &mut [u8], disp_off: usize, pos: i32, n: i32, encode: bool) {
+    let v = i32::from_le_bytes(buf[disp_off..disp_off + 4].try_into().unwrap());
+    let nv = if encode {
+        if v >= -pos && v < n - pos {
+            v + pos
+        } else if v >= n - pos && v < n {
+            v - n
+        } else {
+            return;
+        }
+    } else {
+        if v >= 0 && v < n {
+            v - pos
+        } else if v >= -pos && v < 0 {
+            v + n
+        } else {
+            return;
+        }
+    };
+    buf[disp_off..disp_off + 4].copy_from_slice(&nv.to_le_bytes());
+}
+
+fn x64_filter_pass(buf: &mut [u8], encode: bool) {
+    let n = buf.len() as i32;
+    let len = buf.len();
+    let mut i = 0usize;
+    while i < len {
+        let b0 = buf[i];
+        if (b0 == 0xE8 || b0 == 0xE9) && i + 5 <= len {
+            x64_transform_rel32(buf, i + 1, i as i32, n, encode);
+            i += 5;
+        } else if b0 == 0x0F && i + 6 <= len && (0x80..=0x8F).contains(&buf[i + 1]) {
+            x64_transform_rel32(buf, i + 2, i as i32, n, encode);
+            i += 6;
+        } else if (b0 == 0x48 || b0 == 0x4C)
+            && i + 7 <= len
+            && buf[i + 1] == 0x8D
+            && (buf[i + 2] & 0xC7) == 0x05
+        {
+            x64_transform_rel32(buf, i + 3, i as i32, n, encode);
+            i += 7;
+        } else if b0 == 0xFF && i + 6 <= len && (buf[i + 1] == 0x15 || buf[i + 1] == 0x25) {
+            x64_transform_rel32(buf, i + 2, i as i32, n, encode);
+            i += 6;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// --- Биективный x86/x64 фильтр E8/E9 (CALL/JMP, 0 бит оверхеда) ---
+fn e8e9_should_apply(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 16_384 {
+        return false;
+    }
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    while i + 5 <= n {
+        let op = data[i];
+        if op == 0xE8 || op == 0xE9 {
+            let hi = data[i + 4];
+            if hi == 0x00 || hi == 0xFF {
+                hits += 1;
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+    hits >= 64 && hits * 2000 >= n
+}
+
+fn e8e9_encode(buf: &mut [u8]) {
+    let n = buf.len() as i32;
+    let mut i = 0usize;
+    while i + 5 <= buf.len() {
+        let op = buf[i];
+        if op == 0xE8 || op == 0xE9 {
+            let pos = i as i32;
+            let v = i32::from_le_bytes(buf[i + 1..i + 5].try_into().unwrap());
+            if v >= -pos && v < n - pos {
+                buf[i + 1..i + 5].copy_from_slice(&(v + pos).to_le_bytes());
+            } else if v >= n - pos && v < n {
+                buf[i + 1..i + 5].copy_from_slice(&(v - n).to_le_bytes());
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn e8e9_decode(buf: &mut [u8]) {
+    let n = buf.len() as i32;
+    let mut i = 0usize;
+    while i + 5 <= buf.len() {
+        let op = buf[i];
+        if op == 0xE8 || op == 0xE9 {
+            let pos = i as i32;
+            let v = i32::from_le_bytes(buf[i + 1..i + 5].try_into().unwrap());
+            if v >= 0 && v < n {
+                buf[i + 1..i + 5].copy_from_slice(&(v - pos).to_le_bytes());
+            } else if v >= -pos && v < 0 {
+                buf[i + 1..i + 5].copy_from_slice(&(v + n).to_le_bytes());
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// --- Префильтр Pre-BWT LZP(min_match = 12) с редчайшим байтом как escape (архитектура libbsc) ---
+fn pre_lzp_encode(data: &[u8]) -> Option<(Vec<u8>, u8)> {
+    let n = data.len();
+    if n < 4096 {
+        return None;
+    }
+    let mut counts = [0u32; 256];
+    for &b in data {
+        counts[b as usize] += 1;
+    }
+    let mut esc = 0u8;
+    let mut min_c = u32::MAX;
+    for b in 0..256usize {
+        if counts[b] < min_c {
+            min_c = counts[b];
+            esc = b as u8;
+            if min_c == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut table = vec![u32::MAX; 262_144];
+    let mut out = Vec::with_capacity(n);
+
+    let init = n.min(4);
+    for &b in &data[..init] {
+        out.push(b);
+        if b == esc {
+            out.push(0);
+        }
+    }
+
+    let mut i = init;
+    while i < n {
+        let h = lzp_hash4(data, i);
+        let pred = table[h];
+        table[h] = i as u32;
+
+        let mut mlen = 0usize;
+        if pred != u32::MAX {
+            let p = pred as usize;
+            while i + mlen < n && data[p + mlen] == data[i + mlen] {
+                mlen += 1;
+            }
+        }
+
+        if mlen >= PRE_LZP_MIN_MATCH {
+            out.push(esc);
+            let mut rem = mlen - PRE_LZP_MIN_MATCH + 1;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+            i += mlen;
+        } else {
+            let b = data[i];
+            out.push(b);
+            if b == esc {
+                out.push(0);
+            }
+            i += 1;
+        }
+    }
+
+    if out.len() < n * 95 / 100 {
+        Some((out, esc))
+    } else {
+        None
+    }
+}
+
+fn pre_lzp_decode(inp: &[u8], esc: u8, orig_len: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(orig_len);
+    let mut table = vec![u32::MAX; 262_144];
+    let mut ptr = 0usize;
+
+    let init = orig_len.min(4);
+    for _ in 0..init {
+        if ptr >= inp.len() {
+            return Err("Повреждённый Pre-LZP поток (init)".into());
+        }
+        let b = inp[ptr];
+        ptr += 1;
+        if b == esc {
+            if ptr >= inp.len() || inp[ptr] != 0 {
+                return Err("Некорректный escape в Pre-LZP (init)".into());
+            }
+            ptr += 1;
+        }
+        out.push(b);
+    }
+
+    while out.len() < orig_len {
+        let pos = out.len();
+        let h = lzp_hash4(&out, pos);
+        let pred = table[h];
+        table[h] = pos as u32;
+
+        if ptr >= inp.len() {
+            return Err("Неожиданный конец Pre-LZP потока".into());
+        }
+        let b = inp[ptr];
+        ptr += 1;
+
+        if b != esc {
+            out.push(b);
+        } else {
+            if ptr >= inp.len() {
+                return Err("Неожиданный конец escape в Pre-LZP".into());
+            }
+            let code = inp[ptr];
+            ptr += 1;
+            if code == 0 {
+                out.push(esc);
+            } else {
+                if pred == u32::MAX {
+                    return Err("Пустая ссылка в Pre-LZP декодере".into());
+                }
+                let mut total = 0usize;
+                let mut cur = code;
+                while cur == 255 {
+                    total += 255;
+                    if ptr >= inp.len() {
+                        return Err("Повреждённая длина совпадения Pre-LZP".into());
+                    }
+                    cur = inp[ptr];
+                    ptr += 1;
+                }
+                total += cur as usize;
+                let mlen = PRE_LZP_MIN_MATCH - 1 + total;
+                let p = pred as usize;
+                for k in 0..mlen {
+                    let byte = out[p + k];
+                    out.push(byte);
+                }
+            }
+        }
+    }
+
+    if out.len() != orig_len {
+        return Err(format!("Ошибка длины Pre-LZP: {} != {}", out.len(), orig_len));
+    }
+    Ok(out)
+}
+
+fn apply_bwt_prefilters(data: &[u8]) -> (Vec<u8>, u8, u8) {
+    let mut flags = 0u8;
+    let mut esc = 0u8;
+
+    let mut work_buf: Option<Vec<u8>> = None;
+    if e8e9_should_apply(data) {
+        let mut buf = data.to_vec();
+        x64_filter_pass(&mut buf, true);
+        work_buf = Some(buf);
+        flags |= 4; // расширенный x86-64 фильтр (E8/E9 + Jcc + RIP-LEA + FF 15/25)
+    } else if is_binary_block(data) {
+        // Byte-Shuffle (stride 2/4/8/16) только для бинарных блоков (не ломает 2-байтный русский UTF-8!)
+        let stride = choose_byte_shuffle_stride(data);
+        if stride > 1 {
+            work_buf = Some(byte_shuffle_encode(data, stride));
+            flags |= match stride {
+                2 => 1 << 3,
+                4 => 2 << 3,
+                8 => 3 << 3,
+                16 => 4 << 3,
+                _ => 0,
+            };
+        }
+    }
+
+    let cur_slice: &[u8] = match &work_buf {
+        Some(b) => b.as_slice(),
+        None => data,
+    };
+    if let Some((lzp_buf, e)) = pre_lzp_encode(cur_slice) {
+        work_buf = Some(lzp_buf);
+        esc = e;
+        flags |= 2;
+    }
+
+    let final_buf = match work_buf {
+        Some(b) => b,
+        None => data.to_vec(),
+    };
+    (final_buf, flags, esc)
+}
+
+fn wrap_filtered_payload(flags: u8, esc: u8, filtered_len: usize, inner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + inner.len());
+    out.push(flags);
+    if (flags & 2) != 0 {
+        out.push(esc);
+        write_varint(&mut out, filtered_len);
+    }
+    out.extend_from_slice(inner);
+    out
+}
+
+fn write_varint(out: &mut Vec<u8>, mut val: usize) {
+    loop {
+        let mut b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, String> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= data.len() {
+            return Err("Неожиданный конец файла при чтении varint".into());
+        }
+        let b = data[*pos];
+        *pos += 1;
+        val |= ((b & 0x7F) as usize) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("Слишком большой varint".into());
+        }
+    }
+}
+
+fn normalize_freqs(counts: &[usize]) -> Vec<u16> {
+    let total: usize = counts.iter().sum();
+    let mut freqs = vec![0u16; counts.len()];
+    if total == 0 {
+        return freqs;
+    }
+
+    let mut sum = 0usize;
+    let mut rem: Vec<(usize, u128)> = Vec::new();
+    for (i, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            let scaled = (c as u128) * (RANS_M as u128);
+            let f = (scaled / (total as u128)).max(1) as usize;
+            freqs[i] = f as u16;
+            sum += f;
+            rem.push((i, scaled % (total as u128)));
+        }
+    }
+
+    if sum < RANS_M {
+        // Раздаём остаток символам с наибольшим дробным остатком
+        rem.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut need = RANS_M - sum;
+        let mut idx = 0;
+        while need > 0 {
+            let sym = rem[idx % rem.len()].0;
+            freqs[sym] += 1;
+            need -= 1;
+            idx += 1;
+        }
+    } else if sum > RANS_M {
+        let mut excess = sum - RANS_M;
+        while excess > 0 {
+            let best = freqs
+                .iter()
+                .enumerate()
+                .filter(|&(_, &f)| f > 1)
+                .max_by_key(|&(_, &f)| f)
+                .map(|(i, _)| i)
+                .unwrap();
+            let take = excess.min((freqs[best] - 1) as usize);
+            freqs[best] -= take as u16;
+            excess -= take;
+        }
+    }
+    freqs
+}
+
+// --- Универсальный u16 rANS (14-бит, последняя частота = M - sum) ---
+fn rans_encode_u16(tokens: &[u16], alphabet_size: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, tokens.len());
+    if tokens.is_empty() {
+        return out;
+    }
+
+    let mut counts = vec![0usize; alphabet_size];
+    for &t in tokens {
+        counts[t as usize] += 1;
+    }
+    let freqs = normalize_freqs(&counts);
+
+    let nonzero: Vec<(usize, u16)> = freqs
+        .iter()
+        .enumerate()
+        .filter(|&(_, &f)| f > 0)
+        .map(|(i, &f)| (i, f))
+        .collect();
+
+    if nonzero.len() == 1 {
+        write_varint(&mut out, 1);
+        write_varint(&mut out, nonzero[0].0);
+        return out;
+    }
+
+    write_varint(&mut out, nonzero.len());
+    for (idx, &(sym, f)) in nonzero.iter().enumerate() {
+        write_varint(&mut out, sym);
+        if idx + 1 < nonzero.len() {
+            write_varint(&mut out, f as usize);
+        }
+    }
+
+    let mut cum = vec![0u32; alphabet_size + 1];
+    for i in 0..alphabet_size {
+        cum[i + 1] = cum[i] + freqs[i] as u32;
+    }
+
+    let mut x: u32 = RANS_L;
+    let mut buf: Vec<u8> = Vec::with_capacity(tokens.len() / 2 + 8);
+    let step_shift = (RANS_L >> RANS_SCALE_BITS) << 8;
+
+    for &t in tokens.iter().rev() {
+        let s = t as usize;
+        let freq = freqs[s] as u32;
+        let start = cum[s];
+        let x_max = step_shift * freq;
+        while x >= x_max {
+            buf.push((x & 0xFF) as u8);
+            x >>= 8;
+        }
+        x = ((x / freq) << RANS_SCALE_BITS) + (x % freq) + start;
+    }
+
+    buf.push((x & 0xFF) as u8);
+    buf.push(((x >> 8) & 0xFF) as u8);
+    buf.push(((x >> 16) & 0xFF) as u8);
+    buf.push(((x >> 24) & 0xFF) as u8);
+    buf.reverse();
+
+    write_varint(&mut out, buf.len());
+    out.extend_from_slice(&buf);
+    out
+}
+
+fn rans_decode_u16(data: &[u8], pos: &mut usize, alphabet_size: usize) -> Result<Vec<u16>, String> {
+    let count = read_varint(data, pos)?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let nonzero_len = read_varint(data, pos)?;
+    if nonzero_len == 0 {
+        return Err("Пустая таблица частот rANS".into());
+    }
+    if nonzero_len == 1 {
+        let sym = read_varint(data, pos)? as u16;
+        return Ok(vec![sym; count]);
+    }
+
+    let mut freqs = vec![0u32; alphabet_size];
+    let mut sum_prev = 0u32;
+    for idx in 0..nonzero_len {
+        let sym = read_varint(data, pos)?;
+        if sym >= alphabet_size {
+            return Err("Символ вне алфавита rANS".into());
+        }
+        let f = if idx + 1 < nonzero_len {
+            let v = read_varint(data, pos)? as u32;
+            sum_prev += v;
+            v
+        } else {
+            if sum_prev >= RANS_M as u32 {
+                return Err("Сумма частот rANS >= M".into());
+            }
+            (RANS_M as u32) - sum_prev
+        };
+        freqs[sym] = f;
+    }
+
+    let mut cum = vec![0u32; alphabet_size + 1];
+    let mut slot_to_sym = vec![0u16; RANS_M];
+    for s in 0..alphabet_size {
+        cum[s + 1] = cum[s] + freqs[s];
+        let start = cum[s] as usize;
+        let end = cum[s + 1] as usize;
+        if end > RANS_M {
+            return Err("Некорректная сумма частот rANS".into());
+        }
+        for slot in start..end {
+            slot_to_sym[slot] = s as u16;
+        }
+    }
+    if cum[alphabet_size] as usize != RANS_M {
+        return Err("Сумма частот rANS не равна M".into());
+    }
+
+    let buf_len = read_varint(data, pos)?;
+    if buf_len < 4 || *pos + buf_len > data.len() {
+        return Err("Повреждённый rANS-поток".into());
+    }
+    let buf = &data[*pos..*pos + buf_len];
+    *pos += buf_len;
+
+    let mut x = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+    let mut ptr = 4usize;
+    let mask = (RANS_M - 1) as u32;
+
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let slot = (x & mask) as usize;
+        let sym = slot_to_sym[slot];
+        let s = sym as usize;
+        let freq = freqs[s];
+        let start = cum[s];
+        x = freq * (x >> RANS_SCALE_BITS) + (slot as u32 - start);
+        while x < RANS_L && ptr < buf.len() {
+            x = (x << 8) | (buf[ptr] as u32);
+            ptr += 1;
+        }
+        out.push(sym);
+    }
+
+    Ok(out)
+}
+
+// --- Сегментный Order-0 rANS (адаптация к локальным зонам BWT) ---
+fn rans_encode_seg0(tokens: &[u16], alphabet_size: usize, seg_size: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    if tokens.is_empty() {
+        write_varint(&mut out, 0);
+        return out;
+    }
+    let num_segs = (tokens.len() + seg_size - 1) / seg_size;
+    write_varint(&mut out, num_segs);
+    for chunk in tokens.chunks(seg_size) {
+        let seg = rans_encode_u16(chunk, alphabet_size);
+        out.extend_from_slice(&seg);
+    }
+    out
+}
+
+fn rans_decode_seg0(data: &[u8], pos: &mut usize, alphabet_size: usize) -> Result<Vec<u16>, String> {
+    let num_segs = read_varint(data, pos)?;
+    let mut out = Vec::new();
+    for _ in 0..num_segs {
+        let seg = rans_decode_u16(data, pos, alphabet_size)?;
+        out.extend_from_slice(&seg);
+    }
+    Ok(out)
+}
+
+// --- Обобщённый контекстный rANS (1 сегмент с явными контекстами ctx_of) ---
+#[allow(dead_code)]
+fn rans_encode_ctx_chunk(
+    tokens: &[u16],
+    ctx_of: &[u8],
+    alphabet_size: usize,
+    num_ctx: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_varint(&mut out, tokens.len());
+    if tokens.is_empty() {
+        return out;
+    }
+
+    let mut counts = vec![vec![0usize; alphabet_size]; num_ctx];
+    for i in 0..tokens.len() {
+        counts[ctx_of[i] as usize][tokens[i] as usize] += 1;
+    }
+
+    let mut freqs = Vec::with_capacity(num_ctx);
+    let mut cums = Vec::with_capacity(num_ctx);
+    for c in 0..num_ctx {
+        let f = normalize_freqs(&counts[c]);
+        let nonzero: Vec<(usize, u16)> = f
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v > 0)
+            .map(|(i, &v)| (i, v))
+            .collect();
+        write_varint(&mut out, nonzero.len());
+        for (idx, &(sym, v)) in nonzero.iter().enumerate() {
+            write_varint(&mut out, sym);
+            if idx + 1 < nonzero.len() {
+                write_varint(&mut out, v as usize);
+            }
+        }
+
+        let mut cum = vec![0u32; alphabet_size + 1];
+        for i in 0..alphabet_size {
+            cum[i + 1] = cum[i] + f[i] as u32;
+        }
+        freqs.push(f);
+        cums.push(cum);
+    }
+
+    let mut x: u32 = RANS_L;
+    let mut buf: Vec<u8> = Vec::with_capacity(tokens.len() / 2 + 8);
+    let step_shift = (RANS_L >> RANS_SCALE_BITS) << 8;
+
+    for i in (0..tokens.len()).rev() {
+        let c = ctx_of[i] as usize;
+        let s = tokens[i] as usize;
+        let freq = freqs[c][s] as u32;
+        let start = cums[c][s];
+        let x_max = step_shift * freq;
+        while x >= x_max {
+            buf.push((x & 0xFF) as u8);
+            x >>= 8;
+        }
+        x = ((x / freq) << RANS_SCALE_BITS) + (x % freq) + start;
+    }
+
+    buf.push((x & 0xFF) as u8);
+    buf.push(((x >> 8) & 0xFF) as u8);
+    buf.push(((x >> 16) & 0xFF) as u8);
+    buf.push(((x >> 24) & 0xFF) as u8);
+    buf.reverse();
+
+    write_varint(&mut out, buf.len());
+    out.extend_from_slice(&buf);
+    out
+}
+
+#[allow(dead_code)]
+fn rans_encode_seg_order1(
+    tokens: &[u16],
+    alphabet_size: usize,
+    num_ctx: usize,
+    seg_size: usize,
+    ctx_fn: fn(u16) -> usize,
+    init_prev: u16,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if tokens.is_empty() {
+        write_varint(&mut out, 0);
+        return out;
+    }
+    let num_segs = (tokens.len() + seg_size - 1) / seg_size;
+    write_varint(&mut out, num_segs);
+    let mut ctx_of = Vec::with_capacity(seg_size);
+    for chunk in tokens.chunks(seg_size) {
+        ctx_of.clear();
+        let mut prev = init_prev;
+        for &t in chunk {
+            ctx_of.push(ctx_fn(prev) as u8);
+            prev = t;
+        }
+        let seg = rans_encode_ctx_chunk(chunk, &ctx_of, alphabet_size, num_ctx);
+        out.extend_from_slice(&seg);
+    }
+    out
+}
+
+fn rans_decode_seg_order1(
+    data: &[u8],
+    pos: &mut usize,
+    alphabet_size: usize,
+    num_ctx: usize,
+    ctx_fn: fn(u16) -> usize,
+    init_prev: u16,
+) -> Result<Vec<u16>, String> {
+    let num_segs = read_varint(data, pos)?;
+    let mut out = Vec::new();
+    let mask = (RANS_M - 1) as u32;
+
+    for _ in 0..num_segs {
+        let count = read_varint(data, pos)?;
+        if count == 0 {
+            continue;
+        }
+        let mut freqs = vec![vec![0u32; alphabet_size]; num_ctx];
+        let mut cums = vec![vec![0u32; alphabet_size + 1]; num_ctx];
+        let mut slot_to_sym = vec![vec![0u16; RANS_M]; num_ctx];
+
+        for c in 0..num_ctx {
+            let nonzero_len = read_varint(data, pos)?;
+            let mut sum_prev = 0u32;
+            for idx in 0..nonzero_len {
+                let sym = read_varint(data, pos)?;
+                if sym >= alphabet_size {
+                    return Err("Символ вне алфавита Order-1 rANS".into());
+                }
+                let f = if idx + 1 < nonzero_len {
+                    let v = read_varint(data, pos)? as u32;
+                    sum_prev += v;
+                    v
+                } else {
+                    if sum_prev >= RANS_M as u32 {
+                        return Err("Сумма частот Order-1 rANS >= M".into());
+                    }
+                    (RANS_M as u32) - sum_prev
+                };
+                freqs[c][sym] = f;
+            }
+            if nonzero_len > 0 {
+                for s in 0..alphabet_size {
+                    cums[c][s + 1] = cums[c][s] + freqs[c][s];
+                    let start = cums[c][s] as usize;
+                    let end = cums[c][s + 1] as usize;
+                    if end > RANS_M {
+                        return Err("Некорректная сумма частот Order-1 rANS".into());
+                    }
+                    for slot in start..end {
+                        slot_to_sym[c][slot] = s as u16;
+                    }
+                }
+            }
+        }
+
+        let buf_len = read_varint(data, pos)?;
+        if buf_len < 4 || *pos + buf_len > data.len() {
+            return Err("Повреждённый Order-1 rANS-поток".into());
+        }
+        let buf = &data[*pos..*pos + buf_len];
+        *pos += buf_len;
+
+        let mut x = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+        let mut ptr = 4usize;
+        let mut prev = init_prev;
+        out.reserve(count);
+        for _ in 0..count {
+            let c = ctx_fn(prev);
+            let slot = (x & mask) as usize;
+            let sym = slot_to_sym[c][slot];
+            let s = sym as usize;
+            let freq = freqs[c][s];
+            let start = cums[c][s];
+            x = freq * (x >> RANS_SCALE_BITS) + (slot as u32 - start);
+            while x < RANS_L && ptr < buf.len() {
+                x = (x << 8) | (buf[ptr] as u32);
+                ptr += 1;
+            }
+            out.push(sym);
+            prev = sym;
+        }
+    }
+    Ok(out)
+}
+
+// --- Сегментный контекстный rANS для sym_tokens (контекст = eligible.len()) ---
+#[allow(dead_code)]
+fn rans_encode_ctx_seg(
+    tokens: &[u16],
+    ctxs: &[u8],
+    alphabet_size: usize,
+    num_ctx: usize,
+    seg_size: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if tokens.is_empty() {
+        write_varint(&mut out, 0);
+        return out;
+    }
+    let num_segs = (tokens.len() + seg_size - 1) / seg_size;
+    write_varint(&mut out, num_segs);
+    for (t_chunk, c_chunk) in tokens.chunks(seg_size).zip(ctxs.chunks(seg_size)) {
+        let seg = rans_encode_ctx_chunk(t_chunk, c_chunk, alphabet_size, num_ctx);
+        out.extend_from_slice(&seg);
+    }
+    out
+}
+
+struct RansCtxSeg {
+    count: usize,
+    freqs: Vec<Vec<u32>>,
+    cums: Vec<Vec<u32>>,
+    slot_to_sym: Vec<Vec<u16>>,
+    buf: Vec<u8>,
+    x: u32,
+    ptr: usize,
+    rem: usize,
+}
+
+struct RansCtxSegDecoder {
+    segs: Vec<RansCtxSeg>,
+    seg_idx: usize,
+}
+
+impl RansCtxSegDecoder {
+    fn parse(
+        data: &[u8],
+        pos: &mut usize,
+        alphabet_size: usize,
+        num_ctx: usize,
+    ) -> Result<Self, String> {
+        let num_segs = read_varint(data, pos)?;
+        let mut segs = Vec::with_capacity(num_segs);
+        for _ in 0..num_segs {
+            let count = read_varint(data, pos)?;
+            if count == 0 {
+                continue;
+            }
+            let mut freqs = vec![vec![0u32; alphabet_size]; num_ctx];
+            let mut cums = vec![vec![0u32; alphabet_size + 1]; num_ctx];
+            let mut slot_to_sym = vec![vec![0u16; RANS_M]; num_ctx];
+
+            for c in 0..num_ctx {
+                let nonzero_len = read_varint(data, pos)?;
+                let mut sum_prev = 0u32;
+                for idx in 0..nonzero_len {
+                    let sym = read_varint(data, pos)?;
+                    if sym >= alphabet_size {
+                        return Err("Символ вне алфавита ctx-rANS".into());
+                    }
+                    let f = if idx + 1 < nonzero_len {
+                        let v = read_varint(data, pos)? as u32;
+                        sum_prev += v;
+                        v
+                    } else {
+                        if sum_prev >= RANS_M as u32 {
+                            return Err("Сумма частот ctx-rANS >= M".into());
+                        }
+                        (RANS_M as u32) - sum_prev
+                    };
+                    freqs[c][sym] = f;
+                }
+                if nonzero_len > 0 {
+                    for s in 0..alphabet_size {
+                        cums[c][s + 1] = cums[c][s] + freqs[c][s];
+                        let start = cums[c][s] as usize;
+                        let end = cums[c][s + 1] as usize;
+                        if end > RANS_M {
+                            return Err("Некорректная сумма частот ctx-rANS".into());
+                        }
+                        for slot in start..end {
+                            slot_to_sym[c][slot] = s as u16;
+                        }
+                    }
+                }
+            }
+
+            let buf_len = read_varint(data, pos)?;
+            if buf_len < 4 || *pos + buf_len > data.len() {
+                return Err("Повреждённый ctx-rANS поток".into());
+            }
+            let buf = data[*pos..*pos + buf_len].to_vec();
+            *pos += buf_len;
+            let x = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+            segs.push(RansCtxSeg {
+                count,
+                freqs,
+                cums,
+                slot_to_sym,
+                buf,
+                x,
+                ptr: 4,
+                rem: count,
+            });
+        }
+        Ok(Self { segs, seg_idx: 0 })
+    }
+
+    #[inline]
+    fn has_more(&mut self) -> bool {
+        while self.seg_idx < self.segs.len() && self.segs[self.seg_idx].rem == 0 {
+            self.seg_idx += 1;
+        }
+        self.seg_idx < self.segs.len()
+    }
+
+    #[inline]
+    fn next_sym(&mut self, ctx: usize) -> Result<u16, String> {
+        if !self.has_more() {
+            return Err("Неожиданный конец потока ctx-rANS".into());
+        }
+        let seg = &mut self.segs[self.seg_idx];
+        let mask = (RANS_M - 1) as u32;
+        let slot = (seg.x & mask) as usize;
+        let sym = seg.slot_to_sym[ctx][slot];
+        let s = sym as usize;
+        let freq = seg.freqs[ctx][s];
+        let start = seg.cums[ctx][s];
+        seg.x = freq * (seg.x >> RANS_SCALE_BITS) + (slot as u32 - start);
+        while seg.x < RANS_L && seg.ptr < seg.buf.len() {
+            seg.x = (seg.x << 8) | (seg.buf[seg.ptr] as u32);
+            seg.ptr += 1;
+        }
+        seg.rem -= 1;
+        let _ = seg.count;
+        Ok(sym)
+    }
+}
+
+// --- Линейный SA-IS (O(n)) ---
+fn sais(text: &[u32], alpha: usize) -> Vec<u32> {
+    let n = text.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![0];
+    }
+    if n == 2 {
+        return if text[0] < text[1] { vec![0, 1] } else { vec![1, 0] };
+    }
+
+    let mut is_s = vec![false; n];
+    is_s[n - 1] = true;
+    for i in (0..n - 1).rev() {
+        is_s[i] = text[i] < text[i + 1] || (text[i] == text[i + 1] && is_s[i + 1]);
+    }
+    let is_lms = |i: usize| -> bool { i > 0 && is_s[i] && !is_s[i - 1] };
+
+    let mut bucket_sizes = vec![0u32; alpha];
+    for &c in text {
+        bucket_sizes[c as usize] += 1;
+    }
+
+    let get_heads = |sizes: &[u32]| -> Vec<u32> {
+        let mut heads = vec![0u32; sizes.len()];
+        let mut sum = 0u32;
+        for i in 0..sizes.len() {
+            heads[i] = sum;
+            sum += sizes[i];
+        }
+        heads
+    };
+    let get_tails = |sizes: &[u32]| -> Vec<u32> {
+        let mut tails = vec![0u32; sizes.len()];
+        let mut sum = 0u32;
+        for i in 0..sizes.len() {
+            sum += sizes[i];
+            tails[i] = sum;
+        }
+        tails
+    };
+
+    let induce = |sa: &mut [u32]| {
+        let mut heads = get_heads(&bucket_sizes);
+        for i in 0..n {
+            let p = sa[i];
+            if p != u32::MAX && p > 0 {
+                let prev = (p - 1) as usize;
+                if !is_s[prev] {
+                    let c = text[prev] as usize;
+                    sa[heads[c] as usize] = prev as u32;
+                    heads[c] += 1;
+                }
+            }
+        }
+        let mut tails = get_tails(&bucket_sizes);
+        for i in (0..n).rev() {
+            let p = sa[i];
+            if p != u32::MAX && p > 0 {
+                let prev = (p - 1) as usize;
+                if is_s[prev] {
+                    let c = text[prev] as usize;
+                    tails[c] -= 1;
+                    sa[tails[c] as usize] = prev as u32;
+                }
+            }
+        }
+    };
+
+    let mut sa = vec![u32::MAX; n];
+    let mut tails = get_tails(&bucket_sizes);
+    for i in 1..n {
+        if is_lms(i) {
+            let c = text[i] as usize;
+            tails[c] -= 1;
+            sa[tails[c] as usize] = i as u32;
+        }
+    }
+    induce(&mut sa);
+
+    let mut lms_names = vec![u32::MAX; n];
+    let mut cur_name = 0u32;
+    let mut prev_lms = usize::MAX;
+    let mut lms_count = 0usize;
+
+    for i in 0..n {
+        let p = sa[i] as usize;
+        if is_lms(p) {
+            lms_count += 1;
+            if prev_lms != usize::MAX {
+                let mut same = true;
+                let mut d = 0usize;
+                loop {
+                    let a = prev_lms + d;
+                    let b = p + d;
+                    if text[a] != text[b] || is_s[a] != is_s[b] {
+                        same = false;
+                        break;
+                    }
+                    if d > 0 && (is_lms(a) || is_lms(b)) {
+                        if is_lms(a) != is_lms(b) {
+                            same = false;
+                        }
+                        break;
+                    }
+                    d += 1;
+                }
+                if !same {
+                    cur_name += 1;
+                }
+            }
+            lms_names[p] = cur_name;
+            prev_lms = p;
+        }
+    }
+
+    let mut lms_pos = Vec::with_capacity(lms_count);
+    let mut reduced = Vec::with_capacity(lms_count);
+    for i in 0..n {
+        if lms_names[i] != u32::MAX {
+            lms_pos.push(i as u32);
+            reduced.push(lms_names[i]);
+        }
+    }
+
+    let lms_sa = if (cur_name as usize) + 1 < lms_count {
+        sais(&reduced, (cur_name as usize) + 1)
+    } else {
+        let mut direct = vec![0u32; lms_count];
+        for (i, &name) in reduced.iter().enumerate() {
+            direct[name as usize] = i as u32;
+        }
+        direct
+    };
+
+    sa.fill(u32::MAX);
+    let mut tails = get_tails(&bucket_sizes);
+    for i in (0..lms_count).rev() {
+        let p = lms_pos[lms_sa[i] as usize];
+        let c = text[p as usize] as usize;
+        tails[c] -= 1;
+        sa[tails[c] as usize] = p;
+    }
+    induce(&mut sa);
+    sa
+}
+
+fn bwt_encode(data: &[u8]) -> (Vec<u8>, u32) {
+    let n = data.len();
+    if n <= 1 {
+        return (data.to_vec(), 0);
+    }
+    let mut text = Vec::with_capacity(n + 1);
+    for &b in data {
+        text.push((b as u32) + 1);
+    }
+    text.push(0);
+
+    let sa = sais(&text, 257);
+    let mut out = Vec::with_capacity(n);
+    let mut primary = 0u32;
+    for (i, &p) in sa.iter().enumerate() {
+        if p == 0 {
+            primary = i as u32;
+        } else {
+            out.push(data[(p - 1) as usize]);
+        }
+    }
+    (out, primary)
+}
+
+fn bwt_decode(last: &[u8], primary: u32) -> Vec<u8> {
+    let n = last.len();
+    if n <= 1 {
+        return last.to_vec();
+    }
+    let mut cnt = [0u32; 256];
+    for &b in last {
+        cnt[b as usize] += 1;
+    }
+    let mut starts = [0u32; 256];
+    let mut sum = 1u32;
+    for i in 0..256 {
+        starts[i] = sum;
+        sum += cnt[i];
+    }
+
+    let prim = primary as usize;
+    let mut lf = vec![0u32; n + 1];
+    let mut pos = starts;
+    for i in 0..n {
+        let row = if i < prim { i } else { i + 1 };
+        let b = last[i] as usize;
+        lf[row] = pos[b];
+        pos[b] += 1;
+    }
+
+    let mut out = vec![0u8; n];
+    let mut cur = 0usize;
+    for i in (0..n).rev() {
+        let last_idx = if cur < prim { cur } else { cur - 1 };
+        out[i] = last[last_idx];
+        cur = lf[cur] as usize;
+    }
+    out
+}
+
+fn wrap_block(n: usize, mode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut block = Vec::with_capacity(9 + payload.len());
+    block.extend_from_slice(&(n as u32).to_le_bytes());
+    block.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    block.push(mode);
+    block.extend_from_slice(payload);
+    block
+}
+
+// --- Режим 1: BWT + RLE-серии + твоя схема numbers/symbols (32-байтная маска + 16-символьный sym_tokens + barrier + LIFO) + rANS ---
+#[allow(dead_code)]
+fn encode_bwt_ns_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
+    let n = bwt.len();
+    let mut mask = [0u8; 32];
+    let mut run_chars: Vec<u8> = Vec::with_capacity(n / 2 + 1);
+    let mut run_extra: Vec<usize> = Vec::with_capacity(n / 2 + 1);
+
+    let mut idx = 0usize;
+    while idx < n {
+        let ch = bwt[idx];
+        mask[(ch >> 3) as usize] |= 1 << (ch & 7);
+        let start = idx;
+        idx += 1;
+        while idx < n && bwt[idx] == ch {
+            idx += 1;
+        }
+        run_chars.push(ch);
+        run_extra.push(idx - start - 1);
+    }
+
+    let m = run_chars.len();
+    let mut next_occ = vec![usize::MAX; m];
+    let mut last_seen = [usize::MAX; 256];
+    for i in (0..m).rev() {
+        let b = run_chars[i] as usize;
+        next_occ[i] = last_seen[b];
+        last_seen[b] = i;
+    }
+
+    let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
+    for b in 0..256usize {
+        if (mask[b >> 3] & (1 << (b & 7))) != 0 {
+            symbols.push((b as u8, -1));
+        }
+    }
+
+    let mut fixed = vec![-1i16; m];
+    let mut numbers: Vec<usize> = Vec::with_capacity(NUM_CAP + 3);
+    let mut free_ptr = 0usize;
+    let mut prev_pos = [-1i32; 256];
+    let mut ewma_gap = [64i32; 256];
+    let mut keys = [0u64; 256];
+
+    let mut sym_tokens: Vec<u16> = Vec::new();
+    let mut sym_ctxs: Vec<u8> = Vec::new();
+    let mut sym_extra = BitWriter::new();
+    let mut op_tokens: Vec<u16> = Vec::with_capacity(m + m / 4);
+    let mut op_ctxs: Vec<u8> = Vec::with_capacity(m + m / 4);
+    let mut prev_op = TOK_END;
+
+    for pos in 0..m {
+        let ch = run_chars[pos];
+        let next_pos = next_occ[pos];
+
+        while numbers.len() <= NUM_CAP + 1 && free_ptr < m {
+            numbers.push(free_ptr);
+            free_ptr += 1;
+        }
+
+        let from_sym = fixed[pos] < 0;
+        let pos_i32 = pos as i32;
+        if from_sym {
+            debug_assert_eq!(numbers[0], pos);
+            numbers.remove(0);
+
+            // O(k) поиск ранга без сортировки в упакованных u64: ((sc << 8) | lifo_order)
+            let mut el_len = 0usize;
+            let mut target_sym_idx = 0usize;
+            let mut target_key = 0u64;
+            for i in (0..symbols.len()).rev() {
+                let (c, bar) = symbols[i];
+                if bar < pos_i32 {
+                    let sc = if bar < 0 {
+                        1_000_000_000u64
+                    } else {
+                        ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
+                    };
+                    let k = (sc << 8) | (el_len as u64);
+                    keys[el_len] = k;
+                    if c == ch {
+                        target_sym_idx = i;
+                        target_key = k;
+                    }
+                    el_len += 1;
+                }
+            }
+
+            if el_len > 1 {
+                let mut rank = 0usize;
+                for j in 0..el_len {
+                    if keys[j] < target_key {
+                        rank += 1;
+                    }
+                }
+                let (sym_tok, ex_val, ex_bits) = encode_sym_rank(rank);
+                sym_tokens.push(sym_tok);
+                sym_ctxs.push(sym_len_context(el_len));
+                if ex_bits > 0 {
+                    sym_extra.push(ex_val, ex_bits);
+                }
+            }
+            symbols.remove(target_sym_idx);
+            fixed[pos] = ch as i16;
+
+            while numbers.len() <= NUM_CAP + 1 && free_ptr < m {
+                numbers.push(free_ptr);
+                free_ptr += 1;
+            }
+        }
+
+        if prev_pos[ch as usize] >= 0 {
+            let g = pos_i32 - prev_pos[ch as usize];
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+        }
+        prev_pos[ch as usize] = pos_i32;
+
+        let mut extra = run_extra[pos];
+        if extra > 0 {
+            let mut first = true;
+            while extra > 0 {
+                let rtok = if extra % 2 == 1 {
+                    extra = (extra - 1) / 2;
+                    TOK_RUNA
+                } else {
+                    extra = (extra - 2) / 2;
+                    TOK_RUNB
+                };
+                op_ctxs.push(op_state_context(prev_op, if first { from_sym } else { false }));
+                op_tokens.push(rtok);
+                prev_op = rtok;
+                first = false;
+            }
+        }
+
+        let next_tok = if next_pos == usize::MAX {
+            TOK_END
+        } else {
+            let mut found = None;
+            let mut valid_idx = 0usize;
+            for (raw_i, &slot) in numbers.iter().enumerate() {
+                if slot == pos + 1 {
+                    continue;
+                }
+                if valid_idx > NUM_CAP {
+                    break;
+                }
+                if slot == next_pos {
+                    found = Some((raw_i, valid_idx));
+                    break;
+                }
+                valid_idx += 1;
+            }
+            if let Some((raw_i, v_idx)) = found {
+                numbers.remove(raw_i);
+                fixed[next_pos] = ch as i16;
+                TOK_NUM_BASE + (v_idx as u16)
+            } else {
+                // Последний проверенный валидный слот — точный барьер для next_pos
+                let mut barrier = pos as i32;
+                let mut v = 0usize;
+                for &slot in &numbers {
+                    if slot == pos + 1 {
+                        continue;
+                    }
+                    if v > NUM_CAP {
+                        break;
+                    }
+                    barrier = slot as i32;
+                    v += 1;
+                }
+                symbols.push((ch, barrier));
+                TOK_SYM
+            }
+        };
+        op_ctxs.push(op_state_context(prev_op, from_sym));
+        op_tokens.push(next_tok);
+        prev_op = next_tok;
+    }
+
+    let sym_extra_bytes = sym_extra.finish();
+    let sym_rans0 = rans_encode_seg0(&sym_tokens, SYM_ALPHABET, SEG_SIZE_O0);
+    let (sym_mode, sym_rans) = if sym_tokens.len() >= 256 {
+        let sym_rans1 = rans_encode_ctx_seg(&sym_tokens, &sym_ctxs, SYM_ALPHABET, SYM_CONTEXTS, SEG_SIZE_O1);
+        if sym_rans1.len() < sym_rans0.len() {
+            (1u8, sym_rans1)
+        } else {
+            (0u8, sym_rans0)
+        }
+    } else {
+        (0u8, sym_rans0)
+    };
+
+    let op_rans0 = rans_encode_seg0(&op_tokens, OP_ALPHABET, SEG_SIZE_O0);
+    let mut op_mode = 0u8;
+    let mut op_rans = op_rans0;
+    if op_tokens.len() >= 1024 {
+        let op_rans1 = rans_encode_seg_order1(
+            &op_tokens,
+            OP_ALPHABET,
+            OP_CONTEXTS,
+            SEG_SIZE_O1,
+            op_context,
+            TOK_END,
+        );
+        if op_rans1.len() < op_rans.len() {
+            op_mode = 1;
+            op_rans = op_rans1;
+        }
+        let op_rans2 = rans_encode_ctx_seg(
+            &op_tokens,
+            &op_ctxs,
+            OP_ALPHABET,
+            OP_STATE_CONTEXTS,
+            SEG_SIZE_O1,
+        );
+        if op_rans2.len() < op_rans.len() {
+            op_mode = 2;
+            op_rans = op_rans2;
+        }
+    }
+
+    let mut payload = Vec::with_capacity(48 + sym_rans.len() + sym_extra_bytes.len() + op_rans.len());
+    payload.extend_from_slice(&primary.to_le_bytes());
+    write_varint(&mut payload, m);
+    payload.extend_from_slice(&mask);
+    payload.push(sym_mode);
+    payload.extend_from_slice(&sym_rans);
+    write_varint(&mut payload, sym_extra_bytes.len());
+    payload.extend_from_slice(&sym_extra_bytes);
+    payload.push(op_mode);
+    payload.extend_from_slice(&op_rans);
+    payload
+}
+
+// --- NS12: Адаптивный бинарный Range Coder (DualProb) + BWT-NS v2 (NUM_CAP=5 + last_after) ---
+struct RangeEncoder {
+    low: u64,
+    range: u32,
+    cache: u8,
+    cache_size: u64,
+    out: Vec<u8>,
+}
+
+impl RangeEncoder {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            low: 0,
+            range: u32::MAX,
+            cache: 0,
+            cache_size: 1,
+            out: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn shift_low(&mut self) {
+        let low_hi = (self.low >> 32) as u32;
+        if low_hi != 0 || (self.low as u32) < 0xFF00_0000 {
+            let mut temp = self.cache;
+            loop {
+                self.out.push(temp.wrapping_add(low_hi as u8));
+                temp = 0xFF;
+                self.cache_size -= 1;
+                if self.cache_size == 0 {
+                    break;
+                }
+            }
+            self.cache = ((self.low as u32) >> 24) as u8;
+        }
+        self.cache_size += 1;
+        self.low = ((self.low as u32) << 8) as u64;
+    }
+
+    #[inline]
+    fn encode_bit(&mut self, bit: bool, prob: u16) {
+        let bound = (self.range >> 12) * (prob as u32);
+        if bit {
+            self.range = bound;
+        } else {
+            self.low += bound as u64;
+            self.range -= bound;
+        }
+        while self.range < 0x0100_0000 {
+            self.range <<= 8;
+            self.shift_low();
+        }
+    }
+
+    #[inline]
+    fn encode_direct(&mut self, val: usize, nbits: usize) {
+        for i in (0..nbits).rev() {
+            self.range >>= 1;
+            if ((val >> i) & 1) != 0 {
+                self.low += self.range as u64;
+            }
+            while self.range < 0x0100_0000 {
+                self.range <<= 8;
+                self.shift_low();
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for _ in 0..5 {
+            self.shift_low();
+        }
+        self.out
+    }
+}
+
+struct RangeDecoder<'a> {
+    data: &'a [u8],
+    ptr: usize,
+    range: u32,
+    code: u32,
+}
+
+impl<'a> RangeDecoder<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, String> {
+        if data.len() < 5 {
+            return Err("Повреждённый RangeCoder-поток".into());
+        }
+        let mut code = 0u32;
+        for i in 0..5 {
+            code = (code << 8) | (data[i] as u32);
+        }
+        Ok(Self {
+            data,
+            ptr: 5,
+            range: u32::MAX,
+            code,
+        })
+    }
+
+    #[inline]
+    fn read_byte(&mut self) -> u8 {
+        if self.ptr < self.data.len() {
+            let b = self.data[self.ptr];
+            self.ptr += 1;
+            b
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn decode_bit(&mut self, prob: u16) -> bool {
+        let bound = (self.range >> 12) * (prob as u32);
+        let bit = if self.code < bound {
+            self.range = bound;
+            true
+        } else {
+            self.code -= bound;
+            self.range -= bound;
+            false
+        };
+        while self.range < 0x0100_0000 {
+            self.range <<= 8;
+            self.code = (self.code << 8) | (self.read_byte() as u32);
+        }
+        bit
+    }
+
+    #[inline]
+    fn decode_direct(&mut self, nbits: usize) -> usize {
+        let mut val = 0usize;
+        for _ in 0..nbits {
+            self.range >>= 1;
+            val <<= 1;
+            if self.code >= self.range {
+                self.code -= self.range;
+                val |= 1;
+            }
+            while self.range < 0x0100_0000 {
+                self.range <<= 8;
+                self.code = (self.code << 8) | (self.read_byte() as u32);
+            }
+        }
+        val
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DualProb {
+    fast: u16, // 16-bit (шаг >> 4)
+    slow: u16, // 16-bit (шаг >> 7)
+}
+
+impl DualProb {
+    #[inline]
+    const fn new(init12: u16) -> Self {
+        let v = init12 << 4;
+        Self { fast: v, slow: v }
+    }
+
+    #[inline]
+    fn prob(&self) -> u16 {
+        let p = ((self.fast as u32 + self.slow as u32) >> 5) as u16;
+        p.clamp(1, 4095)
+    }
+
+    #[inline]
+    fn update(&mut self, bit: bool) {
+        if bit {
+            self.fast += ((65535u32 - self.fast as u32) >> 4) as u16;
+            self.slow += ((65535u32 - self.slow as u32) >> 7) as u16;
+        } else {
+            self.fast -= self.fast >> 4;
+            self.slow -= self.slow >> 7;
+        }
+    }
+}
+
+#[inline]
+fn rank_octave(rem: usize) -> usize {
+    (32 - ((rem + 2) as u32).leading_zeros() - 2) as usize
+}
+
+#[inline]
+fn gap_bucket(g: i32) -> usize {
+    match g {
+        ..=3 => 0,
+        4..=7 => 1,
+        8..=15 => 2,
+        16..=31 => 3,
+        32..=63 => 4,
+        _ => 5,
+    }
+}
+
+#[inline]
+fn run_bucket(r: i32) -> usize {
+    match r {
+        ..=4 => 0,
+        5..=16 => 1,
+        17..=48 => 2,
+        _ => 3,
+    }
+}
+
+struct BwtNsModel {
+    rank0: [DualProb; 24],    // el_b (0..6) * 4 + r0_hist (0..4)
+    rank1: [DualProb; 6],     // el_b
+    rank2: [DualProb; 6],     // el_b
+    rank3: [DualProb; 6],     // el_b
+    rank_oct: [DualProb; 7],  // octave 0..7
+    rank_msb: [DualProb; 7],  // MSB of octave offset
+    has_run: [DualProb; 16],  // from_sym(2) * run_b(4) * prev_had_run(2)
+    run_digit: [DualProb; 16],// depth 0..16
+    run_cont: [DualProb; 16], // depth 0..16
+    is_num: [DualProb; 48],   // from_sym(2) * had_run(2) * prev_was_num(2) * gap_b(6)
+    num_idx: [DualProb; 30],  // k(0..5) * gap_b(6)
+    is_end: [DualProb; 2],    // from_sym(2)
+}
+
+impl BwtNsModel {
+    fn new() -> Self {
+        Self {
+            rank0: [DualProb::new(2048); 24],
+            rank1: [DualProb::new(1536); 6],
+            rank2: [DualProb::new(1280); 6],
+            rank3: [DualProb::new(1024); 6],
+            rank_oct: [DualProb::new(2048); 7],
+            rank_msb: [DualProb::new(2048); 7],
+            has_run: [DualProb::new(1024); 16],
+            run_digit: [DualProb::new(2048); 16],
+            run_cont: [DualProb::new(1024); 16],
+            is_num: [DualProb::new(2048); 48],
+            num_idx: [DualProb::new(1536); 30],
+            is_end: [DualProb::new(32); 2],
+        }
+    }
+
+    #[inline]
+    fn enc_bit(rc: &mut RangeEncoder, dp: &mut DualProb, bit: bool) {
+        rc.encode_bit(bit, dp.prob());
+        dp.update(bit);
+    }
+
+    #[inline]
+    fn dec_bit(rc: &mut RangeDecoder, dp: &mut DualProb) -> bool {
+        let bit = rc.decode_bit(dp.prob());
+        dp.update(bit);
+        bit
+    }
+
+    fn encode_rank(&mut self, rc: &mut RangeEncoder, rank: usize, el_len: usize, r0_hist: &mut usize) {
+        let el_b = sym_len_context(el_len) as usize;
+        let is_r0 = rank == 0;
+        Self::enc_bit(rc, &mut self.rank0[el_b * 4 + *r0_hist], is_r0);
+        *r0_hist = ((*r0_hist << 1) | (is_r0 as usize)) & 3;
+        if is_r0 || el_len == 2 {
+            return;
+        }
+        let is_r1 = rank == 1;
+        Self::enc_bit(rc, &mut self.rank1[el_b], is_r1);
+        if is_r1 || el_len == 3 {
+            return;
+        }
+        let is_r2 = rank == 2;
+        Self::enc_bit(rc, &mut self.rank2[el_b], is_r2);
+        if is_r2 || el_len == 4 {
+            return;
+        }
+        let is_r3 = rank == 3;
+        Self::enc_bit(rc, &mut self.rank3[el_b], is_r3);
+        if is_r3 || el_len == 5 {
+            return;
+        }
+        let rem = rank - 4;
+        let max_rem = el_len - 5;
+        let oct = rank_octave(rem);
+        let max_oct = rank_octave(max_rem);
+        for o in 0..max_oct {
+            let eq = oct == o;
+            Self::enc_bit(rc, &mut self.rank_oct[o], eq);
+            if eq {
+                break;
+            }
+        }
+        let base = (2usize << oct) - 2;
+        let bits = oct + 1;
+        let half = 1usize << (bits - 1);
+        let off = rem - base;
+        let max_off = (max_rem - base).min((1usize << bits) - 1);
+        if max_off >= half {
+            let msb = off >= half;
+            Self::enc_bit(rc, &mut self.rank_msb[oct], msb);
+            if bits > 1 {
+                rc.encode_direct(off & (half - 1), bits - 1);
+            }
+        } else if bits > 1 {
+            rc.encode_direct(off, bits - 1);
+        }
+    }
+
+    fn decode_rank(&mut self, rc: &mut RangeDecoder, el_len: usize, r0_hist: &mut usize) -> usize {
+        let el_b = sym_len_context(el_len) as usize;
+        let is_r0 = Self::dec_bit(rc, &mut self.rank0[el_b * 4 + *r0_hist]);
+        *r0_hist = ((*r0_hist << 1) | (is_r0 as usize)) & 3;
+        if is_r0 {
+            return 0;
+        }
+        if el_len == 2 {
+            return 1;
+        }
+        if Self::dec_bit(rc, &mut self.rank1[el_b]) {
+            return 1;
+        }
+        if el_len == 3 {
+            return 2;
+        }
+        if Self::dec_bit(rc, &mut self.rank2[el_b]) {
+            return 2;
+        }
+        if el_len == 4 {
+            return 3;
+        }
+        if Self::dec_bit(rc, &mut self.rank3[el_b]) {
+            return 3;
+        }
+        if el_len == 5 {
+            return 4;
+        }
+        let max_rem = el_len - 5;
+        let max_oct = rank_octave(max_rem);
+        let mut oct = max_oct;
+        for o in 0..max_oct {
+            if Self::dec_bit(rc, &mut self.rank_oct[o]) {
+                oct = o;
+                break;
+            }
+        }
+        let base = (2usize << oct) - 2;
+        let bits = oct + 1;
+        let half = 1usize << (bits - 1);
+        let max_off = (max_rem - base).min((1usize << bits) - 1);
+        let off = if max_off >= half {
+            let msb = Self::dec_bit(rc, &mut self.rank_msb[oct]);
+            let low = if bits > 1 { rc.decode_direct(bits - 1) } else { 0 };
+            if msb { half | low } else { low }
+        } else if bits > 1 {
+            rc.decode_direct(bits - 1)
+        } else {
+            0
+        };
+        4 + base + off
+    }
+}
+
+fn encode_bwt_ns_v2_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
+    let n = bwt.len();
+    let mut mask = [0u8; 32];
+    let mut run_chars: Vec<u8> = Vec::with_capacity(n / 2 + 1);
+    let mut run_extra: Vec<usize> = Vec::with_capacity(n / 2 + 1);
+
+    let mut idx = 0usize;
+    while idx < n {
+        let ch = bwt[idx];
+        mask[(ch >> 3) as usize] |= 1 << (ch & 7);
+        let start = idx;
+        idx += 1;
+        while idx < n && bwt[idx] == ch {
+            idx += 1;
+        }
+        run_chars.push(ch);
+        run_extra.push(idx - start - 1);
+    }
+
+    let m = run_chars.len();
+    let mut next_occ = vec![usize::MAX; m];
+    let mut last_seen = [usize::MAX; 256];
+    for i in (0..m).rev() {
+        let b = run_chars[i] as usize;
+        next_occ[i] = last_seen[b];
+        last_seen[b] = i;
+    }
+
+    let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
+    for b in 0..256usize {
+        if (mask[b >> 3] & (1 << (b & 7))) != 0 {
+            symbols.push((b as u8, -1));
+        }
+    }
+
+    let mut fixed = vec![-1i16; m];
+    let mut numbers: Vec<usize> = Vec::with_capacity(NUM_CAP_V2 + 3);
+    let mut free_ptr = 0usize;
+    let mut prev_pos = [-1i32; 256];
+    let mut ewma_gap = [64i32; 256];
+    let mut ewma_run = [0i32; 256];
+    let mut last_after = [[0u8; 2]; 256];
+    let mut keys = [0u64; 256];
+
+    let mut model = BwtNsModel::new();
+    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
+    let mut r0_hist = 0usize;
+    let mut prev_ch = 0u8;
+    let mut prev_had_run = false;
+    let mut prev_was_num = false;
+
+    for pos in 0..m {
+        let ch = run_chars[pos];
+        let next_pos = next_occ[pos];
+
+        while numbers.len() <= NUM_CAP_V2 + 1 && free_ptr < m {
+            numbers.push(free_ptr);
+            free_ptr += 1;
+        }
+
+        let from_sym = fixed[pos] < 0;
+        let pos_i32 = pos as i32;
+        if from_sym {
+            debug_assert_eq!(numbers[0], pos);
+            numbers.remove(0);
+
+            let la = last_after[prev_ch as usize];
+            let mut el_len = 0usize;
+            let mut target_sym_idx = 0usize;
+            let mut target_key = 0u64;
+            for i in (0..symbols.len()).rev() {
+                let (c, bar) = symbols[i];
+                if bar < pos_i32 {
+                    let mut sc = if bar < 0 {
+                        1_000_000_000u64
+                    } else {
+                        ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
+                    };
+                    if bar >= 0 && pos > 0 {
+                        if c == la[0] {
+                            sc >>= 2;
+                        } else if c == la[1] {
+                            sc = (sc * 2) / 3;
+                        }
+                    }
+                    let k = (sc << 8) | (el_len as u64);
+                    keys[el_len] = k;
+                    if c == ch {
+                        target_sym_idx = i;
+                        target_key = k;
+                    }
+                    el_len += 1;
+                }
+            }
+
+            if el_len > 1 {
+                let mut rank = 0usize;
+                for j in 0..el_len {
+                    if keys[j] < target_key {
+                        rank += 1;
+                    }
+                }
+                model.encode_rank(&mut rc, rank, el_len, &mut r0_hist);
+            }
+            symbols.remove(target_sym_idx);
+            fixed[pos] = ch as i16;
+
+            while numbers.len() <= NUM_CAP_V2 + 1 && free_ptr < m {
+                numbers.push(free_ptr);
+                free_ptr += 1;
+            }
+        }
+
+        if pos > 0 {
+            let p = prev_ch as usize;
+            if last_after[p][0] != ch {
+                last_after[p][1] = last_after[p][0];
+                last_after[p][0] = ch;
+            }
+        }
+        prev_ch = ch;
+
+        if prev_pos[ch as usize] >= 0 {
+            let g = pos_i32 - prev_pos[ch as usize];
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+        }
+        prev_pos[ch as usize] = pos_i32;
+
+        // 1. Кодирование длины серии extra
+        let raw_extra = run_extra[pos];
+        let had_run = raw_extra > 0;
+        let run_ctx = (from_sym as usize) * 8 + run_bucket(ewma_run[ch as usize]) * 2 + (prev_had_run as usize);
+        BwtNsModel::enc_bit(&mut rc, &mut model.has_run[run_ctx], had_run);
+        if had_run {
+            let mut extra = raw_extra;
+            let mut depth = 0usize;
+            loop {
+                let d_bit = if extra % 2 == 1 {
+                    extra = (extra - 1) / 2;
+                    false
+                } else {
+                    extra = (extra - 2) / 2;
+                    true
+                };
+                let d_idx = depth.min(15);
+                BwtNsModel::enc_bit(&mut rc, &mut model.run_digit[d_idx], d_bit);
+                let cont = extra > 0;
+                BwtNsModel::enc_bit(&mut rc, &mut model.run_cont[d_idx], cont);
+                if !cont {
+                    break;
+                }
+                depth += 1;
+            }
+        }
+        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (raw_extra.min(64) as i32) * 16) / 4;
+        prev_had_run = had_run;
+
+        // 2. Кодирование следующего вхождения next_pos
+        let mut avail_slots = 0usize;
+        let mut found = None;
+        let mut barrier = pos_i32;
+        for (raw_i, &slot) in numbers.iter().enumerate() {
+            if slot == pos + 1 {
+                continue;
+            }
+            if avail_slots > NUM_CAP_V2 {
+                break;
+            }
+            if slot == next_pos {
+                found = Some((raw_i, avail_slots));
+            }
+            barrier = slot as i32;
+            avail_slots += 1;
+        }
+
+        let gap_b = gap_bucket(ewma_gap[ch as usize]);
+        let num_ctx = (((from_sym as usize) * 2 + (had_run as usize)) * 2 + (prev_was_num as usize)) * 6 + gap_b;
+
+        if avail_slots > 0 {
+            let is_num = found.is_some();
+            BwtNsModel::enc_bit(&mut rc, &mut model.is_num[num_ctx], is_num);
+            if let Some((raw_i, v_idx)) = found {
+                for k in 0..avail_slots - 1 {
+                    let eq = v_idx == k;
+                    BwtNsModel::enc_bit(&mut rc, &mut model.num_idx[k * 6 + gap_b], eq);
+                    if eq {
+                        break;
+                    }
+                }
+                numbers.remove(raw_i);
+                fixed[next_pos] = ch as i16;
+                prev_was_num = true;
+            } else {
+                let is_end = next_pos == usize::MAX;
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_end[from_sym as usize], is_end);
+                if !is_end {
+                    symbols.push((ch, barrier));
+                }
+                prev_was_num = false;
+            }
+        } else {
+            // Если доступных слотов нет, next_pos гарантированно usize::MAX (0 бит!)
+            prev_was_num = false;
+        }
+    }
+
+    let rc_bytes = rc.finish();
+    let mut payload = Vec::with_capacity(48 + rc_bytes.len());
+    payload.extend_from_slice(&primary.to_le_bytes());
+    write_varint(&mut payload, m);
+    payload.extend_from_slice(&mask);
+    write_varint(&mut payload, rc_bytes.len());
+    payload.extend_from_slice(&rc_bytes);
+    payload
+}
+
+fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    if *pos >= data.len() {
+        return Err("Неожиданный конец заголовка префильтров NS12".into());
+    }
+    let flags = data[*pos];
+    *pos += 1;
+    let (esc, bwt_n) = if (flags & 2) != 0 {
+        if *pos >= data.len() {
+            return Err("Неожиданный конец escape Pre-LZP".into());
+        }
+        let e = data[*pos];
+        *pos += 1;
+        let flen = read_varint(data, pos)?;
+        (e, flen)
+    } else {
+        (0u8, orig_n)
+    };
+
+    let n = bwt_n;
+    if *pos + 4 > data.len() {
+        return Err("Повреждённый сжатый блок NS12".into());
+    }
+    let primary = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    let m = read_varint(data, pos)?;
+    if *pos + 32 > data.len() {
+        return Err("Неожиданный конец маски алфавита NS12".into());
+    }
+    let mask = &data[*pos..*pos + 32];
+    *pos += 32;
+
+    let rc_len = read_varint(data, pos)?;
+    if *pos + rc_len > data.len() {
+        return Err("Повреждённый поток RangeCoder NS12".into());
+    }
+    let mut rc = RangeDecoder::new(&data[*pos..*pos + rc_len])?;
+    *pos += rc_len;
+
+    let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
+    for b in 0..256usize {
+        if (mask[b >> 3] & (1 << (b & 7))) != 0 {
+            symbols.push((b as u8, -1));
+        }
+    }
+
+    let mut fixed = vec![-1i16; m];
+    let mut numbers: Vec<usize> = Vec::with_capacity(NUM_CAP_V2 + 3);
+    let mut free_ptr = 0usize;
+    let mut prev_pos = [-1i32; 256];
+    let mut ewma_gap = [64i32; 256];
+    let mut ewma_run = [0i32; 256];
+    let mut last_after = [[0u8; 2]; 256];
+    let mut items = [0u64; 256];
+
+    let mut model = BwtNsModel::new();
+    let mut r0_hist = 0usize;
+    let mut prev_ch = 0u8;
+    let mut prev_had_run = false;
+    let mut prev_was_num = false;
+    let mut bwt = Vec::with_capacity(n);
+
+    for cur_pos in 0..m {
+        while numbers.len() <= NUM_CAP_V2 + 1 && free_ptr < m {
+            numbers.push(free_ptr);
+            free_ptr += 1;
+        }
+
+        let from_sym = fixed[cur_pos] < 0;
+        let pos_i32 = cur_pos as i32;
+        let ch: u8 = if !from_sym {
+            fixed[cur_pos] as u8
+        } else {
+            numbers.remove(0);
+
+            let la = last_after[prev_ch as usize];
+            let mut el_len = 0usize;
+            for i in (0..symbols.len()).rev() {
+                let (c, bar) = symbols[i];
+                if bar < pos_i32 {
+                    let mut sc = if bar < 0 {
+                        1_000_000_000u64
+                    } else {
+                        ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
+                    };
+                    if bar >= 0 && cur_pos > 0 {
+                        if c == la[0] {
+                            sc >>= 2;
+                        } else if c == la[1] {
+                            sc = (sc * 2) / 3;
+                        }
+                    }
+                    items[el_len] = (sc << 16) | ((el_len as u64) << 8) | (i as u64);
+                    el_len += 1;
+                }
+            }
+
+            let chosen_sym_idx = if el_len == 1 {
+                (items[0] & 0xFF) as usize
+            } else {
+                let rank = model.decode_rank(&mut rc, el_len, &mut r0_hist);
+                let chosen_item = match rank {
+                    0 => {
+                        let mut m0 = items[0];
+                        for j in 1..el_len {
+                            let v = items[j];
+                            if v < m0 { m0 = v; }
+                        }
+                        m0
+                    }
+                    1 => {
+                        let mut m0 = u64::MAX;
+                        let mut m1 = u64::MAX;
+                        for j in 0..el_len {
+                            let v = items[j];
+                            if v < m0 { m1 = m0; m0 = v; }
+                            else if v < m1 { m1 = v; }
+                        }
+                        m1
+                    }
+                    2 => {
+                        let mut m0 = u64::MAX;
+                        let mut m1 = u64::MAX;
+                        let mut m2 = u64::MAX;
+                        for j in 0..el_len {
+                            let v = items[j];
+                            if v < m0 { m2 = m1; m1 = m0; m0 = v; }
+                            else if v < m1 { m2 = m1; m1 = v; }
+                            else if v < m2 { m2 = v; }
+                        }
+                        m2
+                    }
+                    3 => {
+                        let mut m0 = u64::MAX;
+                        let mut m1 = u64::MAX;
+                        let mut m2 = u64::MAX;
+                        let mut m3 = u64::MAX;
+                        for j in 0..el_len {
+                            let v = items[j];
+                            if v < m0 { m3 = m2; m2 = m1; m1 = m0; m0 = v; }
+                            else if v < m1 { m3 = m2; m2 = m1; m1 = v; }
+                            else if v < m2 { m3 = m2; m2 = v; }
+                            else if v < m3 { m3 = v; }
+                        }
+                        m3
+                    }
+                    _ => {
+                        let (_, nth, _) = items[..el_len].select_nth_unstable(rank);
+                        *nth
+                    }
+                };
+                (chosen_item & 0xFF) as usize
+            };
+            let (c, _) = symbols.remove(chosen_sym_idx);
+            fixed[cur_pos] = c as i16;
+
+            while numbers.len() <= NUM_CAP_V2 + 1 && free_ptr < m {
+                numbers.push(free_ptr);
+                free_ptr += 1;
+            }
+            c
+        };
+
+        if cur_pos > 0 {
+            let p = prev_ch as usize;
+            if last_after[p][0] != ch {
+                last_after[p][1] = last_after[p][0];
+                last_after[p][0] = ch;
+            }
+        }
+        prev_ch = ch;
+
+        if prev_pos[ch as usize] >= 0 {
+            let g = pos_i32 - prev_pos[ch as usize];
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+        }
+        prev_pos[ch as usize] = pos_i32;
+
+        // 1. Декодирование серии extra
+        let run_ctx = (from_sym as usize) * 8 + run_bucket(ewma_run[ch as usize]) * 2 + (prev_had_run as usize);
+        let had_run = BwtNsModel::dec_bit(&mut rc, &mut model.has_run[run_ctx]);
+        let mut extra = 0usize;
+        if had_run {
+            let mut weight = 1usize;
+            let mut depth = 0usize;
+            loop {
+                let d_idx = depth.min(15);
+                let d_bit = BwtNsModel::dec_bit(&mut rc, &mut model.run_digit[d_idx]);
+                let digit = if d_bit { 2usize } else { 1usize };
+                extra += digit * weight;
+                weight <<= 1;
+                let cont = BwtNsModel::dec_bit(&mut rc, &mut model.run_cont[d_idx]);
+                if !cont {
+                    break;
+                }
+                depth += 1;
+            }
+        }
+        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) / 4;
+        prev_had_run = had_run;
+
+        for _ in 0..=extra {
+            bwt.push(ch);
+        }
+
+        // 2. Декодирование следующего вхождения
+        let mut avail_slots = 0usize;
+        let mut barrier = pos_i32;
+        for &slot in &numbers {
+            if slot == cur_pos + 1 {
+                continue;
+            }
+            if avail_slots > NUM_CAP_V2 {
+                break;
+            }
+            barrier = slot as i32;
+            avail_slots += 1;
+        }
+
+        let gap_b = gap_bucket(ewma_gap[ch as usize]);
+        let num_ctx = (((from_sym as usize) * 2 + (had_run as usize)) * 2 + (prev_was_num as usize)) * 6 + gap_b;
+
+        if avail_slots > 0 {
+            let is_num = BwtNsModel::dec_bit(&mut rc, &mut model.is_num[num_ctx]);
+            if is_num {
+                let mut target_v = avail_slots - 1;
+                for k in 0..avail_slots - 1 {
+                    if BwtNsModel::dec_bit(&mut rc, &mut model.num_idx[k * 6 + gap_b]) {
+                        target_v = k;
+                        break;
+                    }
+                }
+                let mut v = 0usize;
+                let mut raw_i = 0usize;
+                for (i, &slot) in numbers.iter().enumerate() {
+                    if slot == cur_pos + 1 {
+                        continue;
+                    }
+                    if v == target_v {
+                        raw_i = i;
+                        break;
+                    }
+                    v += 1;
+                }
+                let target = numbers.remove(raw_i);
+                fixed[target] = ch as i16;
+                prev_was_num = true;
+            } else {
+                let is_end = BwtNsModel::dec_bit(&mut rc, &mut model.is_end[from_sym as usize]);
+                if !is_end {
+                    symbols.push((ch, barrier));
+                }
+                prev_was_num = false;
+            }
+        } else {
+            prev_was_num = false;
+        }
+    }
+
+    if bwt.len() != n {
+        return Err(format!("Ошибка длины BWT-NS v2 блока: {} != {}", bwt.len(), n));
+    }
+    let work = bwt_decode(&bwt, primary);
+    undo_bwt_prefilters(work, flags, esc, orig_n)
+}
+
+// --- Режим 4 (NS12 v0.14): LZ-DualProb (rep0..rep3 + pos&3 + match_byte + align_probs + lazy) ---
+const LZ_MAX_LEN: usize = 273;
+const LZ_HASH3_BITS: usize = 16;
+const LZ_HASH3_SIZE: usize = 1 << LZ_HASH3_BITS;
+const LZ_HASH4_BITS: usize = 20;
+const LZ_HASH4_SIZE: usize = 1 << LZ_HASH4_BITS;
+
+#[inline]
+fn lz_hash3(data: &[u8], i: usize) -> usize {
+    let v = (data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16);
+    (v.wrapping_mul(0x9E37_79B1) >> (32 - LZ_HASH3_BITS)) as usize
+}
+
+#[inline]
+fn lz_hash4(data: &[u8], i: usize) -> usize {
+    let v = u32::from_ne_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+    (v.wrapping_mul(0x9E37_79B1) >> (32 - LZ_HASH4_BITS)) as usize
+}
+
+#[inline]
+fn lz_dist_slot(d: usize) -> usize {
+    if d < 4 {
+        d
+    } else {
+        let b = (31 - (d as u32).leading_zeros()) as usize;
+        (b << 1) + ((d >> (b - 1)) & 1)
+    }
+}
+
+#[inline]
+fn lz_state_lit(s: usize) -> usize {
+    if s < 4 { 0 } else if s < 10 { s - 3 } else { s - 6 }
+}
+#[inline]
+fn lz_state_match(s: usize) -> usize {
+    if s < 7 { 7 } else { 10 }
+}
+#[inline]
+fn lz_state_rep(s: usize) -> usize {
+    if s < 7 { 8 } else { 11 }
+}
+#[inline]
+fn lz_state_short_rep(s: usize) -> usize {
+    if s < 7 { 9 } else { 11 }
+}
+
+struct LzLenCoder {
+    choice: DualProb,
+    choice2: DualProb,
+    low: [[DualProb; 8]; 4],
+    mid: [[DualProb; 8]; 4],
+    high: [DualProb; 256],
+}
+
+impl LzLenCoder {
+    fn new() -> Self {
+        Self {
+            choice: DualProb::new(2048),
+            choice2: DualProb::new(2048),
+            low: [[DualProb::new(2048); 8]; 4],
+            mid: [[DualProb::new(2048); 8]; 4],
+            high: [DualProb::new(2048); 256],
+        }
+    }
+
+    #[inline]
+    fn enc_tree(rc: &mut RangeEncoder, probs: &mut [DualProb], nbits: usize, val: usize) {
+        let mut sym = 1usize;
+        for i in (0..nbits).rev() {
+            let bit = ((val >> i) & 1) != 0;
+            BwtNsModel::enc_bit(rc, &mut probs[sym], bit);
+            sym = (sym << 1) | (bit as usize);
+        }
+    }
+
+    #[inline]
+    fn dec_tree(rc: &mut RangeDecoder, probs: &mut [DualProb], nbits: usize) -> usize {
+        let mut sym = 1usize;
+        for _ in 0..nbits {
+            let bit = BwtNsModel::dec_bit(rc, &mut probs[sym]);
+            sym = (sym << 1) | (bit as usize);
+        }
+        sym - (1usize << nbits)
+    }
+
+    fn encode(&mut self, rc: &mut RangeEncoder, len: usize, pos_state: usize) {
+        let l = len - 2;
+        if l < 8 {
+            BwtNsModel::enc_bit(rc, &mut self.choice, false);
+            Self::enc_tree(rc, &mut self.low[pos_state], 3, l);
+        } else {
+            BwtNsModel::enc_bit(rc, &mut self.choice, true);
+            if l < 16 {
+                BwtNsModel::enc_bit(rc, &mut self.choice2, false);
+                Self::enc_tree(rc, &mut self.mid[pos_state], 3, l - 8);
+            } else {
+                BwtNsModel::enc_bit(rc, &mut self.choice2, true);
+                Self::enc_tree(rc, &mut self.high, 8, l - 16);
+            }
+        }
+    }
+
+    fn decode(&mut self, rc: &mut RangeDecoder, pos_state: usize) -> usize {
+        if !BwtNsModel::dec_bit(rc, &mut self.choice) {
+            2 + Self::dec_tree(rc, &mut self.low[pos_state], 3)
+        } else if !BwtNsModel::dec_bit(rc, &mut self.choice2) {
+            10 + Self::dec_tree(rc, &mut self.mid[pos_state], 3)
+        } else {
+            18 + Self::dec_tree(rc, &mut self.high, 8)
+        }
+    }
+}
+
+struct LzDpModel {
+    is_match: [DualProb; 48],     // state(12) * pos_state(4)
+    is_rep: [DualProb; 12],
+    is_rep0: [DualProb; 12],
+    is_rep0_long: [DualProb; 48], // state(12) * pos_state(4)
+    is_rep1: [DualProb; 12],
+    is_rep2: [DualProb; 12],
+    lit_probs: Vec<[DualProb; 0x300]>, // 16 контекстов (lp=2, lc=2): ((pos & 3) << 2) | (prev_byte >> 6)
+    match_len: LzLenCoder,
+    rep_len: LzLenCoder,
+    pos_slot: [[DualProb; 64]; 4],
+    spec_pos: [[DualProb; 32]; 10], // слоты 4..13 (1..5 доп. бит, LSB-first)
+    align_probs: [DualProb; 16],    // младшие 4 бита для слотов >= 14 (LSB-first)
+}
+
+impl LzDpModel {
+    fn new() -> Self {
+        Self {
+            is_match: [DualProb::new(1024); 48],
+            is_rep: [DualProb::new(1024); 12],
+            is_rep0: [DualProb::new(2048); 12],
+            is_rep0_long: [DualProb::new(1536); 48],
+            is_rep1: [DualProb::new(1536); 12],
+            is_rep2: [DualProb::new(1536); 12],
+            lit_probs: vec![[DualProb::new(2048); 0x300]; 16],
+            match_len: LzLenCoder::new(),
+            rep_len: LzLenCoder::new(),
+            pos_slot: [[DualProb::new(2048); 64]; 4],
+            spec_pos: [[DualProb::new(2048); 32]; 10],
+            align_probs: [DualProb::new(2048); 16],
+        }
+    }
+
+    #[inline]
+    fn enc_rev_tree(rc: &mut RangeEncoder, probs: &mut [DualProb], nbits: usize, mut val: usize) {
+        let mut m = 1usize;
+        for _ in 0..nbits {
+            let bit = (val & 1) != 0;
+            BwtNsModel::enc_bit(rc, &mut probs[m], bit);
+            m = (m << 1) | (bit as usize);
+            val >>= 1;
+        }
+    }
+
+    #[inline]
+    fn dec_rev_tree(rc: &mut RangeDecoder, probs: &mut [DualProb], nbits: usize) -> usize {
+        let mut m = 1usize;
+        let mut val = 0usize;
+        for i in 0..nbits {
+            let bit = BwtNsModel::dec_bit(rc, &mut probs[m]);
+            m = (m << 1) | (bit as usize);
+            if bit {
+                val |= 1usize << i;
+            }
+        }
+        val
+    }
+
+    fn encode_lit(&mut self, rc: &mut RangeEncoder, lit: u8, prev_byte: u8, pos_state: usize, state: usize, match_byte: u8) {
+        let ctx = (pos_state << 2) | ((prev_byte >> 6) as usize);
+        let probs = &mut self.lit_probs[ctx];
+        let mut sym = 1usize;
+        if state < 7 {
+            for i in (0..8).rev() {
+                let bit = ((lit >> i) & 1) != 0;
+                BwtNsModel::enc_bit(rc, &mut probs[sym], bit);
+                sym = (sym << 1) | (bit as usize);
+            }
+        } else {
+            let mut matched = true;
+            for i in (0..8).rev() {
+                let bit = ((lit >> i) & 1) != 0;
+                let mb = ((match_byte >> i) & 1) as usize;
+                let idx = if matched { ((1 + mb) << 8) + sym } else { sym };
+                BwtNsModel::enc_bit(rc, &mut probs[idx], bit);
+                if matched && (bit as usize) != mb {
+                    matched = false;
+                }
+                sym = (sym << 1) | (bit as usize);
+            }
+        }
+    }
+
+    fn decode_lit(&mut self, rc: &mut RangeDecoder, prev_byte: u8, pos_state: usize, state: usize, match_byte: u8) -> u8 {
+        let ctx = (pos_state << 2) | ((prev_byte >> 6) as usize);
+        let probs = &mut self.lit_probs[ctx];
+        let mut sym = 1usize;
+        if state < 7 {
+            for _ in 0..8 {
+                let bit = BwtNsModel::dec_bit(rc, &mut probs[sym]);
+                sym = (sym << 1) | (bit as usize);
+            }
+        } else {
+            let mut matched = true;
+            for i in (0..8).rev() {
+                let mb = ((match_byte >> i) & 1) as usize;
+                let idx = if matched { ((1 + mb) << 8) + sym } else { sym };
+                let bit = BwtNsModel::dec_bit(rc, &mut probs[idx]);
+                if matched && (bit as usize) != mb {
+                    matched = false;
+                }
+                sym = (sym << 1) | (bit as usize);
+            }
+        }
+        (sym & 0xFF) as u8
+    }
+
+    fn encode_dist(&mut self, rc: &mut RangeEncoder, dist: usize, len: usize) {
+        let d = dist - 1;
+        let len_state = (len - 2).min(3);
+        let slot = lz_dist_slot(d);
+        LzLenCoder::enc_tree(rc, &mut self.pos_slot[len_state], 6, slot);
+        if slot >= 4 {
+            let extra_bits = (slot >> 1) - 1;
+            let base = (2 | (slot & 1)) << extra_bits;
+            let rem = d - base;
+            if slot < 14 {
+                Self::enc_rev_tree(rc, &mut self.spec_pos[slot - 4], extra_bits, rem);
+            } else {
+                rc.encode_direct(rem >> 4, extra_bits - 4);
+                Self::enc_rev_tree(rc, &mut self.align_probs, 4, rem & 15);
+            }
+        }
+    }
+
+    fn decode_dist(&mut self, rc: &mut RangeDecoder, len: usize) -> usize {
+        let len_state = (len - 2).min(3);
+        let slot = LzLenCoder::dec_tree(rc, &mut self.pos_slot[len_state], 6);
+        let d = if slot < 4 {
+            slot
+        } else {
+            let extra_bits = (slot >> 1) - 1;
+            let base = (2 | (slot & 1)) << extra_bits;
+            let rem = if slot < 14 {
+                Self::dec_rev_tree(rc, &mut self.spec_pos[slot - 4], extra_bits)
+            } else {
+                let hi = rc.decode_direct(extra_bits - 4) << 4;
+                let lo = Self::dec_rev_tree(rc, &mut self.align_probs, 4);
+                hi | lo
+            };
+            base + rem
+        };
+        d + 1
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LzCandidate {
+    len: usize,
+    dist: usize,
+    rep_idx: Option<usize>, // Some(0..4) если это повтор из reps
+}
+
+#[inline]
+fn lz_match_len(data: &[u8], a: usize, b: usize, max_len: usize) -> usize {
+    let mut k = 0usize;
+    while k + 8 <= max_len {
+        let va = u64::from_ne_bytes(data[a + k..a + k + 8].try_into().unwrap());
+        let vb = u64::from_ne_bytes(data[b + k..b + k + 8].try_into().unwrap());
+        if va != vb {
+            #[cfg(target_endian = "little")]
+            {
+                return k + ((va ^ vb).trailing_zeros() >> 3) as usize;
+            }
+            #[cfg(target_endian = "big")]
+            {
+                return k + ((va ^ vb).leading_zeros() >> 3) as usize;
+            }
+        }
+        k += 8;
+    }
+    while k < max_len && data[a + k] == data[b + k] {
+        k += 1;
+    }
+    k
+}
+
+#[inline]
+fn lz_find_best(
+    data: &[u8],
+    pos: usize,
+    head3: &[u32],
+    head4: &[u32],
+    prev: &[u32],
+    reps: &[usize; 4],
+) -> LzCandidate {
+    let n = data.len();
+    let max_len = (n - pos).min(LZ_MAX_LEN);
+    let mut best = LzCandidate { len: 0, dist: 0, rep_idx: None };
+    if pos == 0 || max_len < 1 {
+        return best;
+    }
+
+    // 1. Проверяем кэш 4 последних дистанций rep0..rep3 (включая 1-байтовый rep0_short)
+    for r in 0..4 {
+        let d = reps[r];
+        if d <= pos {
+            let p = pos - d;
+            if data[p] == data[pos] {
+                let l = 1 + lz_match_len(data, p + 1, pos + 1, max_len - 1);
+                if (r == 0 && l >= 1) || l >= 2 {
+                    if l > best.len {
+                        best = LzCandidate { len: l, dist: d, rep_idx: Some(r) };
+                        if l == max_len {
+                            return best;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Если уже нашли длинный rep-матч >= 32, не тратим время на хэш-цепочку
+    if best.len >= 32 {
+        return best;
+    }
+
+    // 2. Быстрый поиск 3-байтного совпадения вблизи (dist <= 2048)
+    if max_len >= 3 && best.len < 3 {
+        let p3 = head3[lz_hash3(data, pos)];
+        if p3 != u32::MAX {
+            let p = p3 as usize;
+            let dist = pos - p;
+            if dist <= 2048 && data[p] == data[pos] && data[p + 1] == data[pos + 1] && data[p + 2] == data[pos + 2] {
+                let l = 3 + lz_match_len(data, p + 3, pos + 3, max_len - 3);
+                if l > best.len {
+                    best = LzCandidate { len: l, dist, rep_idx: None };
+                }
+            }
+        }
+    }
+
+    // 3. Цепочка hash4 (глубина 64)
+    if max_len >= 4 {
+        let mut cur = head4[lz_hash4(data, pos)];
+        let mut steps = 0usize;
+        let max_steps = if best.len >= 16 { 24 } else { 64 };
+        let b0 = data[pos];
+        let b1 = data[pos + 1];
+        let b2 = data[pos + 2];
+        let b3 = data[pos + 3];
+        while cur != u32::MAX && steps < max_steps {
+            let p = cur as usize;
+            let dist = pos - p;
+            if data[p] == b0 && data[p + 1] == b1 && data[p + 2] == b2 && data[p + 3] == b3 {
+                // Быстрая проверка граничного байта
+                if best.len < 4 || data[p + best.len - 1] == data[pos + best.len - 1] {
+                    let l = 4 + lz_match_len(data, p + 4, pos + 4, max_len - 4);
+                    // Учитываем цену дистанции: не меняем rep-матч или ближний матч на далёкий той же длины
+                    let better = if best.rep_idx.is_some() {
+                        l >= best.len + 2 || (l == best.len + 1 && dist < 4096)
+                    } else if l > best.len {
+                        l > best.len + 1 || best.len == 0 || dist < best.dist.saturating_mul(16).max(4096)
+                    } else {
+                        false
+                    };
+                    if better {
+                        best = LzCandidate { len: l, dist, rep_idx: None };
+                        if l == max_len {
+                            break;
+                        }
+                    }
+                }
+            }
+            cur = prev[p];
+            steps += 1;
+        }
+    }
+
+    best
+}
+
+fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
+    let mut lz_flags = 0u8;
+    let owned_buf: Option<Vec<u8>> = if e8e9_should_apply(raw_data) {
+        let mut b = raw_data.to_vec();
+        x64_filter_pass(&mut b, true);
+        lz_flags = 1;
+        Some(b)
+    } else {
+        None
+    };
+    let data: &[u8] = match &owned_buf {
+        Some(b) => b.as_slice(),
+        None => raw_data,
+    };
+
+    let n = data.len();
+    let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
+    let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
+    let mut prev = vec![u32::MAX; n];
+
+    let mut model = LzDpModel::new();
+    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
+    let mut reps = [1usize; 4];
+    let mut state = 0usize;
+    let mut pos = 0usize;
+
+    let insert_pos = |p: usize, head3: &mut [u32], head4: &mut [u32], prev: &mut [u32]| {
+        if p + 3 <= n {
+            head3[lz_hash3(data, p)] = p as u32;
+        }
+        if p + 4 <= n {
+            let h4 = lz_hash4(data, p);
+            prev[p] = head4[h4];
+            head4[h4] = p as u32;
+        }
+    };
+
+    while pos < n {
+        let pos_state = pos & 3;
+        let cand = lz_find_best(data, pos, &head3, &head4, &prev, &reps);
+        insert_pos(pos, &mut head3, &mut head4, &mut prev);
+
+        // 1-шаговый lazy-матчинг: проверяем pos + 1, не лучше ли пропустить 1 литерал
+        let mut use_match = cand.len >= 3 || (cand.rep_idx.is_some() && cand.len >= 1);
+        if use_match && cand.len < 64 && pos + 1 < n {
+            let next_c = lz_find_best(data, pos + 1, &head3, &head4, &prev, &reps);
+            let next_much_better = if cand.rep_idx.is_some() {
+                (next_c.rep_idx.is_some() && next_c.len >= cand.len + 2)
+                    || (next_c.rep_idx.is_none() && next_c.len >= cand.len + 3)
+            } else {
+                next_c.len >= cand.len + 2
+                    || (next_c.len == cand.len + 1
+                        && (next_c.rep_idx.is_some() || next_c.dist < cand.dist / 4))
+            };
+            if next_much_better {
+                use_match = false;
+            }
+        }
+
+        if !use_match {
+            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * 4 + pos_state], false);
+            let prev_byte = if pos == 0 { 0 } else { data[pos - 1] };
+            let match_byte = if state >= 7 { data[pos - reps[0]] } else { 0 };
+            model.encode_lit(&mut rc, data[pos], prev_byte, pos_state, state, match_byte);
+            state = lz_state_lit(state);
+            pos += 1;
+        } else {
+            BwtNsModel::enc_bit(&mut rc, &mut model.is_match[state * 4 + pos_state], true);
+            if let Some(r_idx) = cand.rep_idx {
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], true);
+                if r_idx == 0 {
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], true);
+                    if cand.len == 1 {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * 4 + pos_state], false);
+                        state = lz_state_short_rep(state);
+                    } else {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0_long[state * 4 + pos_state], true);
+                        model.rep_len.encode(&mut rc, cand.len, pos_state);
+                        state = lz_state_rep(state);
+                    }
+                } else {
+                    BwtNsModel::enc_bit(&mut rc, &mut model.is_rep0[state], false);
+                    let dist = reps[r_idx];
+                    if r_idx == 1 {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], true);
+                    } else {
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep1[state], false);
+                        BwtNsModel::enc_bit(&mut rc, &mut model.is_rep2[state], r_idx == 2);
+                        if r_idx == 3 {
+                            reps[3] = reps[2];
+                        }
+                        reps[2] = reps[1];
+                    }
+                    reps[1] = reps[0];
+                    reps[0] = dist;
+                    model.rep_len.encode(&mut rc, cand.len, pos_state);
+                    state = lz_state_rep(state);
+                }
+            } else {
+                BwtNsModel::enc_bit(&mut rc, &mut model.is_rep[state], false);
+                reps[3] = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = cand.dist;
+                model.match_len.encode(&mut rc, cand.len, pos_state);
+                model.encode_dist(&mut rc, cand.dist, cand.len);
+                state = lz_state_match(state);
+            }
+
+            let step_end = pos + cand.len;
+            if cand.len <= 256 {
+                for p in pos + 1..step_end {
+                    insert_pos(p, &mut head3, &mut head4, &mut prev);
+                }
+            } else {
+                let mut p = pos + 1;
+                while p < step_end {
+                    insert_pos(p, &mut head3, &mut head4, &mut prev);
+                    p += 2;
+                }
+            }
+            pos = step_end;
+        }
+    }
+
+    let rc_bytes = rc.finish();
+    let mut payload = Vec::with_capacity(16 + rc_bytes.len());
+    payload.push(lz_flags);
+    write_varint(&mut payload, rc_bytes.len());
+    payload.extend_from_slice(&rc_bytes);
+    payload
+}
+
+fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    if *pos >= data.len() {
+        return Err("Неожиданный конец заголовка LZ-DualProb".into());
+    }
+    let lz_flags = data[*pos];
+    *pos += 1;
+    let rc_len = read_varint(data, pos)?;
+    if *pos + rc_len > data.len() {
+        return Err("Повреждённый поток LZ-DualProb".into());
+    }
+    let mut rc = RangeDecoder::new(&data[*pos..*pos + rc_len])?;
+    *pos += rc_len;
+
+    let mut model = LzDpModel::new();
+    let mut out = Vec::with_capacity(orig_n);
+    let mut reps = [1usize; 4];
+    let mut state = 0usize;
+
+    while out.len() < orig_n {
+        let cur_pos = out.len();
+        let pos_state = cur_pos & 3;
+        if !BwtNsModel::dec_bit(&mut rc, &mut model.is_match[state * 4 + pos_state]) {
+            let prev_byte = if cur_pos == 0 { 0 } else { out[cur_pos - 1] };
+            let match_byte = if state >= 7 {
+                if reps[0] == 0 || reps[0] > cur_pos {
+                    return Err("Некорректная дистанция rep0 в LZ-DualProb".into());
+                }
+                out[cur_pos - reps[0]]
+            } else {
+                0
+            };
+            let b = model.decode_lit(&mut rc, prev_byte, pos_state, state, match_byte);
+            out.push(b);
+            state = lz_state_lit(state);
+        } else {
+            let (dist, len) = if BwtNsModel::dec_bit(&mut rc, &mut model.is_rep[state]) {
+                if BwtNsModel::dec_bit(&mut rc, &mut model.is_rep0[state]) {
+                    if !BwtNsModel::dec_bit(&mut rc, &mut model.is_rep0_long[state * 4 + pos_state]) {
+                        state = lz_state_short_rep(state);
+                        (reps[0], 1usize)
+                    } else {
+                        let l = model.rep_len.decode(&mut rc, pos_state);
+                        state = lz_state_rep(state);
+                        (reps[0], l)
+                    }
+                } else {
+                    let d = if BwtNsModel::dec_bit(&mut rc, &mut model.is_rep1[state]) {
+                        let d = reps[1];
+                        reps[1] = reps[0];
+                        reps[0] = d;
+                        d
+                    } else if BwtNsModel::dec_bit(&mut rc, &mut model.is_rep2[state]) {
+                        let d = reps[2];
+                        reps[2] = reps[1];
+                        reps[1] = reps[0];
+                        reps[0] = d;
+                        d
+                    } else {
+                        let d = reps[3];
+                        reps[3] = reps[2];
+                        reps[2] = reps[1];
+                        reps[1] = reps[0];
+                        reps[0] = d;
+                        d
+                    };
+                    let l = model.rep_len.decode(&mut rc, pos_state);
+                    state = lz_state_rep(state);
+                    (d, l)
+                }
+            } else {
+                let l = model.match_len.decode(&mut rc, pos_state);
+                let d = model.decode_dist(&mut rc, l);
+                reps[3] = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = d;
+                state = lz_state_match(state);
+                (d, l)
+            };
+
+            if dist == 0 || dist > out.len() || out.len() + len > orig_n {
+                return Err("Некорректный матч в LZ-DualProb".into());
+            }
+            if dist >= len {
+                let src = out.len() - dist;
+                out.extend_from_within(src..src + len);
+            } else {
+                for _ in 0..len {
+                    let b = out[out.len() - dist];
+                    out.push(b);
+                }
+            }
+        }
+    }
+
+    if (lz_flags & 1) != 0 {
+        x64_filter_pass(&mut out, false);
+    }
+    Ok(out)
+}
+
+// --- Режим 2: быстрый LZP (4-байтный мультипликативный хеш на u32) + rANS ---
+#[inline]
+fn lzp_hash4(data: &[u8], i: usize) -> usize {
+    let v = u32::from_ne_bytes([data[i - 4], data[i - 3], data[i - 2], data[i - 1]]);
+    (v.wrapping_mul(0x9E37_79B1) >> 14) as usize // 262 144 ячеек (1 МБ в u32)
+}
+
+fn encode_lzp_payload(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let mut table = vec![u32::MAX; 262_144];
+    let mut fl_tokens: Vec<u16> = Vec::with_capacity(n / 2);
+    let mut literals: Vec<u16> = Vec::with_capacity(n / 2);
+    let mut extra_lens: Vec<usize> = Vec::new();
+
+    let init = n.min(4);
+    for &b in &data[..init] {
+        literals.push(b as u16);
+    }
+
+    let mut i = init;
+    while i < n {
+        let h = lzp_hash4(data, i);
+        let pred = table[h];
+        table[h] = i as u32;
+
+        let mut mlen = 0usize;
+        if pred != u32::MAX {
+            let p = pred as usize;
+            while i + mlen < n && data[p + mlen] == data[i + mlen] {
+                mlen += 1;
+            }
+        }
+
+        if mlen >= 1 {
+            if mlen < 255 {
+                fl_tokens.push(mlen as u16);
+            } else {
+                fl_tokens.push(255);
+                extra_lens.push(mlen - 255);
+            }
+            i += mlen;
+        } else {
+            fl_tokens.push(0);
+            literals.push(data[i] as u16);
+            i += 1;
+        }
+    }
+
+    let fl_rans = rans_encode_seg0(&fl_tokens, 256, SEG_SIZE_O1);
+    let lit_rans = rans_encode_seg0(&literals, 256, SEG_SIZE_O1);
+
+    let mut payload = Vec::with_capacity(16 + fl_rans.len() + lit_rans.len() + extra_lens.len() * 2);
+    payload.extend_from_slice(&fl_rans);
+    payload.extend_from_slice(&lit_rans);
+    write_varint(&mut payload, extra_lens.len());
+    for &ex in &extra_lens {
+        write_varint(&mut payload, ex);
+    }
+    payload
+}
+
+fn decompress_block_lzp(data: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8>, String> {
+    let fl_tokens = rans_decode_seg0(data, pos, 256)?;
+    let literals = rans_decode_seg0(data, pos, 256)?;
+    let ex_count = read_varint(data, pos)?;
+    let mut extra_lens = Vec::with_capacity(ex_count);
+    for _ in 0..ex_count {
+        extra_lens.push(read_varint(data, pos)?);
+    }
+
+    let mut out = Vec::with_capacity(n);
+    let mut lit_ptr = 0usize;
+    let mut fl_ptr = 0usize;
+    let mut ex_ptr = 0usize;
+
+    let init = n.min(4);
+    if literals.len() < init {
+        return Err("Повреждённый LZP-блок".into());
+    }
+    for k in 0..init {
+        out.push(literals[k] as u8);
+    }
+    lit_ptr += init;
+
+    let mut table = vec![u32::MAX; 262_144];
+    while out.len() < n {
+        let i = out.len();
+        let h = lzp_hash4(&out, i);
+        let pred = table[h];
+        table[h] = i as u32;
+
+        let tok = fl_tokens[fl_ptr];
+        fl_ptr += 1;
+
+        if tok == 0 {
+            out.push(literals[lit_ptr] as u8);
+            lit_ptr += 1;
+        } else {
+            let p = pred as usize;
+            let mlen = if tok < 255 {
+                tok as usize
+            } else {
+                let ex = extra_lens[ex_ptr];
+                ex_ptr += 1;
+                255 + ex
+            };
+            for k in 0..mlen {
+                let b = out[p + k];
+                out.push(b);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Vec<u8> {
+    let n = data.len();
+    match mode {
+        CompressMode::Lzp => {
+            let p = encode_lzp_payload(data);
+            if p.len() < n { wrap_block(n, 2, &p) } else { wrap_block(n, 0, data) }
+        }
+        CompressMode::BwtNs => {
+            // Максимальный режим: пробуем BWT-NS v2 и LZ-DualProb и берём минимум!
+            let (filtered, flags, esc) = apply_bwt_prefilters(data);
+            let (bwt, primary) = bwt_encode(&filtered);
+            let mut best_p = wrap_filtered_payload(flags, esc, filtered.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
+            if (flags & 2) != 0 && n <= 262_144 {
+                let raw_flags = flags & 5;
+                let base_buf = if (raw_flags & 4) != 0 {
+                    let mut b = data.to_vec();
+                    x64_filter_pass(&mut b, true);
+                    b
+                } else if (raw_flags & 1) != 0 {
+                    let mut b = data.to_vec();
+                    e8e9_encode(&mut b);
+                    b
+                } else {
+                    data.to_vec()
+                };
+                let (bwt0, prim0) = bwt_encode(&base_buf);
+                let p0 = wrap_filtered_payload(raw_flags, 0, base_buf.len(), &encode_bwt_ns_v2_payload(&bwt0, prim0));
+                if p0.len() < best_p.len() {
+                    best_p = p0;
+                }
+            }
+            let p_lz = encode_lz_dp_payload(data);
+            if p_lz.len() < best_p.len() && p_lz.len() < n {
+                wrap_block(n, 4, &p_lz)
+            } else if best_p.len() < n {
+                wrap_block(n, 3, &best_p)
+            } else {
+                wrap_block(n, 0, data)
+            }
+        }
+        CompressMode::Auto => {
+            match classify_noise(data) {
+                NoiseClass::PureNoise => return wrap_block(n, 0, data),
+                NoiseClass::MixedTailNoise => {
+                    let p_lzp = encode_lzp_payload(data);
+                    return if p_lzp.len() < n { wrap_block(n, 2, &p_lzp) } else { wrap_block(n, 0, data) };
+                }
+                NoiseClass::Normal => {}
+            }
+
+            let is_bin = is_binary_block(data);
+
+            // На бинарных блоках (exe/dll/pdb/таблицы) запускаем LZ-DualProb (mode = 4)
+            let p_lz_dp = if is_bin {
+                Some(encode_lz_dp_payload(data))
+            } else {
+                None
+            };
+
+            // На больших бинарных блоках (> 512 КБ) без Byte-Shuffle сразу используем LZ-DualProb без траты времени на BWT!
+            // Исключение: если срабатывает Byte-Shuffle (например, массивы f32/PCM), пробуем и BWT-NS v2.
+            let run_bwt = !is_bin
+                || n <= 524_288
+                || (has_precomp && !e8e9_should_apply(data))
+                || (!e8e9_should_apply(data) && choose_byte_shuffle_stride(data) > 1);
+
+            let mut best_mode = 0u8;
+            let mut best_len = n;
+            let mut best_owned: Option<Vec<u8>> = None;
+
+            if let Some(p_lz) = p_lz_dp {
+                if p_lz.len() < best_len {
+                    best_mode = 4;
+                    best_len = p_lz.len();
+                    best_owned = Some(p_lz);
+                }
+            }
+
+            if run_bwt {
+                let p_lzp = encode_lzp_payload(data);
+                if p_lzp.len() < best_len {
+                    best_mode = 2;
+                    best_len = p_lzp.len();
+                    best_owned = Some(p_lzp);
+                }
+
+                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v2 (DualProb RangeCoder + last_after)
+                let (filtered, flags, esc) = apply_bwt_prefilters(data);
+                let (bwt, primary) = bwt_encode(&filtered);
+                let mut p_ns = wrap_filtered_payload(flags, esc, filtered.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
+
+                // На небольших блоках (<= 256 КБ) с Pre-LZP также проверяем без Pre-LZP -> 0 регрессий на коде/текстах!
+                if (flags & 2) != 0 && n <= 262_144 {
+                    let raw_flags = flags & 5;
+                    let base_buf = if (raw_flags & 4) != 0 {
+                        let mut b = data.to_vec();
+                        x64_filter_pass(&mut b, true);
+                        b
+                    } else if (raw_flags & 1) != 0 {
+                        let mut b = data.to_vec();
+                        e8e9_encode(&mut b);
+                        b
+                    } else {
+                        data.to_vec()
+                    };
+                    let (bwt0, prim0) = bwt_encode(&base_buf);
+                    let p_ns0 = wrap_filtered_payload(raw_flags, 0, base_buf.len(), &encode_bwt_ns_v2_payload(&bwt0, prim0));
+                    if p_ns0.len() < p_ns.len() {
+                        p_ns = p_ns0;
+                    }
+                }
+
+                if p_ns.len() < best_len {
+                    best_mode = 3;
+                    best_owned = Some(p_ns);
+                }
+            }
+
+            match best_owned {
+                Some(ref buf) => wrap_block(n, best_mode, buf),
+                None => wrap_block(n, 0, data),
+            }
+        }
+    }
+}
+
+fn undo_bwt_prefilters(mut buf: Vec<u8>, flags: u8, esc: u8, orig_n: usize) -> Result<Vec<u8>, String> {
+    if (flags & 2) != 0 {
+        buf = pre_lzp_decode(&buf, esc, orig_n)?;
+    }
+    let shuf_code = (flags >> 3) & 7;
+    if shuf_code != 0 {
+        let stride = match shuf_code {
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => 16,
+        };
+        buf = byte_shuffle_decode(&buf, stride);
+    }
+    if (flags & 4) != 0 {
+        x64_filter_pass(&mut buf, false);
+    } else if (flags & 1) != 0 {
+        e8e9_decode(&mut buf);
+    }
+    Ok(buf)
+}
+
+fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
+    if *pos + 9 > data.len() {
+        return Err("Повреждённый заголовок блока".into());
+    }
+    let n = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
+    *pos += 4;
+    let _comp_len = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
+    *pos += 4;
+    let mode = data[*pos];
+    *pos += 1;
+
+    if mode == 0 {
+        if *pos + n > data.len() {
+            return Err("Неожиданный конец raw-блока".into());
+        }
+        let out = data[*pos..*pos + n].to_vec();
+        *pos += n;
+        return Ok(out);
+    }
+    if mode == 2 {
+        return decompress_block_lzp(data, pos, n);
+    }
+    if mode == 3 {
+        return decompress_block_bwt_ns_v2(data, pos, n);
+    }
+    if mode == 4 {
+        return decompress_block_lz_dp(data, pos, n);
+    }
+    if mode != 1 {
+        return Err(format!("Неизвестный режим блока: {}", mode));
+    }
+
+    if *pos >= data.len() {
+        return Err("Неожиданный конец заголовка префильтров".into());
+    }
+    let flags = data[*pos];
+    *pos += 1;
+    let (esc, bwt_n) = if (flags & 2) != 0 {
+        if *pos >= data.len() {
+            return Err("Неожиданный конец escape Pre-LZP".into());
+        }
+        let e = data[*pos];
+        *pos += 1;
+        let flen = read_varint(data, pos)?;
+        (e, flen)
+    } else {
+        (0u8, n)
+    };
+
+    let orig_n = n;
+    let n = bwt_n;
+
+    if *pos + 4 > data.len() {
+        return Err("Повреждённый сжатый блок".into());
+    }
+    let primary = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    let m = read_varint(data, pos)?;
+    if *pos + 32 > data.len() {
+        return Err("Неожиданный конец маски алфавита".into());
+    }
+    let mask = &data[*pos..*pos + 32];
+    *pos += 32;
+
+    let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
+    for b in 0..256usize {
+        if (mask[b >> 3] & (1 << (b & 7))) != 0 {
+            symbols.push((b as u8, -1));
+        }
+    }
+
+    if *pos >= data.len() {
+        return Err("Неожиданный конец блока (sym_mode)".into());
+    }
+    let sym_mode = data[*pos];
+    *pos += 1;
+
+    let mut sym_tokens_vec: Vec<u16> = Vec::new();
+    let mut sym_ctx_dec: Option<RansCtxSegDecoder> = None;
+    if sym_mode == 1 {
+        sym_ctx_dec = Some(RansCtxSegDecoder::parse(data, pos, SYM_ALPHABET, SYM_CONTEXTS)?);
+    } else {
+        sym_tokens_vec = rans_decode_seg0(data, pos, SYM_ALPHABET)?;
+    }
+
+    let sym_extra_len = read_varint(data, pos)?;
+    if *pos + sym_extra_len > data.len() {
+        return Err("Повреждённый блок sym_extra".into());
+    }
+    let mut sym_extra = BitReader::new(&data[*pos..*pos + sym_extra_len]);
+    *pos += sym_extra_len;
+
+    if *pos >= data.len() {
+        return Err("Неожиданный конец блока (op_mode)".into());
+    }
+    let op_mode = data[*pos];
+    *pos += 1;
+
+    let mut op_tokens_vec: Vec<u16> = Vec::new();
+    let mut op_ctx_dec: Option<RansCtxSegDecoder> = None;
+    if op_mode == 2 {
+        op_ctx_dec = Some(RansCtxSegDecoder::parse(data, pos, OP_ALPHABET, OP_STATE_CONTEXTS)?);
+    } else if op_mode == 1 {
+        op_tokens_vec = rans_decode_seg_order1(data, pos, OP_ALPHABET, OP_CONTEXTS, op_context, TOK_END)?;
+    } else {
+        op_tokens_vec = rans_decode_seg0(data, pos, OP_ALPHABET)?;
+    }
+
+    let mut fixed = vec![-1i16; m];
+    let mut numbers: Vec<usize> = Vec::with_capacity(NUM_CAP + 3);
+    let mut free_ptr = 0usize;
+    let mut prev_pos = [-1i32; 256];
+    let mut ewma_gap = [64i32; 256];
+    let mut items = [0u64; 256]; // ((sc << 16) | (lifo_order << 8) | sym_idx)
+
+    let mut sym_ptr = 0usize;
+    let mut op_ptr = 0usize;
+    let mut prev_op = TOK_END;
+    let mut bwt = Vec::with_capacity(n);
+
+    for cur_pos in 0..m {
+        while numbers.len() <= NUM_CAP + 1 && free_ptr < m {
+            numbers.push(free_ptr);
+            free_ptr += 1;
+        }
+
+        let from_sym = fixed[cur_pos] < 0;
+        let pos_i32 = cur_pos as i32;
+        let ch: u8 = if !from_sym {
+            fixed[cur_pos] as u8
+        } else {
+            numbers.remove(0);
+
+            let mut el_len = 0usize;
+            for i in (0..symbols.len()).rev() {
+                let (c, bar) = symbols[i];
+                if bar < pos_i32 {
+                    let sc = if bar < 0 {
+                        1_000_000_000u64
+                    } else {
+                        ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
+                    };
+                    items[el_len] = (sc << 16) | ((el_len as u64) << 8) | (i as u64);
+                    el_len += 1;
+                }
+            }
+
+            let chosen_sym_idx = if el_len == 1 {
+                (items[0] & 0xFF) as usize
+            } else {
+                let sym_tok = if let Some(ref mut dec) = sym_ctx_dec {
+                    dec.next_sym(sym_len_context(el_len) as usize)?
+                } else {
+                    let v = sym_tokens_vec[sym_ptr];
+                    sym_ptr += 1;
+                    v
+                };
+                let (base, nbits) = sym_rank_base_bits(sym_tok);
+                let rank = if nbits > 0 {
+                    base + sym_extra.read(nbits)?
+                } else {
+                    base
+                };
+                // Быстрый регистровый путь для rank <= 3 (~90% всех обращений, без select_nth_unstable!)
+                let chosen_item = match rank {
+                    0 => {
+                        let mut m0 = items[0];
+                        for j in 1..el_len {
+                            let v = items[j];
+                            if v < m0 { m0 = v; }
+                        }
+                        m0
+                    }
+                    1 => {
+                        let mut m0 = u64::MAX;
+                        let mut m1 = u64::MAX;
+                        for j in 0..el_len {
+                            let v = items[j];
+                            if v < m0 { m1 = m0; m0 = v; }
+                            else if v < m1 { m1 = v; }
+                        }
+                        m1
+                    }
+                    2 => {
+                        let mut m0 = u64::MAX;
+                        let mut m1 = u64::MAX;
+                        let mut m2 = u64::MAX;
+                        for j in 0..el_len {
+                            let v = items[j];
+                            if v < m0 { m2 = m1; m1 = m0; m0 = v; }
+                            else if v < m1 { m2 = m1; m1 = v; }
+                            else if v < m2 { m2 = v; }
+                        }
+                        m2
+                    }
+                    3 => {
+                        let mut m0 = u64::MAX;
+                        let mut m1 = u64::MAX;
+                        let mut m2 = u64::MAX;
+                        let mut m3 = u64::MAX;
+                        for j in 0..el_len {
+                            let v = items[j];
+                            if v < m0 { m3 = m2; m2 = m1; m1 = m0; m0 = v; }
+                            else if v < m1 { m3 = m2; m2 = m1; m1 = v; }
+                            else if v < m2 { m3 = m2; m2 = v; }
+                            else if v < m3 { m3 = v; }
+                        }
+                        m3
+                    }
+                    _ => {
+                        let (_, nth, _) = items[..el_len].select_nth_unstable(rank);
+                        *nth
+                    }
+                };
+                (chosen_item & 0xFF) as usize
+            };
+            let (c, _) = symbols.remove(chosen_sym_idx);
+            fixed[cur_pos] = c as i16;
+
+            while numbers.len() <= NUM_CAP + 1 && free_ptr < m {
+                numbers.push(free_ptr);
+                free_ptr += 1;
+            }
+            c
+        };
+
+        if prev_pos[ch as usize] >= 0 {
+            let g = pos_i32 - prev_pos[ch as usize];
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+        }
+        prev_pos[ch as usize] = pos_i32;
+
+        let mut tok = if let Some(ref mut dec) = op_ctx_dec {
+            let t = dec.next_sym(op_state_context(prev_op, from_sym) as usize)?;
+            prev_op = t;
+            t
+        } else {
+            let t = op_tokens_vec[op_ptr];
+            op_ptr += 1;
+            t
+        };
+
+        let mut extra = 0usize;
+        if tok == TOK_RUNA || tok == TOK_RUNB {
+            let mut weight = 1usize;
+            loop {
+                let digit = if tok == TOK_RUNA { 1usize } else { 2usize };
+                extra += digit * weight;
+                weight <<= 1;
+
+                tok = if let Some(ref mut dec) = op_ctx_dec {
+                    let t = dec.next_sym(0)?;
+                    prev_op = t;
+                    t
+                } else {
+                    let t = op_tokens_vec[op_ptr];
+                    op_ptr += 1;
+                    t
+                };
+                if tok != TOK_RUNA && tok != TOK_RUNB {
+                    break;
+                }
+            }
+        }
+
+        for _ in 0..=extra {
+            bwt.push(ch);
+        }
+
+        if tok == TOK_END {
+            // конец цепочки
+        } else if tok == TOK_SYM {
+            let mut barrier = cur_pos as i32;
+            let mut v = 0usize;
+            for &slot in &numbers {
+                if slot == cur_pos + 1 {
+                    continue;
+                }
+                if v > NUM_CAP {
+                    break;
+                }
+                barrier = slot as i32;
+                v += 1;
+            }
+            symbols.push((ch, barrier));
+        } else {
+            let target_v = (tok - TOK_NUM_BASE) as usize;
+            let mut v = 0usize;
+            let mut raw_i = 0usize;
+            for (i, &slot) in numbers.iter().enumerate() {
+                if slot == cur_pos + 1 {
+                    continue;
+                }
+                if v == target_v {
+                    raw_i = i;
+                    break;
+                }
+                v += 1;
+            }
+            let target = numbers.remove(raw_i);
+            fixed[target] = ch as i16;
+        }
+    }
+
+    if bwt.len() != n {
+        return Err(format!("Ошибка длины BWT-NS блока: {} != {}", bwt.len(), n));
+    }
+    let work = bwt_decode(&bwt, primary);
+    undo_bwt_prefilters(work, flags, esc, orig_n)
+}
+
+// --- Межблочный дедупликатор длинных повторов (Long-Range Matcher, как zstd --long) ---
+// Находит точные повторы >= 128 байт по ВСЕМУ файлу независимо от размера блока и фазы (якорь v & 0x3F == 0)
+fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let n = data.len();
+    if n < 262_144 || n >= (u32::MAX as usize) {
+        return None;
+    }
+
+    let mut table = vec![u32::MAX; 1 << 20]; // 1M записей (4 МБ RAM)
+    let mut literals: Vec<u8> = Vec::with_capacity(n);
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new(); // (lit_len, dist, mlen)
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+
+    while i + 8 <= n {
+        let v = u64::from_ne_bytes(data[i..i + 8].try_into().unwrap());
+        if (v & 0x3F) != 0 {
+            i += 1;
+            continue;
+        }
+        let h = (v.wrapping_mul(0x9E37_79B1_85EB_CA87) >> 44) as usize;
+        let prev = table[h];
+        table[h] = i as u32;
+
+        if prev != u32::MAX {
+            let p = prev as usize;
+            if data[p..p + 8] == data[i..i + 8] {
+                // Расширяем назад (не залезая за lit_start и за 0)
+                let mut m_start = i;
+                let mut p_start = p;
+                while m_start > lit_start && p_start > 0 && data[p_start - 1] == data[m_start - 1] {
+                    m_start -= 1;
+                    p_start -= 1;
+                }
+                // Расширяем вперёд (может протянуться на десятки мегабайт!)
+                let mut m_end = i + 8;
+                let mut p_end = p + 8;
+                while m_end < n && data[p_end] == data[m_end] {
+                    m_end += 1;
+                    p_end += 1;
+                }
+                let mlen = m_end - m_start;
+                if mlen >= LRM_MIN_MATCH {
+                    let lit_len = m_start - lit_start;
+                    let dist = m_start - p_start;
+                    literals.extend_from_slice(&data[lit_start..m_start]);
+                    matches.push((lit_len, dist, mlen));
+                    lit_start = m_end;
+                    i = m_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if matches.is_empty() {
+        return None;
+    }
+    literals.extend_from_slice(&data[lit_start..n]);
+
+    let mut meta = Vec::with_capacity(matches.len() * 6 + 8);
+    write_varint(&mut meta, matches.len());
+    for &(lit_len, dist, mlen) in &matches {
+        write_varint(&mut meta, lit_len);
+        write_varint(&mut meta, dist);
+        write_varint(&mut meta, mlen - LRM_MIN_MATCH);
+    }
+
+    if literals.len() + meta.len() < n * 98 / 100 {
+        Some((literals, meta))
+    } else {
+        None
+    }
+}
+
+fn lrm_decode(literals: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
+    let mut mpos = 0usize;
+    let count = read_varint(meta, &mut mpos)?;
+    let mut out = Vec::with_capacity(orig_len);
+    let mut lit_ptr = 0usize;
+
+    for _ in 0..count {
+        let lit_len = read_varint(meta, &mut mpos)?;
+        let dist = read_varint(meta, &mut mpos)?;
+        let mlen = read_varint(meta, &mut mpos)? + LRM_MIN_MATCH;
+
+        if lit_ptr + lit_len > literals.len() {
+            return Err("Неожиданный конец литералов LRM".into());
+        }
+        out.extend_from_slice(&literals[lit_ptr..lit_ptr + lit_len]);
+        lit_ptr += lit_len;
+
+        if dist == 0 || dist > out.len() {
+            return Err("Некорректное смещение LRM".into());
+        }
+        if dist >= mlen {
+            let src = out.len() - dist;
+            out.extend_from_within(src..src + mlen);
+        } else {
+            for _ in 0..mlen {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
+        }
+    }
+
+    if lit_ptr < literals.len() {
+        out.extend_from_slice(&literals[lit_ptr..]);
+    }
+    if out.len() != orig_len {
+        return Err(format!("Ошибка длины LRM: {} != {}", out.len(), orig_len));
+    }
+    Ok(out)
+}
+
+// --- Прозрачный preflate-префильтр Deflate / Zlib (.docx, .xlsx, .pptx, .epub, .jar, .apk, .zip, .pdf, .png) ---
+// Работает с ЛЮБЫМ Deflate-кодером (Office, .NET, Java, zlib, 7-Zip, WinRAR, miniz, Pillow) со 100% побайтовой верификацией!
+fn inflate_zlib_bounds(dec: &mut Decompress, src: &[u8], max_out: usize) -> Option<(usize, usize)> {
+    dec.reset(true);
+    let mut out_len = 0usize;
+    let mut tmp = [0u8; 16_384];
+    loop {
+        let in_pos = dec.total_in() as usize;
+        if in_pos >= src.len() {
+            return None;
+        }
+        let before_in = dec.total_in();
+        let before_out = dec.total_out();
+        let status = dec.decompress(&src[in_pos..], &mut tmp, FlushDecompress::None).ok()?;
+        let produced = (dec.total_out() - before_out) as usize;
+        out_len += produced;
+        if out_len > max_out {
+            return None;
+        }
+        match status {
+            Status::StreamEnd => return Some((out_len, dec.total_in() as usize)),
+            Status::Ok => {
+                if dec.total_in() == before_in && produced == 0 {
+                    return None;
+                }
+            }
+            Status::BufError => return None,
+        }
+    }
+}
+
+fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
+    let n = data.len();
+    if n < 512 {
+        return None;
+    }
+
+    let max_expanded = n.saturating_mul(16).saturating_add(32 * 1024 * 1024).min(512 * 1024 * 1024);
+    let mut expanded: Vec<u8> = Vec::with_capacity(n);
+    // (lit_len, corrections, raw_len, orig_comp_len)
+    let mut records: Vec<(usize, Vec<u8>, usize, usize)> = Vec::new();
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+    let mut total_raw = 0usize;
+    let mut total_comp = 0usize;
+    let mut total_corr = 0usize;
+    let mut zlib_dec = Decompress::new(true);
+
+    while i + 8 < n {
+        if expanded.len() >= max_expanded {
+            break;
+        }
+        let b0 = data[i];
+
+        // 1. ZIP Local File Header: PK\x03\x04 (docx, xlsx, pptx, epub, jar, apk, odt, zip)
+        if b0 == 0x50 && i + 30 < n && data[i + 1] == 0x4B && data[i + 2] == 0x03 && data[i + 3] == 0x04 {
+            let flags = u16::from_le_bytes([data[i + 6], data[i + 7]]);
+            let method = u16::from_le_bytes([data[i + 8], data[i + 9]]);
+            let comp_sz_hdr = u32::from_le_bytes([data[i + 18], data[i + 19], data[i + 20], data[i + 21]]) as usize;
+            let name_len = u16::from_le_bytes([data[i + 26], data[i + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([data[i + 28], data[i + 29]]) as usize;
+            let data_off = i + 30 + name_len + extra_len;
+
+            if (flags & 1) == 0 && method == 8 && data_off + 16 < n {
+                let slice = if comp_sz_hdr > 0 && data_off + comp_sz_hdr <= n {
+                    &data[data_off..data_off + comp_sz_hdr]
+                } else {
+                    &data[data_off..]
+                };
+                let budget = (max_expanded - expanded.len()).min(128 * 1024 * 1024);
+                let cfg = PreflateConfig {
+                    max_chain_length: 4096,
+                    plain_text_limit: budget,
+                    verify_compression: true,
+                };
+                if let Ok((res, pt)) = preflate_whole_deflate_stream(slice, &cfg) {
+                    let raw = pt.text();
+                    let consumed = res.compressed_size;
+                    if raw.len() >= 128
+                        && consumed >= 32
+                        && raw.len() > consumed
+                        && res.corrections.len() < consumed / 2
+                    {
+                        let lit_len = data_off - lit_start;
+                        expanded.extend_from_slice(&data[lit_start..data_off]);
+                        expanded.extend_from_slice(raw);
+                        total_raw += raw.len();
+                        total_comp += consumed;
+                        total_corr += res.corrections.len();
+                        records.push((lit_len, res.corrections, raw.len(), consumed));
+                        lit_start = data_off + consumed;
+                        i = lit_start;
+                        continue;
+                    }
+                }
+            }
+            i += 4;
+            continue;
+        }
+
+        // 2. Zlib-поток (PDF /FlateDecode, PNG IDAT, git-объекты, zlib-блоки)
+        // Быстрая отсечка: BTYPE == 3 ((data[i + 2] & 0x06) == 0x06) запрещён стандартом Deflate!
+        if b0 == 0x78
+            && matches!(data[i + 1], 0x01 | 0x5E | 0x9C | 0xDA)
+            && (data[i + 2] & 0x06) != 0x06
+        {
+            let budget = (max_expanded - expanded.len()).min(128 * 1024 * 1024);
+            if let Some((raw_sz, consumed)) = inflate_zlib_bounds(&mut zlib_dec, &data[i..], budget) {
+                if raw_sz >= 128 && consumed >= 38 && raw_sz > consumed {
+                    let deflate_off = i + 2;
+                    let deflate_len = consumed - 6; // 2Б zlib-заголовок + 4Б Adler32 остаются в литералах!
+                    let cfg = PreflateConfig {
+                        max_chain_length: 4096,
+                        plain_text_limit: budget,
+                        verify_compression: true,
+                    };
+                    if let Ok((res, pt)) = preflate_whole_deflate_stream(&data[deflate_off..deflate_off + deflate_len], &cfg) {
+                        let raw = pt.text();
+                        if res.compressed_size == deflate_len && res.corrections.len() < deflate_len / 2 {
+                            let lit_len = deflate_off - lit_start;
+                            expanded.extend_from_slice(&data[lit_start..deflate_off]);
+                            expanded.extend_from_slice(raw);
+                            total_raw += raw.len();
+                            total_comp += deflate_len;
+                            total_corr += res.corrections.len();
+                            records.push((lit_len, res.corrections, raw.len(), deflate_len));
+                            lit_start = deflate_off + deflate_len;
+                            i = lit_start + 4; // пропускаем Adler32 (он пойдёт в следующий lit_len)
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    if records.is_empty() || total_raw < 1024 || total_raw <= total_comp + total_corr {
+        return None;
+    }
+
+    expanded.extend_from_slice(&data[lit_start..n]);
+
+    let mut meta = Vec::with_capacity(records.len() * 16 + total_corr + 8);
+    write_varint(&mut meta, records.len());
+    for (lit_len, corr, raw_len, comp_len) in &records {
+        write_varint(&mut meta, *lit_len);
+        write_varint(&mut meta, corr.len());
+        meta.extend_from_slice(corr);
+        write_varint(&mut meta, *raw_len);
+        write_varint(&mut meta, *comp_len);
+    }
+
+    Some((expanded, meta, records.len()))
+}
+
+fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
+    let mut mpos = 0usize;
+    let count = read_varint(meta, &mut mpos)?;
+    let mut out = Vec::with_capacity(orig_len);
+    let mut epos = 0usize;
+
+    for _ in 0..count {
+        let lit_len = read_varint(meta, &mut mpos)?;
+        let corr_len = read_varint(meta, &mut mpos)?;
+        if mpos + corr_len > meta.len() {
+            return Err("Повреждённые метаданные Preflate".into());
+        }
+        let corr = &meta[mpos..mpos + corr_len];
+        mpos += corr_len;
+        let raw_len = read_varint(meta, &mut mpos)?;
+        let expected_comp_len = read_varint(meta, &mut mpos)?;
+
+        if epos + lit_len + raw_len > expanded.len() {
+            return Err("Неожиданный конец потока Preflate".into());
+        }
+        out.extend_from_slice(&expanded[epos..epos + lit_len]);
+        epos += lit_len;
+
+        let raw_slice = &expanded[epos..epos + raw_len];
+        epos += raw_len;
+
+        let re = recreate_whole_deflate_stream(raw_slice, corr)
+            .map_err(|e| format!("Ошибка восстановления Deflate (Preflate): {:?}", e))?;
+        if re.len() != expected_comp_len {
+            return Err(format!(
+                "Ошибка длины восстановления Deflate: {} != {}",
+                re.len(),
+                expected_comp_len
+            ));
+        }
+        out.extend_from_slice(&re);
+    }
+
+    if epos < expanded.len() {
+        out.extend_from_slice(&expanded[epos..]);
+    }
+    if out.len() != orig_len {
+        return Err(format!("Ошибка длины Precomp: {} != {}", out.len(), orig_len));
+    }
+    Ok(out)
+}
+
+pub fn compress_bytes_with_progress<F>(
+    input: &[u8],
+    mode: CompressMode,
+    block_size: usize,
+    on_progress: F,
+) -> (Vec<u8>, BlockStats)
+where
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    let mut out = Vec::with_capacity(input.len() / 2 + 32);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&(input.len() as u64).to_le_bytes());
+
+    // 1. Прозрачный exact-repack префильтр Deflate/Zlib (.docx/.xlsx/.epub/.jar/.pdf/.png)
+    let precomp_res = if mode != CompressMode::Lzp {
+        precomp_encode(input)
+    } else {
+        None
+    };
+    let (after_precomp_slice, precomp_owned, precomp_meta, precomp_streams): (&[u8], Option<Vec<u8>>, Option<Vec<u8>>, usize) =
+        match precomp_res {
+            Some((exp, meta, cnt)) => (&[], Some(exp), Some(meta), cnt),
+            None => (input, None, None, 0),
+        };
+    let after_precomp: &[u8] = match &precomp_owned {
+        Some(v) => v.as_slice(),
+        None => after_precomp_slice,
+    };
+
+    // 2. LRM запускаем только на многоблочных потоках (внутри одного блока Pre-LZP + BWT сами видят все повторы!)
+    let lrm_res = if mode != CompressMode::Lzp && after_precomp.len() > block_size {
+        lrm_encode(after_precomp)
+    } else {
+        None
+    };
+
+    let stream_flags = (if lrm_res.is_some() { 1u8 } else { 0u8 })
+        | (if precomp_meta.is_some() { 2u8 } else { 0u8 });
+    out.push(stream_flags);
+
+    if let Some(ref pmeta) = precomp_meta {
+        write_varint(&mut out, pmeta.len());
+        out.extend_from_slice(pmeta);
+        write_varint(&mut out, after_precomp.len());
+    }
+
+    let (work_slice, lrm_owned): (&[u8], Option<Vec<u8>>) = match lrm_res {
+        Some((lits, meta)) => {
+            write_varint(&mut out, meta.len());
+            out.extend_from_slice(&meta);
+            write_varint(&mut out, lits.len());
+            (&[], Some(lits))
+        }
+        None => (after_precomp, None),
+    };
+    let work_input: &[u8] = match &lrm_owned {
+        Some(v) => v.as_slice(),
+        None => work_slice,
+    };
+
+    let chunks: Vec<&[u8]> = work_input.chunks(block_size).collect();
+    let total_blocks = chunks.len();
+    let total_bytes = work_input.len();
+    let mut stats = BlockStats {
+        precomp: precomp_streams,
+        ..BlockStats::default()
+    };
+
+    if total_blocks == 0 {
+        on_progress(0, 0, 0, 0);
+        return (out, stats);
+    }
+
+    let done_blocks = AtomicUsize::new(0);
+    let done_bytes = AtomicUsize::new(0);
+    let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
+
+    let has_precomp = precomp_meta.is_some();
+    if total_blocks == 1 {
+        let c = chunks[0];
+        let b = compress_block_mode(c, mode, has_precomp);
+        on_progress(1, 1, c.len(), total_bytes);
+        blocks.push(b);
+    } else {
+        let on_progress_ref = &on_progress;
+        let done_blocks_ref = &done_blocks;
+        let done_bytes_ref = &done_bytes;
+        for batch in chunks.chunks(max_threads) {
+            let batch_res: Vec<Vec<u8>> = std::thread::scope(|s| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|&c| {
+                        s.spawn(move || {
+                            let res = compress_block_mode(c, mode, has_precomp);
+                            let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                            let dbytes = done_bytes_ref.fetch_add(c.len(), Ordering::Relaxed) + c.len();
+                            on_progress_ref(db, total_blocks, dbytes, total_bytes);
+                            res
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            blocks.extend(batch_res);
+        }
+    }
+
+    for block in blocks {
+        match block[8] {
+            0 => stats.raw += 1,
+            1 | 3 => stats.bwt_ns += 1,
+            2 => stats.lzp += 1,
+            4 => stats.lz += 1,
+            _ => {}
+        }
+        out.extend_from_slice(&block);
+    }
+
+    // Страховка: если Precomp/LRM на криптошуме раздул итоговый поток больше чистого RAW — откатываем в RAW!
+    if stream_flags != 0 && out.len() >= input.len() + 24 {
+        let mut raw_out = Vec::with_capacity(13 + input.len() + (input.len() / block_size + 1) * 9);
+        raw_out.extend_from_slice(MAGIC);
+        raw_out.extend_from_slice(&(input.len() as u64).to_le_bytes());
+        raw_out.push(0u8);
+        let mut raw_blocks = 0usize;
+        for c in input.chunks(block_size) {
+            raw_out.extend_from_slice(&wrap_block(c.len(), 0, c));
+            raw_blocks += 1;
+        }
+        return (
+            raw_out,
+            BlockStats {
+                raw: raw_blocks,
+                ..BlockStats::default()
+            },
+        );
+    }
+
+    (out, stats)
+}
+
+pub fn decompress_bytes_with_progress<F>(input: &[u8], on_progress: F) -> Result<Vec<u8>, String>
+where
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    if input.len() < 13 || (&input[0..4] != MAGIC && &input[0..4] != MAGIC_V11) {
+        return Err("Неподдерживаемый формат файла (ожидается NS12/NS11)".into());
+    }
+    let orig_len = u64::from_le_bytes(input[4..12].try_into().unwrap()) as usize;
+    let mut pos = 12usize;
+
+    let stream_flags = input[pos];
+    pos += 1;
+    if (stream_flags & !3) != 0 {
+        return Err(format!("Неизвестный флаг потока: {}", stream_flags));
+    }
+
+    let (precomp_meta, after_precomp_len): (Option<&[u8]>, usize) = if (stream_flags & 2) != 0 {
+        let meta_len = read_varint(input, &mut pos)?;
+        if pos + meta_len > input.len() {
+            return Err("Повреждённый заголовок Precomp".into());
+        }
+        let meta = &input[pos..pos + meta_len];
+        pos += meta_len;
+        let exp_len = read_varint(input, &mut pos)?;
+        (Some(meta), exp_len)
+    } else {
+        (None, orig_len)
+    };
+
+    let (lrm_meta, target_len): (Option<&[u8]>, usize) = if (stream_flags & 1) != 0 {
+        let meta_len = read_varint(input, &mut pos)?;
+        if pos + meta_len > input.len() {
+            return Err("Повреждённый заголовок LRM".into());
+        }
+        let meta = &input[pos..pos + meta_len];
+        pos += meta_len;
+        let lits_len = read_varint(input, &mut pos)?;
+        (Some(meta), lits_len)
+    } else {
+        (None, after_precomp_len)
+    };
+
+    // Сканируем заголовки всех блоков за O(num_blocks) для многопоточной распаковки
+    let mut block_slices: Vec<(usize, &[u8])> = Vec::new();
+    let mut expected_total = 0usize;
+    while expected_total < target_len {
+        if pos + 9 > input.len() {
+            return Err("Повреждённый заголовок блока при сканировании".into());
+        }
+        let bn = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
+        let comp_len = u32::from_le_bytes(input[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let total_blk_bytes = 9 + comp_len;
+        if pos + total_blk_bytes > input.len() {
+            return Err("Неожиданный конец сжатого блока".into());
+        }
+        block_slices.push((bn, &input[pos..pos + total_blk_bytes]));
+        pos += total_blk_bytes;
+        expected_total += bn;
+    }
+    if expected_total != target_len {
+        return Err("Суммарный размер блоков не совпадает с заголовком".into());
+    }
+
+    let total_blocks = block_slices.len();
+    let mut out = Vec::with_capacity(target_len);
+
+    if total_blocks == 0 {
+        on_progress(0, 0, 0, 0);
+    } else if total_blocks == 1 {
+        let mut p = 0usize;
+        let blk = decompress_block(block_slices[0].1, &mut p)?;
+        out.extend_from_slice(&blk);
+        on_progress(1, 1, out.len(), target_len);
+    } else {
+        let done_blocks = AtomicUsize::new(0);
+        let done_bytes = AtomicUsize::new(0);
+        let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let on_progress_ref = &on_progress;
+        let done_blocks_ref = &done_blocks;
+        let done_bytes_ref = &done_bytes;
+
+        for batch in block_slices.chunks(max_threads) {
+            let batch_res: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|&(bn, slice)| {
+                        s.spawn(move || {
+                            let mut p = 0usize;
+                            let res = decompress_block(slice, &mut p);
+                            if res.is_ok() {
+                                let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                let dbytes = done_bytes_ref.fetch_add(bn, Ordering::Relaxed) + bn;
+                                on_progress_ref(db, total_blocks, dbytes, target_len);
+                            }
+                            res
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for res in batch_res {
+                let blk = res?;
+                out.extend_from_slice(&blk);
+            }
+        }
+    }
+
+    if out.len() != target_len {
+        return Err("Размер распакованных данных не совпадает с заголовком".into());
+    }
+
+    let mut restored = if let Some(meta) = lrm_meta {
+        lrm_decode(&out, meta, after_precomp_len)?
+    } else {
+        out
+    };
+
+    if let Some(pmeta) = precomp_meta {
+        restored = precomp_decode(&restored, pmeta, orig_len)?;
+    }
+
+    Ok(restored)
+}

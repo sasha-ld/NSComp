@@ -325,13 +325,6 @@ where
                 | "flac" | "zip" | "7z" | "rar" | "gz" | "xz" | "zst" | "nsc" | "pdf"
         )
     };
-    fn ext_group(ext: &str) -> &str {
-        match ext {
-            "rlib" | "lib" | "o" | "obj" => "_1_coff",
-            "rmeta" => "_2_rmeta",
-            _ => ext,
-        }
-    }
     fn strip_cargo_hash(stem: &str) -> &str {
         if let Some(pos) = stem.rfind('-') {
             let suf = &stem[pos + 1..];
@@ -341,45 +334,55 @@ where
         }
         stem
     }
+    fn file_group_and_base(rel_path: &str) -> (String, String, String) {
+        let p = Path::new(rel_path);
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_cgu_obj = (ext == "o" || ext == "obj")
+            && (stem.ends_with(".rcgu")
+                || (stem.len() >= 16
+                    && stem.len() <= 32
+                    && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())));
+        let grp = if is_cgu_obj {
+            "_1_coff_cgu".to_string()
+        } else {
+            match ext.as_str() {
+                "rlib" | "lib" | "o" | "obj" => "_1_coff".to_string(),
+                "rmeta" => "_2_rmeta".to_string(),
+                _ => ext.clone(),
+            }
+        };
+        let base = if is_cgu_obj {
+            String::new()
+        } else {
+            let mut b = strip_cargo_hash(&stem);
+            if matches!(grp.as_str(), "_1_coff" | "_2_rmeta" | "pdb" | "dll" | "so" | "dylib") {
+                b = b.strip_prefix("lib").unwrap_or(b);
+            }
+            b.replace('-', "_")
+        };
+        (ext, grp, base)
+    }
     collected.sort_by(|a, b| {
         b.2.cmp(&a.2).then_with(|| {
-            let pa = Path::new(&a.0);
-            let pb = Path::new(&b.0);
-            let ext_a = pa
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let ext_b = pb
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let grp_a = ext_group(&ext_a);
-            let grp_b = ext_group(&ext_b);
-            let stem_a = pa
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let stem_b = pb
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let mut base_a = strip_cargo_hash(&stem_a);
-            let mut base_b = strip_cargo_hash(&stem_b);
-            if grp_a == "_1_coff" {
-                base_a = base_a.strip_prefix("lib").unwrap_or(base_a);
-            }
-            if grp_b == "_1_coff" {
-                base_b = base_b.strip_prefix("lib").unwrap_or(base_b);
-            }
+            let (ext_a, grp_a, base_a) = file_group_and_base(&a.0);
+            let (ext_b, grp_b, base_b) = file_group_and_base(&b.0);
+            let parent_a = Path::new(&a.0).parent().and_then(|s| s.to_str()).unwrap_or("");
+            let parent_b = Path::new(&b.0).parent().and_then(|s| s.to_str()).unwrap_or("");
             is_incompressible_ext(&ext_a)
                 .cmp(&is_incompressible_ext(&ext_b))
-                .then_with(|| grp_a.cmp(grp_b))
-                .then_with(|| base_a.cmp(base_b))
-                .then_with(|| stem_a.cmp(&stem_b))
+                .then_with(|| grp_a.cmp(&grp_b))
+                .then_with(|| base_a.cmp(&base_b))
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| parent_a.cmp(parent_b))
                 .then_with(|| ext_a.cmp(&ext_b))
                 .then_with(|| a.0.cmp(&b.0))
         })
@@ -417,18 +420,20 @@ where
     writer.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?; // placeholder toc_offset
     writer.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?; // placeholder chunk_count
 
-    // На 64-битных ОС держим крупный solid-чанк 1.5 ГиБ независимо от block_size,
-    // чтобы LRM ловил дальние клоны (напр. 614 МБ + 614 МБ app_lib.lib) в пределах одного чанка!
-    let solid_chunk_target: usize = if usize::BITS >= 64 {
-        1536 * 1024 * 1024
+    // На 64-битных ОС держим крупный solid-чанк 1.5 ГиБ (мягкий порог) / 2.25 ГиБ (жёсткий потолок),
+    // выравнивая границы чанков по группам файлов, чтобы не разрывать парные клоны между чанками!
+    let (solid_soft_target, solid_hard_target): (usize, usize) = if usize::BITS >= 64 {
+        (1536 * 1024 * 1024, 2304 * 1024 * 1024)
     } else {
-        256 * 1024 * 1024
+        (256 * 1024 * 1024, 384 * 1024 * 1024)
     };
-    let mut solid_buf: Vec<u8> = Vec::with_capacity(solid_chunk_target.min(total_bytes_usize.max(4096)));
+    let mut solid_buf: Vec<u8> = Vec::with_capacity(solid_soft_target.min(total_bytes_usize.max(4096)));
     let mut read_buf = vec![0u8; STREAM_BUF_SIZE];
     let mut chunk_count = 0u32;
     let mut processed_bytes = 0usize;
     let mut total_stats = BlockStats::default();
+    let mut prev_gkey: Option<(String, String)> = None;
+    let mut prev_file_len = 0u64;
 
     // Конвейерная запись: фоновый поток пишет готовый чанк на диск, пока основной читает и сжимает следующий!
     let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
@@ -481,7 +486,7 @@ where
         Ok(())
     };
 
-    for (rel_path, full_path, is_dir, mtime, _) in collected {
+    for (rel_path, full_path, is_dir, mtime, est_len) in collected {
         if is_dir {
             dirs_count += 1;
             entries.push(ArchiveEntry {
@@ -493,6 +498,25 @@ where
                 crc32: 0,
             });
         } else {
+            let (_, grp, base) = file_group_and_base(&rel_path);
+            let gkey = (grp, base);
+            let est_usize = est_len.min(usize::MAX as u64) as usize;
+            let group_changed = prev_gkey.as_ref().map(|p| p != &gkey).unwrap_or(false);
+            if !solid_buf.is_empty()
+                && ((solid_buf.len() >= solid_soft_target && group_changed && est_len != prev_file_len)
+                    || solid_buf.len().saturating_add(est_usize) > solid_hard_target)
+            {
+                flush_chunk(
+                    &mut solid_buf,
+                    &write_tx,
+                    &mut chunk_count,
+                    &mut processed_bytes,
+                    &mut total_stats,
+                )?;
+            }
+            prev_gkey = Some(gkey);
+            prev_file_len = est_len;
+
             let f = File::open(&full_path)
                 .map_err(|e| format!("Не удалось открыть {}: {}", full_path.display(), e))?;
             let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
@@ -512,11 +536,11 @@ where
 
                 let mut off = 0usize;
                 while off < n {
-                    let space = solid_chunk_target - solid_buf.len();
+                    let space = solid_hard_target.saturating_sub(solid_buf.len()).max(1);
                     let take = space.min(n - off);
                     solid_buf.extend_from_slice(&slice[off..off + take]);
                     off += take;
-                    if solid_buf.len() >= solid_chunk_target {
+                    if solid_buf.len() >= solid_hard_target {
                         flush_chunk(
                             &mut solid_buf,
                             &write_tx,

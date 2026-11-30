@@ -4808,6 +4808,9 @@ fn lz_match_len(data: &[u8], a: usize, b: usize, max_len: usize) -> usize {
     k
 }
 
+const LZ_PREV_WIN: usize = 32 * 1024 * 1024;
+const LZ_PREV_MASK: usize = LZ_PREV_WIN - 1;
+
 #[inline]
 fn lz_find_matches(
     data: &[u8],
@@ -4852,10 +4855,10 @@ fn lz_find_matches(
         let b3 = data[pos + 3];
         while cur != u32::MAX && steps < chain_limit {
             let p = cur as usize;
-            cur = prev[p];
-            if p >= pos {
-                continue;
+            if p >= pos || pos - p >= LZ_PREV_WIN {
+                break;
             }
+            cur = prev[p & LZ_PREV_MASK];
             let dist = pos - p;
             if data[p] == b0 && data[p + 1] == b1 && data[p + 2] == b2 && data[p + 3] == b3 {
                 if best_len < 4 || data[p + best_len - 1] == data[pos + best_len - 1] {
@@ -4921,7 +4924,7 @@ fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
     let pos_mask = 3usize;
     let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
     let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
-    let mut prev = vec![u32::MAX; n];
+    let mut prev = vec![u32::MAX; n.min(LZ_PREV_WIN)];
     let mut model = LzDpModel::new(pos_states, false);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut reps = [1usize; 4];
@@ -4935,7 +4938,7 @@ fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
         }
         if p + 4 <= n {
             let h4 = lz_hash4(data, p);
-            prev[p] = head4[h4];
+            prev[p & LZ_PREV_MASK] = head4[h4];
             head4[h4] = p as u32;
         }
     };
@@ -4990,7 +4993,10 @@ fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
             let b3 = data[pos + 3];
             while cur != u32::MAX && steps < chain_limit {
                 let p = cur as usize;
-                cur = prev[p];
+                if p >= pos || pos - p >= LZ_PREV_WIN {
+                    break;
+                }
+                cur = prev[p & LZ_PREV_MASK];
                 let dist = pos - p;
                 if data[p] == b0 && data[p + 1] == b1 && data[p + 2] == b2 && data[p + 3] == b3 {
                     if best_len < 4 || data[p + best_len - 1] == data[pos + best_len - 1] {
@@ -5149,7 +5155,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
     } else {
         Vec::new()
     };
-    let mut prev = vec![u32::MAX; n];
+    let mut prev = vec![u32::MAX; n.min(LZ_PREV_WIN)];
 
     lz_flags |= 4; // v0.28.0: Q20 LogMix2 + 17-pt SSE
     let mut model = LzDpModel::new(pos_states, true);
@@ -5170,7 +5176,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
         }
         if p + 4 <= n {
             let h4 = lz_hash4(data, p);
-            prev[p] = head4[h4];
+            prev[p & LZ_PREV_MASK] = head4[h4];
             head4[h4] = p as u32;
         }
         if !head8.is_empty() && p + 8 <= n {
@@ -7098,14 +7104,14 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
 }
 
 // --- Межблочный дедупликатор длинных повторов (Long-Range Matcher, как zstd --long) ---
-// Находит точные повторы >= 128 байт по ВСЕМУ файлу независимо от размера блока и фазы (якорь b & 0x3F == 0, SWAR 8 байт/такт)
+// Находит точные повторы >= 128 байт по ВСЕМУ файлу независимо от размера блока и фазы (якорь b & 0x1F == 0, SWAR 8 байт/такт, 4-way FIFO)
 fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let n = data.len();
     if n < 262_144 || n >= (u32::MAX as usize) {
         return None;
     }
 
-    let mut table = vec![u32::MAX; 1 << 23]; // 8M записей (32 МБ RAM) — меньше коллизий на 1 GiB solid-чанках!
+    let mut table = vec![[u32::MAX; 4]; 1 << 21]; // 2M × 4-way FIFO (ровно 32 МБ RAM) — в 4× меньше коллизий на 1.5–2.25 GiB solid-чанках!
     let mut literals: Vec<u8> = Vec::new(); // Ленивая аллокация: 0 МБ на несжимаемых чанках!
     let mut matches: Vec<(usize, usize, usize)> = Vec::new(); // (lit_len, dist, mlen)
     let mut lit_start = 0usize;
@@ -7113,9 +7119,9 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let limit = n - 8;
 
     while i <= limit {
-        // SWAR-пропуск 8 байт за итерацию, если ни у одного байта не выполняется (b & 0x3F) == 0
+        // SWAR-пропуск 8 байт за итерацию, если ни у одного байта не выполняется (b & 0x1F) == 0
         let w = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
-        let m = w & 0x3F3F_3F3F_3F3F_3F3F;
+        let m = w & 0x1F1F_1F1F_1F1F_1F1F;
         let z = m.wrapping_sub(0x0101_0101_0101_0101) & !m & 0x8080_8080_8080_8080;
         if z == 0 {
             i += 8;
@@ -7127,12 +7133,24 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         }
 
         let v = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
-        let h = (v.wrapping_mul(0x9E37_79B1_85EB_CA87) >> 41) as usize;
-        let prev = table[h];
-        table[h] = i as u32;
+        let h = (v.wrapping_mul(0x9E37_79B1_85EB_CA87) >> 43) as usize;
+        let slots = table[h];
+        {
+            let bkt = &mut table[h];
+            bkt[3] = bkt[2];
+            bkt[2] = bkt[1];
+            bkt[1] = bkt[0];
+            bkt[0] = i as u32;
+        }
 
-        if prev != u32::MAX {
-            let p = prev as usize;
+        let mut best_mlen = 0usize;
+        let mut best_m_start = 0usize;
+        let mut best_p_start = 0usize;
+        for &sp in &slots {
+            if sp == u32::MAX {
+                break;
+            }
+            let p = sp as usize;
             if p < i && data[p..p + 8] == data[i..i + 8] {
                 // Расширяем назад (не залезая за lit_start и за 0)
                 let mut m_start = i;
@@ -7149,23 +7167,28 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
                     p_end += 1;
                 }
                 let raw_mlen = m_end - m_start;
-                // Сохраняем 16-байтную фазу выравнивания (pos % 16) для GPU/SIMD/структур,
-                // строго гарантируя m_end > i (чтобы курсор i никогда не откатывался назад!)
-                let mlen = raw_mlen & !15;
-                if mlen >= LRM_MIN_MATCH && m_start + mlen > i {
-                    m_end = m_start + mlen;
-                    let lit_len = m_start - lit_start;
-                    let dist = m_start - p_start;
-                    if literals.capacity() == 0 {
-                        literals.reserve(n);
-                    }
-                    literals.extend_from_slice(&data[lit_start..m_start]);
-                    matches.push((lit_len, dist, mlen));
-                    lit_start = m_end;
-                    i = m_end;
-                    continue;
+                // Сохраняем 4-байтную фазу выравнивания (pos & 3) для LZ-DualProb,
+                // не теряя до 12 байт в хвосте каждого матча, и строго гарантируя m_start + mlen > i
+                let mlen = raw_mlen & !3;
+                if mlen >= LRM_MIN_MATCH && m_start + mlen > i && mlen > best_mlen {
+                    best_mlen = mlen;
+                    best_m_start = m_start;
+                    best_p_start = p_start;
                 }
             }
+        }
+        if best_mlen >= LRM_MIN_MATCH {
+            let m_end = best_m_start + best_mlen;
+            let lit_len = best_m_start - lit_start;
+            let dist = best_m_start - best_p_start;
+            if literals.capacity() == 0 {
+                literals.reserve(n);
+            }
+            literals.extend_from_slice(&data[lit_start..best_m_start]);
+            matches.push((lit_len, dist, best_mlen));
+            lit_start = m_end;
+            i = m_end;
+            continue;
         }
         i += 1;
     }

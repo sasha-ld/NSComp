@@ -573,6 +573,7 @@ fn e8e9_should_apply(data: &[u8]) -> bool {
         return false;
     }
     let mut real_hits = 0usize;
+    let mut neg_hits = 0usize;
     let mut zero_hits = 0usize;
     let mut i = 0usize;
     while i + 5 <= n {
@@ -584,8 +585,11 @@ fn e8e9_should_apply(data: &[u8]) -> bool {
                 zero_hits += 1;
             } else {
                 let hi = data[i + 4];
-                if hi == 0x00 || hi == 0xFF {
+                if hi == 0x00 {
                     real_hits += 1;
+                } else if hi == 0xFF {
+                    real_hits += 1;
+                    neg_hits += 1;
                 }
             }
             i += 5;
@@ -593,7 +597,12 @@ fn e8e9_should_apply(data: &[u8]) -> bool {
             i += 1;
         }
     }
-    real_hits >= 64 && real_hits * 2000 >= n && zero_hits.saturating_mul(3) < real_hits
+    // В реальном x86/x64 коде переходы назад (hi == 0xFF) составляют ~25-50% вызовов;
+    // в таблицах положительных 32-битных индексов (.rmeta, .pdb) hi == 0xFF < 1%.
+    real_hits >= 64
+        && real_hits * 2000 >= n
+        && zero_hits.saturating_mul(3) < real_hits
+        && neg_hits.saturating_mul(12) >= real_hits
 }
 
 fn e8e9_encode(buf: &mut [u8]) {
@@ -5135,7 +5144,11 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
     let pt = LzPriceTable::new();
     let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
     let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
-    let mut head8 = if ultra { vec![[u32::MAX; 4]; LZ_HASH8_SIZE] } else { Vec::new() };
+    let mut head8 = if ultra || n >= 1024 * 1024 {
+        vec![[u32::MAX; 4]; LZ_HASH8_SIZE]
+    } else {
+        Vec::new()
+    };
     let mut prev = vec![u32::MAX; n];
 
     lz_flags |= 4; // v0.28.0: Q20 LogMix2 + 17-pt SSE
@@ -9175,8 +9188,27 @@ where
         None
     };
 
-    let stream_flags = (if lrm_res.is_some() { 1u8 } else { 0u8 })
-        | (if precomp_meta.is_some() { 2u8 } else { 0u8 });
+    let (lrm_meta_comp, lrm_meta_raw_len, lrm_lits): (Option<Vec<u8>>, usize, Option<Vec<u8>>) = match lrm_res {
+        Some((lits, meta)) => {
+            let raw_len = meta.len();
+            if raw_len >= 1024 {
+                let comp = encode_lz_dp_payload_fast(&meta);
+                if comp.len() + 16 < raw_len {
+                    (Some(comp), raw_len, Some(lits))
+                } else {
+                    (Some(meta), 0, Some(lits))
+                }
+            } else {
+                (Some(meta), 0, Some(lits))
+            }
+        }
+        None => (None, 0, None),
+    };
+    let lrm_meta_is_compressed = lrm_meta_raw_len > 0;
+
+    let stream_flags = (if lrm_lits.is_some() { 1u8 } else { 0u8 })
+        | (if precomp_meta.is_some() { 2u8 } else { 0u8 })
+        | (if lrm_meta_is_compressed { 4u8 } else { 0u8 });
     out.push(stream_flags);
 
     if let Some(ref pmeta) = precomp_meta {
@@ -9185,14 +9217,17 @@ where
         write_varint(&mut out, after_precomp.len());
     }
 
-    let (work_slice, lrm_owned): (&[u8], Option<Vec<u8>>) = match lrm_res {
-        Some((lits, meta)) => {
-            write_varint(&mut out, meta.len());
-            out.extend_from_slice(&meta);
+    let (work_slice, lrm_owned): (&[u8], Option<Vec<u8>>) = match (lrm_lits, lrm_meta_comp) {
+        (Some(lits), Some(meta_bytes)) => {
+            write_varint(&mut out, meta_bytes.len());
+            if lrm_meta_is_compressed {
+                write_varint(&mut out, lrm_meta_raw_len);
+            }
+            out.extend_from_slice(&meta_bytes);
             write_varint(&mut out, lits.len());
             (&[], Some(lits))
         }
-        None => (after_precomp, None),
+        _ => (after_precomp, None),
     };
     let work_input: &[u8] = match &lrm_owned {
         Some(v) => v.as_slice(),
@@ -9202,9 +9237,13 @@ where
     let is_pdf_stream = input.len() >= 8
         && input[..input.len().min(1024)].windows(5).any(|w| w == b"%PDF-");
 
+    let precomp_significant =
+        precomp_meta.is_some() && after_precomp.len() > input.len().saturating_add(input.len() / 16);
+
     let chunks: Vec<(usize, &[u8])> = if mode != CompressMode::Lzp && mode != CompressMode::Fast && !is_pdf_stream {
-        // Без Precomp поднимаем min_block до 8 МБ, чтобы мелкие .strtab внутри .rlib/.pdb не дробили словарь LZ-DualProb
-        let ca_min_block = if precomp_meta.is_some() {
+        // Снижаем min_block до 256 КБ только если Precomp реально раскрыл >= 6.25% потока;
+        // иначе держим 8 МБ, чтобы случайный мелкий zlib в 1.5-ГиБ чанке не крошил словарь LZ-DualProb.
+        let ca_min_block = if precomp_significant {
             256 * 1024
         } else {
             8 * 1024 * 1024
@@ -9346,7 +9385,7 @@ where
 
     let stream_flags = input[pos];
     pos += 1;
-    if (stream_flags & !3) != 0 {
+    if (stream_flags & !7) != 0 || ((stream_flags & 4) != 0 && (stream_flags & 1) == 0) {
         return Err(format!("Неизвестный флаг потока: {}", stream_flags));
     }
 
@@ -9363,15 +9402,28 @@ where
         (None, orig_len)
     };
 
-    let (lrm_meta, target_len): (Option<&[u8]>, usize) = if (stream_flags & 1) != 0 {
+    let (lrm_meta, target_len): (Option<std::borrow::Cow<'_, [u8]>>, usize) = if (stream_flags & 1) != 0 {
         let meta_len = read_varint(input, &mut pos)?;
-        if pos + meta_len > input.len() {
-            return Err("Повреждённый заголовок LRM".into());
+        if (stream_flags & 4) != 0 {
+            let raw_meta_len = read_varint(input, &mut pos)?;
+            if pos + meta_len > input.len() || raw_meta_len > after_precomp_len.saturating_add(64 * 1024) {
+                return Err("Повреждённый заголовок сжатого LRM".into());
+            }
+            let comp_meta = &input[pos..pos + meta_len];
+            pos += meta_len;
+            let mut mp = 0usize;
+            let dec_meta = decompress_block_lz_dp(comp_meta, &mut mp, raw_meta_len)?;
+            let lits_len = read_varint(input, &mut pos)?;
+            (Some(std::borrow::Cow::Owned(dec_meta)), lits_len)
+        } else {
+            if pos + meta_len > input.len() {
+                return Err("Повреждённый заголовок LRM".into());
+            }
+            let meta = &input[pos..pos + meta_len];
+            pos += meta_len;
+            let lits_len = read_varint(input, &mut pos)?;
+            (Some(std::borrow::Cow::Borrowed(meta)), lits_len)
         }
-        let meta = &input[pos..pos + meta_len];
-        pos += meta_len;
-        let lits_len = read_varint(input, &mut pos)?;
-        (Some(meta), lits_len)
     } else {
         (None, after_precomp_len)
     };
@@ -9452,8 +9504,8 @@ where
         return Err("Размер распакованных данных не совпадает с заголовком".into());
     }
 
-    let mut restored = if let Some(meta) = lrm_meta {
-        lrm_decode(&out, meta, after_precomp_len)?
+    let mut restored = if let Some(ref meta) = lrm_meta {
+        lrm_decode(&out, meta.as_ref(), after_precomp_len)?
     } else {
         out
     };
@@ -9599,5 +9651,52 @@ mod bwt_ns_v3_tests {
         }
         let ga_enc = png_pixels_encode(&ga_raw, w, h, 4).unwrap();
         assert_eq!(png_pixels_decode(&ga_enc, w, h, 4).unwrap(), ga_raw);
+    }
+
+    #[test]
+    fn test_rmeta_filter_and_lrm_meta_compression() {
+        // 1. Положительные 32-битные индексы (как в .rmeta) не должны триггерить x64_filter_pass
+        let mut fake_rmeta = vec![0x11u8; 64 * 1024];
+        for i in 0..200usize {
+            let off = i * 200;
+            fake_rmeta[off] = 0xE8;
+            fake_rmeta[off + 1..off + 5].copy_from_slice(&((i as u32 + 1) * 17).to_le_bytes());
+        }
+        assert!(!e8e9_should_apply(&fake_rmeta), "positive-only table must not trigger e8e9");
+
+        // Реальный x64-поток (~30% переходов назад hi == 0xFF) должен срабатывать
+        let mut fake_x64 = fake_rmeta.clone();
+        for i in 0..60usize {
+            let off = i * 200;
+            let neg = -((i as i32 + 1) * 32);
+            fake_x64[off + 1..off + 5].copy_from_slice(&neg.to_le_bytes());
+        }
+        assert!(e8e9_should_apply(&fake_x64), "real x64 stream with backward calls must trigger e8e9");
+
+        // 2. Сжатие lrm_meta (stream_flags & 4) на многоблочном потоке с длинными повторами + защита от битого флага
+        let mut lrm_src = Vec::with_capacity(600 * 1024);
+        let mut seed = 0x1234_5678u32;
+        let mut unit = Vec::with_capacity(200);
+        for _ in 0..200 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            unit.push((seed >> 24) as u8);
+        }
+        for i in 0..1600usize {
+            lrm_src.extend_from_slice(&unit);
+            // Разделяем уникальной вставкой, чтобы LRM породил много записей (> 1 КБ метаданных)
+            lrm_src.extend_from_slice(&(i as u32).to_le_bytes());
+            for j in 0..24u8 {
+                lrm_src.push(((i as u8).wrapping_mul(31)).wrapping_add(j));
+            }
+        }
+        let (comp, _) = compress_bytes_with_progress(&lrm_src, CompressMode::Auto, 64 * 1024, |_, _, _, _| {});
+        assert_ne!(comp[12] & 1, 0, "expected LRM active");
+        assert_ne!(comp[12] & 4, 0, "expected compressed lrm_meta flag (bit 2)");
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, lrm_src);
+
+        let mut bad_flag = comp.clone();
+        bad_flag[12] = 4; // бит сжатия LRM без самого флага LRM (bit 0)
+        assert!(decompress_bytes_with_progress(&bad_flag, |_, _, _, _| {}).is_err());
     }
 }

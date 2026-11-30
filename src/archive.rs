@@ -327,7 +327,8 @@ where
     };
     fn ext_group(ext: &str) -> &str {
         match ext {
-            "rlib" | "rmeta" | "o" | "obj" | "lib" => "_obj_lib",
+            "rlib" | "lib" | "o" | "obj" => "_1_coff",
+            "rmeta" => "_2_rmeta",
             _ => ext,
         }
     }
@@ -354,6 +355,8 @@ where
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let grp_a = ext_group(&ext_a);
+            let grp_b = ext_group(&ext_b);
             let stem_a = pa
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -364,11 +367,17 @@ where
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let base_a = strip_cargo_hash(&stem_a);
-            let base_b = strip_cargo_hash(&stem_b);
+            let mut base_a = strip_cargo_hash(&stem_a);
+            let mut base_b = strip_cargo_hash(&stem_b);
+            if grp_a == "_1_coff" {
+                base_a = base_a.strip_prefix("lib").unwrap_or(base_a);
+            }
+            if grp_b == "_1_coff" {
+                base_b = base_b.strip_prefix("lib").unwrap_or(base_b);
+            }
             is_incompressible_ext(&ext_a)
                 .cmp(&is_incompressible_ext(&ext_b))
-                .then_with(|| ext_group(&ext_a).cmp(ext_group(&ext_b)))
+                .then_with(|| grp_a.cmp(grp_b))
                 .then_with(|| base_a.cmp(base_b))
                 .then_with(|| stem_a.cmp(&stem_b))
                 .then_with(|| ext_a.cmp(&ext_b))
@@ -408,7 +417,13 @@ where
     writer.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?; // placeholder toc_offset
     writer.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?; // placeholder chunk_count
 
-    let solid_chunk_target: usize = (block_size.saturating_mul(32)).clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
+    // На 64-битных ОС держим крупный solid-чанк 1.5 ГиБ независимо от block_size,
+    // чтобы LRM ловил дальние клоны (напр. 614 МБ + 614 МБ app_lib.lib) в пределах одного чанка!
+    let solid_chunk_target: usize = if usize::BITS >= 64 {
+        1536 * 1024 * 1024
+    } else {
+        256 * 1024 * 1024
+    };
     let mut solid_buf: Vec<u8> = Vec::with_capacity(solid_chunk_target.min(total_bytes_usize.max(4096)));
     let mut read_buf = vec![0u8; STREAM_BUF_SIZE];
     let mut chunk_count = 0u32;

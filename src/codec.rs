@@ -9203,7 +9203,13 @@ where
         && input[..input.len().min(1024)].windows(5).any(|w| w == b"%PDF-");
 
     let chunks: Vec<(usize, &[u8])> = if mode != CompressMode::Lzp && mode != CompressMode::Fast && !is_pdf_stream {
-        content_aware_chunks(work_input, eff_block_size, 256 * 1024)
+        // Без Precomp поднимаем min_block до 8 МБ, чтобы мелкие .strtab внутри .rlib/.pdb не дробили словарь LZ-DualProb
+        let ca_min_block = if precomp_meta.is_some() {
+            256 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        content_aware_chunks(work_input, eff_block_size, ca_min_block)
     } else {
         work_input
             .chunks(eff_block_size)

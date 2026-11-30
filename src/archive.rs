@@ -269,11 +269,14 @@ where
                     base_name
                 ));
             }
+            let inp_key = canonical_compare_key(inp);
+            let inp_prefix = format!("{}/", inp_key.trim_end_matches('/'));
+            let out_inside_inp = out_key.starts_with(&inp_prefix);
             let meta = fs::metadata(inp).map_err(|e| format!("Ошибка метаданных: {}", e))?;
             collected.push((base_name.clone(), inp.clone(), true, file_mtime(&meta), 0));
             for entry in WalkDir::new(inp).min_depth(1) {
                 let entry = entry.map_err(|e| format!("Ошибка обхода папки: {}", e))?;
-                if canonical_compare_key(entry.path()) == out_key {
+                if out_inside_inp && canonical_compare_key(entry.path()) == out_key {
                     return Err(format!(
                         "Выходной архив совпадает с исходным файлом внутри папки: {}",
                         output_path.display()
@@ -312,7 +315,9 @@ where
         }
     }
 
-    // Сначала директории, потом сжимаемые файлы (отсортированы по расширению без учёта регистра), а медиа/архивы — в конец!
+    // Сначала директории, потом сжимаемые файлы (сгруппированы по расширению + имени файла, чтобы дубликаты
+    // вроде package.json / index.d.ts и пары libfoo.rlib + libfoo.rmeta ложились рядом в одном чанке!),
+    // а медиа/архивы — в конец!
     let is_incompressible_ext = |ext: &str| -> bool {
         matches!(
             ext,
@@ -320,20 +325,40 @@ where
                 | "flac" | "zip" | "7z" | "rar" | "gz" | "xz" | "zst" | "nsc" | "pdf"
         )
     };
+    fn ext_group(ext: &str) -> &str {
+        match ext {
+            "rlib" | "rmeta" | "o" | "lib" => "_obj_lib",
+            _ => ext,
+        }
+    }
     collected.sort_by(|a, b| {
         b.2.cmp(&a.2).then_with(|| {
-            let ext_a = Path::new(&a.0)
+            let pa = Path::new(&a.0);
+            let pb = Path::new(&b.0);
+            let ext_a = pa
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let ext_b = Path::new(&b.0)
+            let ext_b = pb
                 .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let stem_a = pa
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let stem_b = pb
+                .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
             is_incompressible_ext(&ext_a)
                 .cmp(&is_incompressible_ext(&ext_b))
+                .then_with(|| ext_group(&ext_a).cmp(ext_group(&ext_b)))
+                .then_with(|| stem_a.cmp(&stem_b))
                 .then_with(|| ext_a.cmp(&ext_b))
                 .then_with(|| a.0.cmp(&b.0))
         })

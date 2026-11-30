@@ -38,6 +38,7 @@ Source: "..\target\release\nscomp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\shell-ext\target\release\nscomp_shell.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NSCompShell.msix"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NSCompShell.cer"; DestDir: "{app}"; Flags: ignoreversion
+Source: "msix\Assets\*.png"; DestDir: "{app}\Assets"; Flags: ignoreversion
 Source: "register_win11_menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "unregister_win11_menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\manual.html"; DestDir: "{app}\docs"; Flags: ignoreversion

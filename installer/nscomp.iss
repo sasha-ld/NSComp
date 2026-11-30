@@ -30,10 +30,16 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "assocnsc"; Description: "Ассоциировать файлы .nsc с NSComp (открытие двойным кликом)"; GroupDescription: "Интеграция с Windows"
 Name: "contextmenu"; Description: "Добавить «Сжать в NSComp (.nsc)» в контекстное меню Проводника"; GroupDescription: "Интеграция с Windows"
+Name: "win11menu"; Description: "Добавить подменю NSComp в главное контекстное меню Windows 11"; GroupDescription: "Интеграция с Windows"
 
 [Files]
 Source: "..\gui\src-tauri\target\release\nscomp-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\nscomp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\shell-ext\target\release\nscomp_shell.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "NSCompShell.msix"; DestDir: "{app}"; Flags: ignoreversion
+Source: "NSCompShell.cer"; DestDir: "{app}"; Flags: ignoreversion
+Source: "register_win11_menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "unregister_win11_menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\manual.html"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\visualizer.html"; DestDir: "{app}\docs"; Flags: ignoreversion
 
@@ -90,4 +96,8 @@ Root: HKA; Subkey: "Software\Classes\Directory\shell\NSCompPack\shell\02_add"; V
 Root: HKA; Subkey: "Software\Classes\Directory\shell\NSCompPack\shell\02_add\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --queue ""%1"""; Tasks: contextmenu
 
 [Run]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_win11_menu.ps1"" -AppDir ""{app}"""; StatusMsg: "Регистрация контекстного меню Windows 11..."; Flags: runhidden waituntilterminated; Tasks: win11menu
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unregister_win11_menu.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregNSCompWin11Menu"

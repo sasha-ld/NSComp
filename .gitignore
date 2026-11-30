@@ -1,8 +1,13 @@
 /target/
 /gui/src-tauri/target/
+/shell-ext/target/
+/installer/cert/
 /dist/
 *.exe
 *.pdb
+*.pfx
+*.msix
+*.cer
 *.nsc
 *.rar
 *.7z

@@ -3139,14 +3139,31 @@ fn encode_bwt_ns_v31_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8
 }
 
 fn encode_bwt_ns_v3_payload_impl<const Q20_SSE: bool>(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
+    let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<Q20_SSE>(bwt, num_cap, None);
+    let mut payload = Vec::with_capacity(4 + 5 + 32 + 5 + rc_bytes.len());
+    payload.extend_from_slice(&primary.to_le_bytes());
+    write_varint(&mut payload, m);
+    payload.extend_from_slice(&mask);
+    write_varint(&mut payload, rc_bytes.len());
+    payload.extend_from_slice(&rc_bytes);
+    payload
+}
+
+fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
+    bwt: &[u8],
+    num_cap: usize,
+    forced_mask: Option<&[u8; 32]>,
+) -> (usize, [u8; 32], Vec<u8>) {
     let n = bwt.len();
-    let mut mask = [0u8; 32];
+    let mut mask = forced_mask.copied().unwrap_or([0u8; 32]);
     let mut run_chars = Vec::with_capacity(n / 2 + 1);
     let mut run_extra = Vec::with_capacity(n / 2 + 1);
     let mut idx = 0usize;
     while idx < n {
         let ch = bwt[idx];
-        mask[(ch >> 3) as usize] |= 1 << (ch & 7);
+        if forced_mask.is_none() {
+            mask[(ch >> 3) as usize] |= 1 << (ch & 7);
+        }
         let start = idx;
         idx += 1;
         while idx < n && bwt[idx] == ch {
@@ -3501,13 +3518,184 @@ fn encode_bwt_ns_v3_payload_impl<const Q20_SSE: bool>(bwt: &[u8], primary: u32, 
     }
 
     let rc_bytes = rc.finish();
-    let mut payload = Vec::with_capacity(4 + 5 + 32 + 5 + rc_bytes.len());
+    (m, mask, rc_bytes)
+}
+
+// --- BWT-NS v3.1 Multi-Ray (mode = 8, v0.29.0): 2 или 4 параллельных луча с одной общей маской ---
+fn find_run_aligned_cut(bwt: &[u8], target: usize, lo: usize, hi: usize) -> Option<usize> {
+    let n = bwt.len();
+    let lo = lo.max(1);
+    let hi = hi.min(n.saturating_sub(1));
+    if lo > hi {
+        return None;
+    }
+    let t = target.clamp(lo, hi);
+    if bwt[t] != bwt[t - 1] {
+        return Some(t);
+    }
+    for d in 1..=4096usize {
+        if t + d <= hi && bwt[t + d] != bwt[t + d - 1] {
+            return Some(t + d);
+        }
+        if t >= lo + d && bwt[t - d] != bwt[t - d - 1] {
+            return Some(t - d);
+        }
+    }
+    None
+}
+
+fn encode_bwt_ns_v31_multiray_payload(
+    bwt: &[u8],
+    primary: u32,
+    num_cap: usize,
+    num_rays: usize,
+) -> Option<Vec<u8>> {
+    let n = bwt.len();
+    if (num_rays != 2 && num_rays != 4) || n < num_rays * 65_536 {
+        return None;
+    }
+    let mut bounds = Vec::with_capacity(num_rays + 1);
+    bounds.push(0usize);
+    let min_seg = 32_768usize;
+    for r in 1..num_rays {
+        let prev = *bounds.last().unwrap();
+        let target = (n * r) / num_rays;
+        let max_hi = n.saturating_sub((num_rays - r) * min_seg);
+        let cut = find_run_aligned_cut(bwt, target, prev + min_seg, max_hi)?;
+        bounds.push(cut);
+    }
+    bounds.push(n);
+
+    let mut mask = [0u8; 32];
+    for &ch in bwt {
+        mask[(ch >> 3) as usize] |= 1 << (ch & 7);
+    }
+
+    let mut ray_results: Vec<(usize, usize, Vec<u8>)> = vec![(0, 0, Vec::new()); num_rays];
+    let mask_ref = &mask;
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(num_rays);
+        for r in 0..num_rays {
+            let slice = &bwt[bounds[r]..bounds[r + 1]];
+            let rev = (r & 1) != 0;
+            handles.push(s.spawn(move || {
+                let (m, _, rc_bytes) = if rev {
+                    let rev_buf: Vec<u8> = slice.iter().rev().copied().collect();
+                    encode_bwt_ns_v3_stream_impl::<true>(&rev_buf, num_cap, Some(mask_ref))
+                } else {
+                    encode_bwt_ns_v3_stream_impl::<true>(slice, num_cap, Some(mask_ref))
+                };
+                (slice.len(), m, rc_bytes)
+            }));
+        }
+        for (r, h) in handles.into_iter().enumerate() {
+            ray_results[r] = h.join().unwrap();
+        }
+    });
+
+    let total_rc: usize = ray_results.iter().map(|x| x.2.len()).sum();
+    let mut payload = Vec::with_capacity(4 + 1 + 32 + num_rays * 15 + total_rc);
     payload.extend_from_slice(&primary.to_le_bytes());
-    write_varint(&mut payload, m);
+    payload.push(num_rays as u8);
     payload.extend_from_slice(&mask);
-    write_varint(&mut payload, rc_bytes.len());
-    payload.extend_from_slice(&rc_bytes);
-    payload
+    for (rn, rm, rc_bytes) in ray_results {
+        write_varint(&mut payload, rn);
+        write_varint(&mut payload, rm);
+        write_varint(&mut payload, rc_bytes.len());
+        payload.extend_from_slice(&rc_bytes);
+    }
+    Some(payload)
+}
+
+fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    if *pos >= data.len() {
+        return Err("Неожиданный конец заголовка BWT-NS Multi-Ray".into());
+    }
+    let flags = data[*pos];
+    *pos += 1;
+    let (esc, bwt_n) = if (flags & 2) != 0 {
+        if *pos >= data.len() {
+            return Err("Неожиданный конец escape Pre-LZP Multi-Ray".into());
+        }
+        let e = data[*pos];
+        *pos += 1;
+        let flen = read_varint(data, pos)?;
+        (e, flen)
+    } else {
+        (0u8, orig_n)
+    };
+
+    let n = bwt_n;
+    if *pos + 5 + 32 > data.len() {
+        return Err("Повреждённый заголовок BWT-NS Multi-Ray".into());
+    }
+    let primary = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    let num_rays = data[*pos] as usize;
+    *pos += 1;
+    if (num_rays != 2 && num_rays != 4)
+        || n > orig_n.saturating_mul(2).saturating_add(64)
+        || (n > 1 && (primary == 0 || (primary as usize) > n))
+    {
+        return Err("Некорректные параметры заголовка BWT-NS Multi-Ray".into());
+    }
+    let mask = &data[*pos..*pos + 32];
+    *pos += 32;
+
+    let shuf = (flags >> 3) & 7;
+    let (num_cap, clean_flags) = if shuf == 6 {
+        let cap = if (flags & 0x80) != 0 { 0usize } else { 2usize };
+        (cap, flags & 0x07)
+    } else {
+        let cap = if (flags & 0x80) != 0 { 3usize } else { 5usize };
+        (cap, flags & 0x3F)
+    };
+
+    let mut rays_meta: Vec<(usize, usize, &[u8])> = Vec::with_capacity(num_rays);
+    let mut sum_n = 0usize;
+    for _ in 0..num_rays {
+        let rn = read_varint(data, pos)?;
+        let rm = read_varint(data, pos)?;
+        let rc_len = read_varint(data, pos)?;
+        if rn == 0 || rm > rn || *pos + rc_len > data.len() {
+            return Err("Повреждённый луч BWT-NS Multi-Ray".into());
+        }
+        sum_n = sum_n.checked_add(rn).ok_or("Переполнение длины лучей Multi-Ray")?;
+        rays_meta.push((rn, rm, &data[*pos..*pos + rc_len]));
+        *pos += rc_len;
+    }
+    if sum_n != n {
+        return Err("Сумма длин лучей Multi-Ray не совпадает с длиной блока".into());
+    }
+
+    let mut decoded_rays: Vec<Result<Vec<u8>, String>> = (0..num_rays).map(|_| Ok(Vec::new())).collect();
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(num_rays);
+        for (r, &(rn, rm, rc_slice)) in rays_meta.iter().enumerate() {
+            let rev = (r & 1) != 0;
+            handles.push(s.spawn(move || {
+                let mut rc = RangeDecoder::new(rc_slice)?;
+                let mut part = decode_bwt_ns_v3_stream_impl::<true>(&mut rc, rm, mask, rn, num_cap)?;
+                if rev {
+                    part.reverse();
+                }
+                Ok(part)
+            }));
+        }
+        for (r, h) in handles.into_iter().enumerate() {
+            decoded_rays[r] = h.join().unwrap_or_else(|_| Err("Паника в потоке декодирования Multi-Ray".into()));
+        }
+    });
+
+    let mut bwt = Vec::with_capacity(n);
+    for res in decoded_rays {
+        bwt.extend_from_slice(&res?);
+    }
+    if bwt.len() != n {
+        return Err("Ошибка сборки BWT из лучей Multi-Ray".into());
+    }
+    let work = bwt_decode(&bwt, primary);
+    undo_bwt_prefilters(work, clean_flags, esc, orig_n)
 }
 
 fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
@@ -6311,31 +6499,33 @@ fn decompress_block_lzp(data: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8
 }
 
 #[inline]
-fn encode_bwt_ns_v3_wrapped(flags: u8, esc: u8, filtered_len: usize, bwt: &[u8], primary: u32) -> Vec<u8> {
-    // v0.28.0: BWT-NS v3.1 (Q20 LogMix + 17-pt SSE, mode = 7):
-    // с Pre-LZP -> num_cap=0 (flags | 0xC0 | (6<<3)), без Pre-LZP -> num_cap=2 (flags | 0x40 | (6<<3)).
-    if (flags & 0x38) == 0 {
+fn encode_bwt_ns_v3_wrapped(
+    flags: u8,
+    esc: u8,
+    filtered_len: usize,
+    bwt: &[u8],
+    primary: u32,
+    num_rays: usize,
+) -> (u8, Vec<u8>) {
+    // v0.29.0: BWT-NS v3.1 (Q20 LogMix + 17-pt SSE): mode = 7 (1-Way) или mode = 8 (Multi-Ray 2T/4T)
+    let (full_flags, num_cap) = if (flags & 0x38) == 0 {
         if (flags & 2) != 0 {
-            wrap_filtered_payload(
-                (flags & 0x07) | (6 << 3) | 0xC0,
-                esc,
-                filtered_len,
-                &encode_bwt_ns_v31_payload(bwt, primary, 0),
-            )
+            ((flags & 0x07) | (6 << 3) | 0xC0, 0usize)
         } else {
-            wrap_filtered_payload(
-                (flags & 0x07) | (6 << 3) | 0x40,
-                esc,
-                filtered_len,
-                &encode_bwt_ns_v31_payload(bwt, primary, 2),
-            )
+            ((flags & 0x07) | (6 << 3) | 0x40, 2usize)
         }
     } else {
-        wrap_filtered_payload(flags | 0xC0, esc, filtered_len, &encode_bwt_ns_v31_payload(bwt, primary, 3))
+        (flags | 0xC0, 3usize)
+    };
+    if num_rays > 1 {
+        if let Some(mr) = encode_bwt_ns_v31_multiray_payload(bwt, primary, num_cap, num_rays) {
+            return (8u8, wrap_filtered_payload(full_flags, esc, filtered_len, &mr));
+        }
     }
+    (7u8, wrap_filtered_payload(full_flags, esc, filtered_len, &encode_bwt_ns_v31_payload(bwt, primary, num_cap)))
 }
 
-fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Vec<u8> {
+fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_rays: usize) -> Vec<u8> {
     let n = data.len();
     match mode {
         CompressMode::Lzp => {
@@ -6363,7 +6553,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
             // Максимальный режим: пробуем BWT-NS v3 (cap 0/2/3) и LZ-DualProb GetOptimum и берём минимум!
             let (filtered, flags, esc) = apply_bwt_prefilters(data);
             let (bwt, primary) = bwt_encode(&filtered);
-            let mut best_p = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary);
+            let (mut best_ns_mode, mut best_p) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, num_rays);
             if (flags & 2) != 0
                 && (n <= 262_144 || ((flags & 0x38) == 0 && n <= 20 * 1024 * 1024 && filtered.len() * 100 >= n * 15))
             {
@@ -6380,15 +6570,16 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                     data.to_vec()
                 };
                 let (bwt0, prim0) = bwt_encode(&base_buf);
-                let p0 = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0);
+                let (m0, p0) = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, num_rays);
                 if p0.len() < best_p.len() {
+                    best_ns_mode = m0;
                     best_p = p0;
                 }
             }
             let p_lz = encode_lz_dp_payload(data);
-            let mut best_mode = if best_p.len() < n { 7u8 } else { 0u8 };
-            let mut best_len = if best_mode == 7 { best_p.len() } else { n };
-            let mut best_buf: Option<Vec<u8>> = if best_mode == 7 { Some(best_p) } else { None };
+            let mut best_mode = if best_p.len() < n { best_ns_mode } else { 0u8 };
+            let mut best_len = if best_mode == best_ns_mode { best_p.len() } else { n };
+            let mut best_buf: Option<Vec<u8>> = if best_mode == best_ns_mode { Some(best_p) } else { None };
             if p_lz.len() < best_len {
                 best_mode = 4;
                 best_len = p_lz.len();
@@ -6482,7 +6673,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                 // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3 (Order-2 + mix2 + cap=0/2/3)
                 let (filtered, flags, esc) = apply_bwt_prefilters(data);
                 let (bwt, primary) = bwt_encode(&filtered);
-                let mut p_ns = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary);
+                let (mut ns_mode, mut p_ns) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, num_rays);
 
                 // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP
                 if (flags & 2) != 0
@@ -6502,14 +6693,15 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool) -> Ve
                         data.to_vec()
                     };
                     let (bwt0, prim0) = bwt_encode(&base_buf);
-                    let p_ns0 = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0);
+                    let (m_ns0, p_ns0) = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, num_rays);
                     if p_ns0.len() < p_ns.len() {
+                        ns_mode = m_ns0;
                         p_ns = p_ns0;
                     }
                 }
 
                 if p_ns.len() < best_len {
-                    best_mode = 7;
+                    best_mode = ns_mode;
                     best_len = p_ns.len();
                     best_owned = Some(p_ns);
                 }
@@ -6592,6 +6784,9 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     }
     if mode == 7 {
         return decompress_block_bwt_ns_v31(data, pos, n);
+    }
+    if mode == 8 {
+        return decompress_block_bwt_ns_v31_multiray(data, pos, n);
     }
     if mode != 1 {
         return Err(format!("Неизвестный режим блока: {}", mode));
@@ -7138,9 +7333,68 @@ fn png_bpp(color_type: u8) -> usize {
     match color_type {
         0 => 1, // Grayscale 8-bit
         2 => 3, // RGB 8-bit
+        3 => 1, // Palette / Indexed 8-bit (v0.29.0: 2D neighbor-match bijection)
+        4 => 2, // Grayscale + Alpha 8-bit (v0.29.0: Planar + 2D MED)
         6 => 4, // RGBA 8-bit
         _ => 0,
     }
+}
+
+#[inline(always)]
+fn png_palette_preds(left: u8, up: u8, nw: u8) -> ([u8; 3], usize) {
+    let mut p = [left, 0, 0];
+    let mut k = 1usize;
+    if up != left {
+        p[k] = up;
+        k += 1;
+    }
+    if nw != left && nw != up {
+        p[k] = nw;
+        k += 1;
+    }
+    (p, k)
+}
+
+#[inline(always)]
+fn png_palette_2d_encode(px: u8, left: u8, up: u8, nw: u8) -> u8 {
+    let (preds, k) = png_palette_preds(left, up, nw);
+    let mut greater = 0u8;
+    for j in 0..k {
+        if px == preds[j] {
+            return j as u8;
+        }
+        if preds[j] > px {
+            greater += 1;
+        }
+    }
+    px + greater
+}
+
+#[inline(always)]
+fn png_palette_2d_decode(code: u8, left: u8, up: u8, nw: u8) -> u8 {
+    let (mut preds, k) = png_palette_preds(left, up, nw);
+    if (code as usize) < k {
+        return preds[code as usize];
+    }
+    // Сортируем 1..3 уникальных предсказателя по возрастанию
+    if k >= 2 && preds[0] > preds[1] {
+        preds.swap(0, 1);
+    }
+    if k == 3 {
+        if preds[1] > preds[2] {
+            preds.swap(1, 2);
+        }
+        if preds[0] > preds[1] {
+            preds.swap(0, 1);
+        }
+    }
+    let mut val = code - (k as u8);
+    for j in 0..k {
+        if val >= preds[j] {
+            val += 1;
+        }
+    }
+    val
 }
 
 fn png_pixels_encode(raw: &[u8], width: usize, height: usize, color_type: u8) -> Option<Vec<u8>> {
@@ -7181,10 +7435,24 @@ fn png_pixels_encode(raw: &[u8], width: usize, height: usize, color_type: u8) ->
         }
     }
 
-    // SubtractGreen (чистая u8-биекция!) + Planar + 2D MED
+    // SubtractGreen (чистая u8-биекция!) + Planar + 2D MED (для color_type == 3 — 2D neighbor-match биекция!)
     let plane_sz = width * height;
     let mut out = Vec::with_capacity(raw.len());
     out.extend_from_slice(&filter_types);
+
+    if color_type == 3 {
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let w = if x > 0 { recon[row + x - 1] } else { 0 };
+                let n = if y > 0 { recon[row - width + x] } else { 0 };
+                let nw = if x > 0 && y > 0 { recon[row - width + x - 1] } else { 0 };
+                out.push(png_palette_2d_encode(recon[row + x], w, n, nw));
+            }
+        }
+        debug_assert_eq!(out.len(), raw.len());
+        return Some(out);
+    }
 
     let mut plane = vec![0u8; plane_sz];
     for ch in 0..bpp {
@@ -7201,7 +7469,7 @@ fn png_pixels_encode(raw: &[u8], width: usize, height: usize, color_type: u8) ->
                     _ => recon[base + 3],
                 }
             } else {
-                recon[base]
+                recon[base + ch]
             };
         }
         for y in 0..height {
@@ -7236,36 +7504,52 @@ fn png_pixels_decode(enc: &[u8], width: usize, height: usize, color_type: u8) ->
 
     let filter_types = &enc[..height];
     let mut recon = vec![0u8; plane_sz * bpp];
-    let mut planes = vec![vec![0u8; plane_sz]; bpp];
 
-    for ch in 0..bpp {
-        let src = &enc[height + ch * plane_sz..height + (ch + 1) * plane_sz];
-        let p = &mut planes[ch];
+    if color_type == 3 {
+        let src = &enc[height..height + plane_sz];
         for y in 0..height {
             let row = y * width;
             for x in 0..width {
-                let w = if x > 0 { p[row + x - 1] } else { 0 };
-                let n = if y > 0 { p[row - width + x] } else { 0 };
-                let nw = if x > 0 && y > 0 { p[row - width + x - 1] } else { 0 };
-                p[row + x] = src[row + x].wrapping_add(med_pred(w, n, nw));
+                let w = if x > 0 { recon[row + x - 1] } else { 0 };
+                let n = if y > 0 { recon[row - width + x] } else { 0 };
+                let nw = if x > 0 && y > 0 { recon[row - width + x - 1] } else { 0 };
+                recon[row + x] = png_palette_2d_decode(src[row + x], w, n, nw);
             }
         }
-    }
+    } else {
+        let mut planes = vec![vec![0u8; plane_sz]; bpp];
 
-    for i in 0..plane_sz {
-        let base = i * bpp;
-        if bpp >= 3 {
-            let g = planes[0][i];
-            let dr = planes[1][i];
-            let db = planes[2][i];
-            recon[base] = dr.wrapping_add(g);
-            recon[base + 1] = g;
-            recon[base + 2] = db.wrapping_add(g);
-            if bpp == 4 {
-                recon[base + 3] = planes[3][i];
+        for ch in 0..bpp {
+            let src = &enc[height + ch * plane_sz..height + (ch + 1) * plane_sz];
+            let p = &mut planes[ch];
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    let w = if x > 0 { p[row + x - 1] } else { 0 };
+                    let n = if y > 0 { p[row - width + x] } else { 0 };
+                    let nw = if x > 0 && y > 0 { p[row - width + x - 1] } else { 0 };
+                    p[row + x] = src[row + x].wrapping_add(med_pred(w, n, nw));
+                }
             }
-        } else {
-            recon[base] = planes[0][i];
+        }
+
+        for i in 0..plane_sz {
+            let base = i * bpp;
+            if bpp >= 3 {
+                let g = planes[0][i];
+                let dr = planes[1][i];
+                let db = planes[2][i];
+                recon[base] = dr.wrapping_add(g);
+                recon[base + 1] = g;
+                recon[base + 2] = db.wrapping_add(g);
+                if bpp == 4 {
+                    recon[base + 3] = planes[3][i];
+                }
+            } else {
+                for ch in 0..bpp {
+                    recon[base + ch] = planes[ch][i];
+                }
+            }
         }
     }
 
@@ -8677,6 +8961,162 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
     Ok(out)
 }
 
+// --- Content-Aware / Section Chunking (v0.29.0, 0 изменений формата NS12) ---
+// Разрезает поток на блоки переменной длины (min_block..=max_block) по границам резкой смены
+// распределения байт (PE-секции .text/.rdata/.rsrc, потоки Precomp в DOCX/XLSX/PDF, разные файлы в solid-архиве).
+fn content_aware_chunks<'a>(data: &'a [u8], max_block: usize, min_block: usize) -> Vec<(usize, &'a [u8])> {
+    let n = data.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    const W: usize = 64 * 1024;
+    if n <= min_block.saturating_mul(2) || max_block <= min_block || n < W * 4 {
+        return data
+            .chunks(max_block)
+            .enumerate()
+            .map(|(i, c)| (i * max_block, c))
+            .collect();
+    }
+
+    #[derive(Clone)]
+    struct WinStat {
+        hist: [u32; 64],
+        len: u32,
+        ascii_ratio: f32,
+    }
+
+    #[inline]
+    fn calc_stat(slice: &[u8]) -> WinStat {
+        let mut hist = [0u32; 64];
+        let mut ascii = 0u32;
+        for &b in slice {
+            hist[(b >> 2) as usize] += 1;
+            if (b >= 0x20 && b <= 0x7E) || b == b'\n' || b == b'\r' || b == b'\t' {
+                ascii += 1;
+            }
+        }
+        let len = slice.len() as u32;
+        let inv = 1.0f32 / (len.max(1) as f32);
+        WinStat {
+            hist,
+            len,
+            ascii_ratio: (ascii as f32) * inv,
+        }
+    }
+
+    #[inline]
+    fn tv64(a: &[u32; 64], len_a: u64, b: &[u32; 64], len_b: u64) -> f32 {
+        if len_a == 0 || len_b == 0 {
+            return 0.0;
+        }
+        let inv_a = 1.0f32 / (len_a as f32);
+        let inv_b = 1.0f32 / (len_b as f32);
+        let mut s = 0.0f32;
+        for i in 0..64 {
+            s += ((a[i] as f32) * inv_a - (b[i] as f32) * inv_b).abs();
+        }
+        0.5 * s
+    }
+
+    #[inline]
+    fn add_hist(dst: &mut [u32; 64], src: &[u32; 64]) {
+        for i in 0..64 {
+            dst[i] += src[i];
+        }
+    }
+
+    let num_wins = n / W;
+    let mut wins: Vec<WinStat> = Vec::with_capacity(num_wins);
+    for wi in 0..num_wins {
+        wins.push(calc_stat(&data[wi * W..(wi + 1) * W]));
+    }
+
+    let mut chunks: Vec<(usize, &'a [u8])> = Vec::new();
+    let mut blk_start = 0usize;
+    let mut cur_hist = [0u32; 64];
+    let mut cur_len = 0u64;
+    let mut cur_ascii_sum = 0.0f32;
+    let mut cur_wins = 0u32;
+
+    let mut wi = 0usize;
+    while wi < num_wins {
+        let pos = wi * W;
+        let blk_len = pos - blk_start;
+
+        if blk_len >= max_block {
+            chunks.push((blk_start, &data[blk_start..pos]));
+            blk_start = pos;
+            cur_hist = [0u32; 64];
+            cur_len = 0;
+            cur_ascii_sum = 0.0;
+            cur_wins = 0;
+        } else if blk_len >= min_block && wi + 1 < num_wins && wi >= 2 && (n - pos) >= min_block {
+            // Собираем 2 окна позади и 2 окна впереди (по 128 КБ)
+            let mut prev2 = wins[wi - 1].hist;
+            add_hist(&mut prev2, &wins[wi - 2].hist);
+            let prev2_len = (wins[wi - 1].len + wins[wi - 2].len) as u64;
+
+            let mut next2 = wins[wi].hist;
+            add_hist(&mut next2, &wins[wi + 1].hist);
+            let next2_len = (wins[wi].len + wins[wi + 1].len) as u64;
+
+            let tv_blk = tv64(&cur_hist, cur_len, &next2, next2_len);
+            let tv_loc = tv64(&prev2, prev2_len, &next2, next2_len);
+            let tv_ahead = tv64(&wins[wi].hist, wins[wi].len as u64, &wins[wi + 1].hist, wins[wi + 1].len as u64);
+
+            let cur_ascii = cur_ascii_sum / (cur_wins.max(1) as f32);
+            let prev_ascii = 0.5 * (wins[wi - 1].ascii_ratio + wins[wi - 2].ascii_ratio);
+            let next_ascii = 0.5 * (wins[wi].ascii_ratio + wins[wi + 1].ascii_ratio);
+
+            let strong_hist_shift = tv_blk >= 0.44 && tv_loc >= 0.40 && tv_ahead <= 0.34;
+            let text_bin_shift = (cur_ascii - next_ascii).abs() >= 0.35 && (prev_ascii - next_ascii).abs() >= 0.35 && tv_ahead <= 0.35;
+
+            if strong_hist_shift || text_bin_shift {
+                // Уточняем границу с шагом 4 КБ вокруг pos (выравнивание по PE-секциям / границам Precomp)
+                const SUB: usize = 4096;
+                let scan_lo = (pos.saturating_sub(W)).max(blk_start + min_block);
+                let scan_hi = (pos + W).min(n.saturating_sub(min_block));
+                let mut best_cut = pos;
+                if scan_lo + SUB * 2 <= scan_hi {
+                    let mut best_score = -1.0f32;
+                    let mut p = scan_lo;
+                    while p + SUB <= scan_hi {
+                        let ls = calc_stat(&data[p - SUB..p]);
+                        let rs = calc_stat(&data[p..p + SUB]);
+                        let sc = tv64(&ls.hist, ls.len as u64, &rs.hist, rs.len as u64);
+                        if sc > best_score {
+                            best_score = sc;
+                            best_cut = p;
+                        }
+                        p += SUB;
+                    }
+                }
+                chunks.push((blk_start, &data[blk_start..best_cut]));
+                blk_start = best_cut;
+                cur_hist = [0u32; 64];
+                cur_len = 0;
+                cur_ascii_sum = 0.0;
+                cur_wins = 0;
+                wi = (best_cut + W - 1) / W;
+                continue;
+            }
+        }
+
+        add_hist(&mut cur_hist, &wins[wi].hist);
+        cur_len += wins[wi].len as u64;
+        cur_ascii_sum += wins[wi].ascii_ratio;
+        cur_wins += 1;
+        wi += 1;
+    }
+
+    while blk_start < n {
+        let end = (blk_start + max_block).min(n);
+        chunks.push((blk_start, &data[blk_start..end]));
+        blk_start = end;
+    }
+    chunks
+}
+
 pub fn compress_bytes_with_progress<F>(
     input: &[u8],
     mode: CompressMode,
@@ -8750,7 +9190,18 @@ where
         None => work_slice,
     };
 
-    let chunks: Vec<&[u8]> = work_input.chunks(eff_block_size).collect();
+    let is_pdf_stream = input.len() >= 8
+        && input[..input.len().min(1024)].windows(5).any(|w| w == b"%PDF-");
+
+    let chunks: Vec<(usize, &[u8])> = if mode != CompressMode::Lzp && mode != CompressMode::Fast && !is_pdf_stream {
+        content_aware_chunks(work_input, eff_block_size, 256 * 1024)
+    } else {
+        work_input
+            .chunks(eff_block_size)
+            .enumerate()
+            .map(|(i, c)| (i * eff_block_size, c))
+            .collect()
+    };
     let total_blocks = chunks.len();
     let total_bytes = work_input.len();
     let mut stats = BlockStats {
@@ -8768,11 +9219,9 @@ where
     let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
 
-    let is_pdf_stream = input.len() >= 8
-        && input[..input.len().min(1024)].windows(5).any(|w| w == b"%PDF-");
     let has_precomp_global = precomp_meta.is_some();
     let lrm_active = lrm_owned.is_some();
-    let block_has_precomp = |idx: usize, len: usize| -> bool {
+    let block_has_precomp = |b_start: usize, len: usize| -> bool {
         if is_pdf_stream {
             return true;
         }
@@ -8782,13 +9231,22 @@ where
         if lrm_active {
             return true;
         }
-        let b_start = idx * block_size;
         let b_end = b_start + len;
         precomp_ranges.iter().any(|&(s, e)| s < b_end && e > b_start)
     };
+    // Адаптивный Multi-Ray BWT-NS v3.1 (mode = 8): ускоряет одиночные крупные блоки в 1.7-3.0x,
+    // когда свободных ядер CPU больше, чем число блоков; при большом числе блоков остаётся 1-Way (mode = 7).
+    let rays_per_block = if total_blocks == 1 && max_threads >= 4 && total_bytes >= 2 * 1024 * 1024 {
+        4usize
+    } else if total_blocks.saturating_mul(2) <= max_threads && max_threads >= 2 && total_bytes >= 1024 * 1024 {
+        2usize
+    } else {
+        1usize
+    };
+
     if total_blocks == 1 {
-        let c = chunks[0];
-        let b = compress_block_mode(c, mode, block_has_precomp(0, c.len()));
+        let (b_start, c) = chunks[0];
+        let b = compress_block_mode(c, mode, block_has_precomp(b_start, c.len()), rays_per_block);
         on_progress(1, 1, c.len(), total_bytes);
         blocks.push(b);
     } else {
@@ -8811,8 +9269,9 @@ where
                         if idx >= total_blocks {
                             break;
                         }
-                        let c = chunks_ref[idx];
-                        let res = compress_block_mode(c, mode, block_has_precomp_ref(idx, c.len()));
+                        let (b_start, c) = chunks_ref[idx];
+                        let r = if c.len() >= 1024 * 1024 { rays_per_block } else { 1usize };
+                        let res = compress_block_mode(c, mode, block_has_precomp_ref(b_start, c.len()), r);
                         *results_ref[idx].lock().unwrap() = Some(res);
                         let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
                         let dbytes = done_bytes_ref.fetch_add(c.len(), Ordering::Relaxed) + c.len();
@@ -8829,7 +9288,7 @@ where
     for block in blocks {
         match block[8] {
             0 => stats.raw += 1,
-            1 | 3 | 5 | 6 | 7 => stats.bwt_ns += 1,
+            1 | 3 | 5 | 6 | 7 | 8 => stats.bwt_ns += 1,
             2 => stats.lzp += 1,
             4 => stats.lz += 1,
             _ => {}
@@ -9061,5 +9520,69 @@ mod bwt_ns_v3_tests {
         assert_ne!(lz_q20[0] & 4, 0);
         let mut plq = 0usize;
         assert_eq!(decompress_block_lz_dp(&lz_q20, &mut plq, sample.len()).unwrap(), sample);
+
+        // 7. Content-Aware Chunking: на границе текст -> бинарник должен найти разрез и побитово восстановиться
+        let mut mixed = Vec::with_capacity(900 * 1024);
+        while mixed.len() < 450 * 1024 {
+            mixed.extend_from_slice(b"{\"name\":\"nscomp\",\"section\":\"text_header\",\"ok\":true}\n");
+        }
+        mixed.truncate(450 * 1024);
+        let mut x = 0x9E3779B9u32;
+        while mixed.len() < 900 * 1024 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            mixed.push((x >> 24) as u8);
+        }
+        let chs = content_aware_chunks(&mixed, 4 * 1024 * 1024, 256 * 1024);
+        assert_eq!(chs.len(), 2, "expected 2 chunks at text/binary boundary, got {}", chs.len());
+        assert!((chs[0].1.len() as isize - (450 * 1024) as isize).abs() <= 8192);
+        let (comp, _) = compress_bytes_with_progress(&mixed, CompressMode::Auto, 4 * 1024 * 1024, |_, _, _, _| {});
+        assert_eq!(decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap(), mixed);
+
+        // 8. BWT-NS v3.1 Multi-Ray (mode = 8, 2T и 4T) + fuzz-защита
+        let mut big_txt = Vec::with_capacity(350_000);
+        for i in 0..7500usize {
+            big_txt.extend_from_slice(format!("<row r=\"{}\"><c t=\"s\"><v>{}</v></c></row>\n", i, (i * 13) % 97).as_bytes());
+        }
+        let (bbwt, bprim) = bwt_encode(&big_txt);
+        for rays in [2usize, 4usize] {
+            let mr = encode_bwt_ns_v31_multiray_payload(&bbwt, bprim, 2, rays).unwrap();
+            let wrapped = wrap_filtered_payload((6 << 3) | 0x40, 0, big_txt.len(), &mr);
+            let mut p = 0usize;
+            let dec = decompress_block_bwt_ns_v31_multiray(&wrapped, &mut p, big_txt.len()).unwrap();
+            assert_eq!(dec, big_txt, "Multi-Ray {rays}T roundtrip mismatch");
+            let mut bad_mr = wrapped.clone();
+            bad_mr[5] = 3; // некорректное число лучей (допустимо только 2 или 4)
+            let mut pb = 0usize;
+            assert!(decompress_block_bwt_ns_v31_multiray(&bad_mr, &mut pb, big_txt.len()).is_err());
+        }
+
+        // 9. PNG-2D Palette (color_type = 3) и Gray+Alpha (color_type = 4)
+        for &(l, u, nw) in &[(0u8, 0u8, 0u8), (5, 5, 10), (10, 20, 30), (255, 0, 128), (42, 17, 42)] {
+            for px in 0..=255u8 {
+                let c = png_palette_2d_encode(px, l, u, nw);
+                assert_eq!(png_palette_2d_decode(c, l, u, nw), px);
+            }
+        }
+        let (w, h) = (32usize, 24usize);
+        let mut pal_raw = Vec::with_capacity(h * (w + 1));
+        for y in 0..h {
+            pal_raw.push((y % 5) as u8);
+            for x in 0..w {
+                pal_raw.push(((x / 4 + y / 4) * 17) as u8);
+            }
+        }
+        let pal_enc = png_pixels_encode(&pal_raw, w, h, 3).unwrap();
+        assert_eq!(png_pixels_decode(&pal_enc, w, h, 3).unwrap(), pal_raw);
+
+        let mut ga_raw = Vec::with_capacity(h * (w * 2 + 1));
+        for y in 0..h {
+            ga_raw.push((y % 5) as u8);
+            for x in 0..w {
+                ga_raw.push(((x * 5 + y * 3) & 0xFF) as u8);
+                ga_raw.push(if (x + y) % 7 == 0 { 0 } else { 255 });
+            }
+        }
+        let ga_enc = png_pixels_encode(&ga_raw, w, h, 4).unwrap();
+        assert_eq!(png_pixels_decode(&ga_enc, w, h, 4).unwrap(), ga_raw);
     }
 }

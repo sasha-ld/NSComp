@@ -36,11 +36,14 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
 
 ## Benchmarks (`v0.26–v0.29` vs `7-Zip`)
 
-### 10.46 GB Multi-File Project Folder (`v0.29.0`, 20 880 files, 1-click Explorer Context Menu)
-On a real 10.46 GB (`9 973.10 MiB`) Rust + Tauri + Svelte project folder (`target/`, `.rlib`, `.lib`, `.o`, `.pdb`, `.rmeta`, `.exe`, `.ttf`, `.bin`, sources):
-- **`7-Zip` (`LZMA2:25 BCJ`, solid):** `1 008 804 KB` (`985.16 MiB` — `9.88%`)
-- **`NSComp v0.29.0` (`Normal 32 MB` + `4-way LRM` + group-aligned solid chunks):** **`914 543 KB`** (`893.11 MiB` — **`8.96%`**, **`−94 261 KB` / `−9.34%` smaller than `7-Zip`!**)
-- **Full streaming `CRC32` decompression check:** all `20 880` files (`9 973.10 MiB`) verified in **`46.44 s`** (**`214.8 MiB/s`**).
+### Real-World Multi-GB Benchmarks (`v0.29.0`, 1-click Explorer Context Menu vs `7-Zip`)
+
+| Workload | Raw Size | `7-Zip` | **`NSComp v0.29.0`** | vs `7-Zip` |
+|---|---:|---:|---:|---:|
+| **7× Outlook `.pst` Mailboxes** (`2018–2024`) | `43.76 GiB` | `9.72 GiB` (`10 192 744 KB`) | **`5.52 GiB` (`5 783 799 KB`)** | **`−4.20 GiB` (−43.26%!)** |
+| **Rust + Tauri + Svelte Project** (`20 880` files) | `9.74 GiB` | `985.16 MiB` (`1 008 804 KB`) | **`893.11 MiB` (`914 543 KB`)** | **`−92.05 MiB` (−9.34%)** *(214.8 MiB/s CRC32)* |
+| **`mmproj-Qwen3.6-35B-A3B-BF16.gguf`** (`BF16`) | `861.0 MiB` | `600.2 MiB` (`614 603 KB`) | **`563.4 MiB` (`576 878 KB`)** | **`−36.84 MiB` (−6.14%)** |
+| **`Qwen3.6-35B-A3B-Q4_K_M.gguf`** (`Q4_K_M`) | `19.71 GiB` | `19.19 GiB` (`20 125 258 KB`) | **`19.07 GiB` (`19 998 115 KB`)** | **`−124.16 MiB`** *(+23.3% more bytes saved)* |
 
 ### 22-File Mixed Real-World Corpus (`3.10 GB`, vs `7-Zip -mx=9`, `-b 32`)
 Across 22 mixed real-world files (JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp`** achieves a **clean sweep of `22 / 22` (`100%`) wins** over **`7-Zip -mx=9`** and saves **`−288.7 MB` (`−15.24%`)** in total archive size (`1 605.3 MB` vs `1 894.0 MB`, further improved in `v0.28–v0.29` with `Q20 LogMix + SSE`):

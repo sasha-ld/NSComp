@@ -7,11 +7,63 @@ use chacha20poly1305::{
 use crc32fast::Hasher as Crc32;
 use flate2::read::GzDecoder;
 use std::convert::TryInto;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 use walkdir::WalkDir;
+
+#[cfg(windows)]
+fn win_long_path(p: &Path) -> PathBuf {
+    let s = p.as_os_str().to_string_lossy();
+    if s.len() < 240 || s.starts_with(r"\\?\") {
+        return p.to_path_buf();
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf())
+    };
+    let norm = abs.to_string_lossy().replace('/', r"\");
+    if let Some(rest) = norm.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{}", rest))
+    } else {
+        PathBuf::from(format!(r"\\?\{}", norm))
+    }
+}
+
+#[cfg(not(windows))]
+fn win_long_path(p: &Path) -> PathBuf {
+    p.to_path_buf()
+}
+
+fn open_input_file(p: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE — позволяет читать открытые логи и файлы IDE
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001 | 0x0000_0002 | 0x0000_0004)
+            .open(win_long_path(p))
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(p)
+    }
+}
+
+fn create_output_file(p: &Path) -> io::Result<File> {
+    let lp = win_long_path(p);
+    File::create(lp)
+}
+
+#[inline]
+fn apply_mtime(file: &File, mtime: u64) {
+    if mtime > 0 {
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime));
+    }
+}
 
 pub const ARCHIVE_MAGIC: &[u8; 4] = b"NSCA";
 const FLAG_ENCRYPTED: u8 = 1;
@@ -139,7 +191,8 @@ fn serialize_toc(entries: &[ArchiveEntry]) -> Vec<u8> {
 fn deserialize_toc(data: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
     let mut pos = 0usize;
     let count = read_varint(data, &mut pos)? as usize;
-    let mut entries = Vec::with_capacity(count);
+    // Одна запись TOC физически занимает >= 7 байт — защита от OOM на повреждённом varint
+    let mut entries = Vec::with_capacity(count.min(data.len() / 7));
     for _ in 0..count {
         let plen = read_varint(data, &mut pos)? as usize;
         if pos + plen + 1 > data.len() {
@@ -405,7 +458,7 @@ where
     };
     let encrypted = cipher_opt.is_some();
 
-    let out_file = File::create(output_path)
+    let out_file = create_output_file(output_path)
         .map_err(|e| format!("Не удалось создать архив {}: {}", output_path.display(), e))?;
     let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, out_file);
 
@@ -420,10 +473,17 @@ where
     writer.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?; // placeholder toc_offset
     writer.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?; // placeholder chunk_count
 
-    // На 64-битных ОС держим крупный solid-чанк 1.5 ГиБ (мягкий порог) / 2.25 ГиБ (жёсткий потолок),
-    // выравнивая границы чанков по группам файлов, чтобы не разрывать парные клоны между чанками!
+    // Адаптируем потолок solid-чанка под объём физической ОЗУ, чтобы не уходить в своп на 8–16 ГБ ноутбуках,
+    // сохраняя полные 1.5–2.25 ГиБ на машинах >= 24 ГБ ОЗУ!
     let (solid_soft_target, solid_hard_target): (usize, usize) = if usize::BITS >= 64 {
-        (1536 * 1024 * 1024, 2304 * 1024 * 1024)
+        let ram_gb = codec::total_system_ram_bytes() / (1024 * 1024 * 1024);
+        if ram_gb < 12 {
+            (512 * 1024 * 1024, 768 * 1024 * 1024)
+        } else if ram_gb < 24 {
+            (1024 * 1024 * 1024, 1536 * 1024 * 1024)
+        } else {
+            (1536 * 1024 * 1024, 2304 * 1024 * 1024)
+        }
     } else {
         (256 * 1024 * 1024, 384 * 1024 * 1024)
     };
@@ -446,6 +506,8 @@ where
         }
         Ok(writer)
     });
+    let mut write_tx_opt = Some(write_tx);
+    let mut writer_handle_opt = Some(writer_handle);
 
     let flush_chunk = |buf: &mut Vec<u8>,
                            tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -456,12 +518,18 @@ where
         if buf.is_empty() {
             return Ok(());
         }
+        if codec::is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
         let base_done = *processed_bytes;
         let chunk_len_uncomp = buf.len();
         let (comp, st) = codec::compress_bytes_with_progress(buf, mode, block_size, |db, tb, dbytes, _| {
             let cur = (base_done + dbytes).min(total_bytes_usize);
             on_progress(db, tb, cur, total_bytes_usize.max(1));
         });
+        if codec::is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
         total_stats.raw += st.raw;
         total_stats.bwt_ns += st.bwt_ns;
         total_stats.lzp += st.lzp;
@@ -486,136 +554,155 @@ where
         Ok(())
     };
 
-    for (rel_path, full_path, is_dir, mtime, est_len) in collected {
-        if is_dir {
-            dirs_count += 1;
-            entries.push(ArchiveEntry {
-                path: rel_path,
-                is_dir: true,
-                size: 0,
-                compressed_size: None,
-                mtime,
-                crc32: 0,
-            });
-        } else {
-            let (_, grp, base) = file_group_and_base(&rel_path);
-            let gkey = (grp, base);
-            let est_usize = est_len.min(usize::MAX as u64) as usize;
-            let group_changed = prev_gkey.as_ref().map(|p| p != &gkey).unwrap_or(false);
-            if !solid_buf.is_empty()
-                && ((solid_buf.len() >= solid_soft_target && group_changed && est_len != prev_file_len)
-                    || solid_buf.len().saturating_add(est_usize) > solid_hard_target)
-            {
-                flush_chunk(
-                    &mut solid_buf,
-                    &write_tx,
-                    &mut chunk_count,
-                    &mut processed_bytes,
-                    &mut total_stats,
-                )?;
+    let run_res: Result<PackSummary, String> = (|| {
+        for (rel_path, full_path, is_dir, mtime, est_len) in collected {
+            if codec::is_cancelled() {
+                return Err("Операция отменена пользователем".into());
             }
-            prev_gkey = Some(gkey);
-            prev_file_len = est_len;
-
-            let f = File::open(&full_path)
-                .map_err(|e| format!("Не удалось открыть {}: {}", full_path.display(), e))?;
-            let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
-            let mut hasher = Crc32::new();
-            let mut file_sz = 0u64;
-
-            loop {
-                let n = reader
-                    .read(&mut read_buf)
-                    .map_err(|e| format!("Ошибка чтения {}: {}", full_path.display(), e))?;
-                if n == 0 {
-                    break;
+            if is_dir {
+                dirs_count += 1;
+                entries.push(ArchiveEntry {
+                    path: rel_path,
+                    is_dir: true,
+                    size: 0,
+                    compressed_size: None,
+                    mtime,
+                    crc32: 0,
+                });
+            } else {
+                let (_, grp, base) = file_group_and_base(&rel_path);
+                let gkey = (grp, base);
+                let est_usize = est_len.min(usize::MAX as u64) as usize;
+                let group_changed = prev_gkey.as_ref().map(|p| p != &gkey).unwrap_or(false);
+                if !solid_buf.is_empty()
+                    && ((solid_buf.len() >= solid_soft_target && group_changed && est_len != prev_file_len)
+                        || solid_buf.len().saturating_add(est_usize) > solid_hard_target)
+                {
+                    flush_chunk(
+                        &mut solid_buf,
+                        write_tx_opt.as_ref().unwrap(),
+                        &mut chunk_count,
+                        &mut processed_bytes,
+                        &mut total_stats,
+                    )?;
                 }
-                let slice = &read_buf[..n];
-                hasher.update(slice);
-                file_sz += n as u64;
+                prev_gkey = Some(gkey);
+                prev_file_len = est_len;
 
-                let mut off = 0usize;
-                while off < n {
-                    let space = solid_hard_target.saturating_sub(solid_buf.len()).max(1);
-                    let take = space.min(n - off);
-                    solid_buf.extend_from_slice(&slice[off..off + take]);
-                    off += take;
-                    if solid_buf.len() >= solid_hard_target {
-                        flush_chunk(
-                            &mut solid_buf,
-                            &write_tx,
-                            &mut chunk_count,
-                            &mut processed_bytes,
-                            &mut total_stats,
-                        )?;
+                let f = open_input_file(&full_path)
+                    .map_err(|e| format!("Не удалось открыть {}: {}", full_path.display(), e))?;
+                let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
+                let mut hasher = Crc32::new();
+                let mut file_sz = 0u64;
+
+                loop {
+                    if codec::is_cancelled() {
+                        return Err("Операция отменена пользователем".into());
+                    }
+                    let n = reader
+                        .read(&mut read_buf)
+                        .map_err(|e| format!("Ошибка чтения {}: {}", full_path.display(), e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let slice = &read_buf[..n];
+                    hasher.update(slice);
+                    file_sz += n as u64;
+
+                    let mut off = 0usize;
+                    while off < n {
+                        let space = solid_hard_target.saturating_sub(solid_buf.len()).max(1);
+                        let take = space.min(n - off);
+                        solid_buf.extend_from_slice(&slice[off..off + take]);
+                        off += take;
+                        if solid_buf.len() >= solid_hard_target {
+                            flush_chunk(
+                                &mut solid_buf,
+                                write_tx_opt.as_ref().unwrap(),
+                                &mut chunk_count,
+                                &mut processed_bytes,
+                                &mut total_stats,
+                            )?;
+                        }
                     }
                 }
+
+                files_count += 1;
+                entries.push(ArchiveEntry {
+                    path: rel_path,
+                    is_dir: false,
+                    size: file_sz,
+                    compressed_size: None,
+                    mtime,
+                    crc32: hasher.finalize(),
+                });
             }
-
-            files_count += 1;
-            entries.push(ArchiveEntry {
-                path: rel_path,
-                is_dir: false,
-                size: file_sz,
-                compressed_size: None,
-                mtime,
-                crc32: hasher.finalize(),
-            });
         }
+
+        flush_chunk(
+            &mut solid_buf,
+            write_tx_opt.as_ref().unwrap(),
+            &mut chunk_count,
+            &mut processed_bytes,
+            &mut total_stats,
+        )?;
+
+        drop(write_tx_opt.take());
+        let mut writer = writer_handle_opt
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| "Паника фонового потока записи архива".to_string())??;
+
+        let toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
+        let toc_raw = serialize_toc(&entries);
+        let (toc_comp, _) = codec::compress_bytes_with_progress(&toc_raw, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        let toc_payload = if let Some(ref cipher) = cipher_opt {
+            let nonce_toc = derive_chunk_nonce(&nonce_base, u64::MAX);
+            cipher
+                .encrypt(Nonce::from_slice(&nonce_toc), toc_comp.as_ref())
+                .map_err(|_| "Ошибка шифрования оглавления".to_string())?
+        } else {
+            toc_comp
+        };
+
+        writer
+            .write_all(&(toc_payload.len() as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        writer.write_all(&toc_payload).map_err(|e| e.to_string())?;
+        let archive_bytes = writer.stream_position().map_err(|e| e.to_string())?;
+
+        writer
+            .seek(SeekFrom::Start(toc_meta_pos))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(&toc_offset.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(&chunk_count.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+
+        on_progress(1, 1, total_bytes_usize, total_bytes_usize.max(1));
+
+        Ok(PackSummary {
+            files_count,
+            dirs_count,
+            total_input_bytes,
+            archive_bytes,
+            encrypted,
+            stats: total_stats,
+        })
+    })();
+
+    if run_res.is_err() {
+        drop(write_tx_opt);
+        if let Some(h) = writer_handle_opt {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(win_long_path(output_path));
     }
-
-    flush_chunk(
-        &mut solid_buf,
-        &write_tx,
-        &mut chunk_count,
-        &mut processed_bytes,
-        &mut total_stats,
-    )?;
-
-    drop(write_tx);
-    let mut writer = writer_handle
-        .join()
-        .map_err(|_| "Паника фонового потока записи архива".to_string())??;
-
-    let toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
-    let toc_raw = serialize_toc(&entries);
-    let (toc_comp, _) = codec::compress_bytes_with_progress(&toc_raw, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
-    let toc_payload = if let Some(ref cipher) = cipher_opt {
-        let nonce_toc = derive_chunk_nonce(&nonce_base, u64::MAX);
-        cipher
-            .encrypt(Nonce::from_slice(&nonce_toc), toc_comp.as_ref())
-            .map_err(|_| "Ошибка шифрования оглавления".to_string())?
-    } else {
-        toc_comp
-    };
-
-    writer
-        .write_all(&(toc_payload.len() as u32).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    writer.write_all(&toc_payload).map_err(|e| e.to_string())?;
-    let archive_bytes = writer.stream_position().map_err(|e| e.to_string())?;
-
-    writer
-        .seek(SeekFrom::Start(toc_meta_pos))
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_all(&toc_offset.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_all(&chunk_count.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())?;
-
-    on_progress(1, 1, total_bytes_usize, total_bytes_usize.max(1));
-
-    Ok(PackSummary {
-        files_count,
-        dirs_count,
-        total_input_bytes,
-        archive_bytes,
-        encrypted,
-        stats: total_stats,
-    })
+    run_res
 }
 
 fn parse_nsca_parts<'a>(
@@ -1048,7 +1135,7 @@ where
             let mut entry_idx = 0usize;
             let mut extracted_files = 0usize;
             let mut extracted_bytes = 0u64;
-            let mut cur_file: Option<(BufWriter<File>, Crc32, u64, u32, String)> = None;
+            let mut cur_file: Option<(BufWriter<File>, Crc32, u64, u32, u64, String)> = None;
 
             let advance_trivial = |entry_idx: &mut usize,
                                    extracted_files: &mut usize|
@@ -1058,15 +1145,16 @@ where
                     let rel = sanitize_rel_path(&e.path)?;
                     let target = dest_dir.join(rel);
                     if e.is_dir {
-                        fs::create_dir_all(&target)
+                        fs::create_dir_all(win_long_path(&target))
                             .map_err(|err| format!("Ошибка создания папки: {}", err))?;
                         *entry_idx += 1;
                     } else if e.size == 0 {
                         if let Some(parent) = target.parent() {
-                            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                            fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
                         }
-                        File::create(&target)
+                        let out_f = create_output_file(&target)
                             .map_err(|err| format!("Ошибка создания {}: {}", target.display(), err))?;
+                        apply_mtime(&out_f, e.mtime);
                         if e.crc32 != 0 {
                             return Err(format!("Ошибка CRC32 для пустого файла {}", e.path));
                         }
@@ -1081,6 +1169,9 @@ where
 
             let mut done_bytes = 0usize;
             for c_idx in 0..chunk_count {
+                if codec::is_cancelled() {
+                    return Err("Операция отменена пользователем".into());
+                }
                 let mut clen_buf = [0u8; 4];
                 reader
                     .read_exact(&mut clen_buf)
@@ -1121,21 +1212,22 @@ where
                         let rel = sanitize_rel_path(&e.path)?;
                         let target = dest_dir.join(rel);
                         if let Some(parent) = target.parent() {
-                            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                            fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
                         }
-                        let out_f = File::create(&target)
+                        let out_f = create_output_file(&target)
                             .map_err(|err| format!("Ошибка создания {}: {}", target.display(), err))?;
                         cur_file = Some((
                             BufWriter::with_capacity(STREAM_BUF_SIZE, out_f),
                             Crc32::new(),
                             e.size,
                             e.crc32,
+                            e.mtime,
                             e.path.clone(),
                         ));
                         entry_idx += 1;
                     }
 
-                    let finished = if let Some((ref mut w, ref mut hasher, ref mut rem, expected_crc, ref epath)) = cur_file {
+                    let finished = if let Some((ref mut w, ref mut hasher, ref mut rem, expected_crc, mtime, ref epath)) = cur_file {
                         let avail = solid.len() - off;
                         let take = (*rem).min(avail as u64) as usize;
                         let slice = &solid[off..off + take];
@@ -1147,6 +1239,7 @@ where
                         extracted_bytes += take as u64;
                         if *rem == 0 {
                             w.flush().map_err(|err| err.to_string())?;
+                            apply_mtime(w.get_ref(), mtime);
                             let actual_crc = hasher.clone().finalize();
                             if actual_crc != expected_crc {
                                 return Err(format!(
@@ -1213,10 +1306,14 @@ where
                 }
 
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                    fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
                 }
-                fs::write(&target, slice)
+                let mut out_f = create_output_file(&target)
                     .map_err(|err| format!("Ошибка записи {}: {}", target.display(), err))?;
+                out_f
+                    .write_all(slice)
+                    .map_err(|err| format!("Ошибка записи {}: {}", target.display(), err))?;
+                apply_mtime(&out_f, e.mtime);
                 extracted_files += 1;
                 extracted_bytes += e.size;
             }

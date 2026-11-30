@@ -31,7 +31,7 @@ fn print_usage() {
     println!("  nscomp d  <in.nsc> <out>                                  Распаковать одиночный файл");
     println!("  nscomp t  <in> [-m fast|normal|ultra] [-b MB]             Тест сжатия и 100% проверки");
     println!("  -m MODE                                                   Пресет скорости: fast | normal (по умолч.) | ultra");
-    println!("  -b MB                                                     Размер блока 1..32 МБ (по умолчанию 4)");
+    println!("  -b MB                                                     Размер блока 1..64 МБ (по умолч.: fast=4, normal=32, ultra=64)");
     println!("  -p PASS                                                   Пароль (шифрует имена файлов и данные)");
 }
 
@@ -52,14 +52,14 @@ fn main() {
         return;
     }
 
-    let mut block_mb = 4usize;
+    let mut block_mb_opt: Option<usize> = None;
     let mut password: Option<String> = None;
     let mut preset_mode = CompressMode::Auto;
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 1;
     while i < args.len() {
         if args[i] == "-b" && i + 1 < args.len() {
-            block_mb = args[i + 1].parse::<usize>().unwrap_or(4).clamp(1, 32);
+            block_mb_opt = Some(args[i + 1].parse::<usize>().unwrap_or(32).clamp(1, 64));
             i += 2;
         } else if args[i] == "-p" && i + 1 < args.len() {
             password = Some(args[i + 1].clone());
@@ -79,6 +79,11 @@ fn main() {
     }
 
     let cmd = positional[0];
+    let block_mb = block_mb_opt.unwrap_or(match preset_mode {
+        CompressMode::Fast | CompressMode::Lzp => 4,
+        CompressMode::Ultra => 64,
+        _ => 32,
+    });
     let block_size = block_mb * 1_048_576;
 
     match cmd {

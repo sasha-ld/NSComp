@@ -882,6 +882,7 @@
       <div class="status-right">
         <span id="statusSpeed"></span>
         <span id="statusPct">0%</span>
+        <button class="link-btn" id="btnCancelOp" style="display:none;color:var(--err);">Отмена</button>
         <button class="link-btn" id="btnReveal" style="display:none;">Показать в папке</button>
       </div>
     </div>
@@ -1053,7 +1054,13 @@
     const statusSpeed = document.getElementById('statusSpeed');
     const statusPct = document.getElementById('statusPct');
     const barFill = document.getElementById('barFill');
+    const btnCancelOp = document.getElementById('btnCancelOp');
     const btnReveal = document.getElementById('btnReveal');
+    btnCancelOp.onclick = () => {
+      btnCancelOp.disabled = true;
+      setStatus('Отмена операции...', '');
+      invoke('cancel_operation').catch(() => {});
+    };
     const passModal = document.getElementById('passModal');
     const modalPassInput = document.getElementById('modalPassInput');
     const btnPassCancel = document.getElementById('btnPassCancel');
@@ -1085,6 +1092,8 @@
       btnExtract.disabled = state || viewMode !== 'view' || !currentArchive;
       btnTest.disabled = state || viewMode !== 'view' || !currentArchive;
       btnClear.disabled = state || viewMode === 'empty';
+      btnCancelOp.style.display = state ? 'inline-block' : 'none';
+      if (!state) btnCancelOp.disabled = false;
     }
 
     function setStatus(msg, kind = '') {

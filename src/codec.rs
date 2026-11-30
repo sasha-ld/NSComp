@@ -2,8 +2,63 @@ use crc32fast::Hasher as Crc32;
 use flate2::{Decompress, FlushDecompress, Status};
 use preflate_rs::{preflate_whole_deflate_stream, recreate_whole_deflate_stream, PreflateConfig};
 use std::convert::TryInto;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_cancel() {
+    CANCEL_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub fn reset_cancel() {
+    CANCEL_REQUESTED.store(false, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_cancelled() -> bool {
+    CANCEL_REQUESTED.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub fn total_system_ram_bytes() -> u64 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 && st.ull_total_phys > 0 {
+        st.ull_total_phys
+    } else {
+        16 * 1024 * 1024 * 1024
+    }
+}
+
+#[cfg(not(windows))]
+pub fn total_system_ram_bytes() -> u64 {
+    16 * 1024 * 1024 * 1024
+}
 
 pub const MAGIC_V11: &[u8; 4] = b"NS11";
 pub const MAGIC: &[u8; 4] = b"NS12";
@@ -7182,7 +7237,7 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
             let lit_len = best_m_start - lit_start;
             let dist = best_m_start - best_p_start;
             if literals.capacity() == 0 {
-                literals.reserve(n);
+                literals.reserve(n / 2);
             }
             literals.extend_from_slice(&data[lit_start..best_m_start]);
             matches.push((lit_len, dist, best_mlen));
@@ -9327,7 +9382,19 @@ where
         on_progress(1, 1, c.len(), total_bytes);
         blocks.push(b);
     } else {
-        let workers = max_threads.min(total_blocks);
+        let ram_gb = total_system_ram_bytes() / (1024 * 1024 * 1024);
+        let ram_worker_cap = if eff_block_size >= 16 * 1024 * 1024 {
+            if ram_gb < 12 {
+                4
+            } else if ram_gb < 20 {
+                8
+            } else {
+                max_threads
+            }
+        } else {
+            max_threads
+        };
+        let workers = max_threads.min(ram_worker_cap).min(total_blocks).max(1);
         let next_idx = AtomicUsize::new(0);
         let results: Vec<Mutex<Option<Vec<u8>>>> = (0..total_blocks).map(|_| Mutex::new(None)).collect();
         let chunks_ref = &chunks;
@@ -9342,6 +9409,9 @@ where
             for _ in 0..workers {
                 s.spawn(move || {
                     loop {
+                        if is_cancelled() {
+                            break;
+                        }
                         let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
                         if idx >= total_blocks {
                             break;
@@ -9357,8 +9427,13 @@ where
                 });
             }
         });
+        if is_cancelled() {
+            return (Vec::new(), stats);
+        }
         for slot in results {
-            blocks.push(slot.into_inner().unwrap().unwrap());
+            if let Some(b) = slot.into_inner().unwrap() {
+                blocks.push(b);
+            }
         }
     }
 

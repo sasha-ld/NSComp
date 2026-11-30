@@ -156,7 +156,8 @@ async fn pack_archive(
     password: Option<String>,
 ) -> Result<GuiPackResult, String> {
     let mode = parse_mode(&algo);
-    let block_size = block_mb.clamp(1, 32) * 1_048_576;
+    let block_size = block_mb.clamp(1, 64) * 1_048_576;
+    nscomp::codec::reset_cancel();
     tauri::async_runtime::spawn_blocking(move || {
         let paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
         let out = PathBuf::from(&output_path);
@@ -217,6 +218,7 @@ async fn extract_archive(
     dest_dir: String,
     password: Option<String>,
 ) -> Result<GuiExtractResult, String> {
+    nscomp::codec::reset_cancel();
     tauri::async_runtime::spawn_blocking(move || {
         let arc = PathBuf::from(&archive_path);
         let dest = PathBuf::from(&dest_dir);
@@ -484,7 +486,13 @@ fn start_drag_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn cancel_operation() {
+    nscomp::codec::request_cancel();
+}
+
+#[tauri::command]
 fn close_window(app: AppHandle) -> Result<(), String> {
+    nscomp::codec::request_cancel();
     if let Some(w) = app.get_webview_window("main") {
         w.close().map_err(|e| e.to_string())?;
     }
@@ -522,6 +530,7 @@ fn main() {
             minimize_window,
             toggle_maximize_window,
             start_drag_window,
+            cancel_operation,
             close_window
         ])
         .run(tauri::generate_context!())

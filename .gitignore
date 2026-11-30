@@ -2,6 +2,7 @@
 /gui/src-tauri/target/
 /shell-ext/target/
 /installer/cert/
+/installer/msix/Assets/
 /dist/
 *.exe
 *.pdb

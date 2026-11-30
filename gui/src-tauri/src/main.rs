@@ -325,22 +325,34 @@ fn open_in_explorer(path: String) -> Result<(), String> {
 struct StartupArgs {
     mode: String, // "none" | "open" | "queue" | "pack" | "extract-here" | "extract-folder"
     path: Option<String>,
+    paths: Vec<String>,
     output_path: Option<String>,
     compact: bool,
 }
 
-fn build_default_nsc_path(src: &str) -> String {
-    let trimmed = src.trim_end_matches(|c| c == '\\' || c == '/');
+fn build_default_nsc_path(srcs: &[String]) -> String {
+    let first = srcs.first().map(|s| s.as_str()).unwrap_or("");
+    let trimmed = first.trim_end_matches(|c| c == '\\' || c == '/');
     let p = PathBuf::from(trimmed);
     let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let stem = if p.is_dir() {
+    let stem = if srcs.len() > 1 {
+        parent
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "archive".to_string())
+    } else if p.is_dir() {
         p.file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "archive".to_string())
     } else {
-        p.file_stem().or_else(|| p.file_name())
-    }
-    .map(|s| s.to_string_lossy().to_string())
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| "archive".to_string());
+        p.file_stem()
+            .or_else(|| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "archive".to_string())
+    };
 
     let mut candidate = parent.join(format!("{}.nsc", stem));
     let mut n = 2usize;
@@ -370,19 +382,22 @@ fn parse_startup_args() -> StartupArgs {
     if args.len() >= 2 {
         match args[0].as_str() {
             "--pack" => {
-                let src = args[1].clone();
-                let out = build_default_nsc_path(&src);
+                let paths = args[1..].to_vec();
+                let out = build_default_nsc_path(&paths);
                 return StartupArgs {
                     mode: "pack".into(),
-                    path: Some(src),
+                    path: paths.first().cloned(),
+                    paths,
                     output_path: Some(out),
                     compact: true,
                 };
             }
             "--queue" => {
+                let paths = args[1..].to_vec();
                 return StartupArgs {
                     mode: "queue".into(),
-                    path: Some(args[1].clone()),
+                    path: paths.first().cloned(),
+                    paths,
                     output_path: None,
                     compact: false,
                 };
@@ -392,7 +407,8 @@ fn parse_startup_args() -> StartupArgs {
                 let dest = build_extract_dest(&src, false);
                 return StartupArgs {
                     mode: "extract-here".into(),
-                    path: Some(src),
+                    path: Some(src.clone()),
+                    paths: vec![src],
                     output_path: Some(dest),
                     compact: true,
                 };
@@ -402,7 +418,8 @@ fn parse_startup_args() -> StartupArgs {
                 let dest = build_extract_dest(&src, true);
                 return StartupArgs {
                     mode: "extract-folder".into(),
-                    path: Some(src),
+                    path: Some(src.clone()),
+                    paths: vec![src],
                     output_path: Some(dest),
                     compact: true,
                 };
@@ -415,6 +432,7 @@ fn parse_startup_args() -> StartupArgs {
             return StartupArgs {
                 mode: "open".into(),
                 path: Some(first.clone()),
+                paths: vec![first.clone()],
                 output_path: None,
                 compact: false,
             };
@@ -423,6 +441,7 @@ fn parse_startup_args() -> StartupArgs {
     StartupArgs {
         mode: "none".into(),
         path: None,
+        paths: Vec::new(),
         output_path: None,
         compact: false,
     }

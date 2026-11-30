@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::{implement, w, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR};
+use windows::core::{implement, GUID, HRESULT, IUnknown, Interface, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, E_POINTER,
     HINSTANCE, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
-    CoTaskMemAlloc, IBindCtx, IClassFactory, IClassFactory_Impl,
+    CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
 };
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
@@ -27,6 +27,28 @@ const CLSID_NSCOMP_COMMAND: GUID = GUID::from_u128(0x9e4b7c31_2f8a_4d15_b6e0_7a1
 
 static DLL_MODULE: AtomicIsize = AtomicIsize::new(0);
 static DLL_LOCKS: AtomicU32 = AtomicU32::new(0);
+static DLL_OBJECTS: AtomicU32 = AtomicU32::new(0);
+
+struct DllRef;
+
+impl DllRef {
+    fn new() -> Self {
+        DLL_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Clone for DllRef {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DllRef {
+    fn drop(&mut self) {
+        DLL_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[no_mangle]
 pub extern "system" fn DllMain(
@@ -42,7 +64,7 @@ pub extern "system" fn DllMain(
 
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if DLL_LOCKS.load(Ordering::Acquire) == 0 {
+    if DLL_LOCKS.load(Ordering::Acquire) == 0 && DLL_OBJECTS.load(Ordering::Acquire) == 0 {
         S_OK
     } else {
         S_FALSE
@@ -65,7 +87,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     if *rclsid != CLSID_NSCOMP_COMMAND {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
-    let factory: IClassFactory = ClassFactory.into();
+    let factory: IClassFactory = ClassFactory(DllRef::new()).into();
     factory.query(riid, ppv)
 }
 
@@ -102,19 +124,27 @@ fn get_icon_spec() -> String {
     }
 }
 
-fn get_first_selected_path(items: Option<&IShellItemArray>) -> Option<PathBuf> {
-    let arr = items?;
-    let count = unsafe { arr.GetCount().ok()? };
-    if count == 0 {
-        return None;
+fn get_selected_paths(items: Option<&IShellItemArray>) -> Vec<PathBuf> {
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+    let Ok(count) = (unsafe { arr.GetCount() }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if let Ok(item) = unsafe { arr.GetItemAt(i) } {
+            if let Ok(pwstr) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) } {
+                if let Ok(s) = unsafe { pwstr.to_string() } {
+                    out.push(PathBuf::from(s));
+                }
+                unsafe {
+                    CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+                }
+            }
+        }
     }
-    let item = unsafe { arr.GetItemAt(0).ok()? };
-    let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok()? };
-    let s = unsafe { pwstr.to_string().ok()? };
-    unsafe {
-        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
-    }
-    Some(PathBuf::from(s))
+    out
 }
 
 fn is_nsc_archive(path: &Path) -> bool {
@@ -163,7 +193,7 @@ impl ActionKind {
 }
 
 #[implement(IClassFactory)]
-struct ClassFactory;
+struct ClassFactory(#[allow(dead_code)] DllRef);
 
 impl IClassFactory_Impl for ClassFactory_Impl {
     fn CreateInstance(
@@ -178,7 +208,7 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         if ppvobject.is_null() || riid.is_null() {
             return Err(windows::core::Error::from(E_POINTER));
         }
-        let cmd: IExplorerCommand = RootCommand.into();
+        let cmd: IExplorerCommand = RootCommand(DllRef::new()).into();
         let hr = unsafe { cmd.query(riid, ppvobject) };
         if hr.is_ok() {
             Ok(())
@@ -198,7 +228,7 @@ impl IClassFactory_Impl for ClassFactory_Impl {
 }
 
 #[implement(IExplorerCommand)]
-struct RootCommand;
+struct RootCommand(#[allow(dead_code)] DllRef);
 
 impl IExplorerCommand_Impl for RootCommand_Impl {
     fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
@@ -222,7 +252,7 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
         psiitemarray: Option<&IShellItemArray>,
         _foktobeslow: BOOL,
     ) -> windows::core::Result<u32> {
-        if get_first_selected_path(psiitemarray).is_some() {
+        if !get_selected_paths(psiitemarray).is_empty() {
             Ok(ECS_ENABLED.0 as u32)
         } else {
             Ok(ECS_HIDDEN.0 as u32)
@@ -243,22 +273,23 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
 
     fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
         let cmds: Vec<IExplorerCommand> = vec![
-            SubCommand(ActionKind::OpenNsc).into(),
-            SubCommand(ActionKind::ExtractHere).into(),
-            SubCommand(ActionKind::ExtractFolder).into(),
-            SubCommand(ActionKind::PackQuick).into(),
-            SubCommand(ActionKind::PackQueue).into(),
+            SubCommand(ActionKind::OpenNsc, DllRef::new()).into(),
+            SubCommand(ActionKind::ExtractHere, DllRef::new()).into(),
+            SubCommand(ActionKind::ExtractFolder, DllRef::new()).into(),
+            SubCommand(ActionKind::PackQuick, DllRef::new()).into(),
+            SubCommand(ActionKind::PackQueue, DllRef::new()).into(),
         ];
         Ok(SubCommandEnum {
             cmds,
             index: AtomicU32::new(0),
+            _dll: DllRef::new(),
         }
         .into())
     }
 }
 
 #[implement(IExplorerCommand)]
-struct SubCommand(ActionKind);
+struct SubCommand(ActionKind, #[allow(dead_code)] DllRef);
 
 impl IExplorerCommand_Impl for SubCommand_Impl {
     fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
@@ -282,14 +313,15 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
         psiitemarray: Option<&IShellItemArray>,
         _foktobeslow: BOOL,
     ) -> windows::core::Result<u32> {
-        let Some(path) = get_first_selected_path(psiitemarray) else {
+        let paths = get_selected_paths(psiitemarray);
+        if paths.is_empty() {
             return Ok(ECS_HIDDEN.0 as u32);
-        };
-        let is_nsc = is_nsc_archive(&path);
+        }
+        let single_nsc = paths.len() == 1 && is_nsc_archive(&paths[0]);
         let visible = if self.0.is_archive_action() {
-            is_nsc
+            single_nsc
         } else {
-            !is_nsc
+            !single_nsc
         };
         Ok(if visible {
             ECS_ENABLED.0 as u32
@@ -303,28 +335,35 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
         psiitemarray: Option<&IShellItemArray>,
         _pbc: Option<&IBindCtx>,
     ) -> windows::core::Result<()> {
-        let Some(path) = get_first_selected_path(psiitemarray) else {
+        let paths = get_selected_paths(psiitemarray);
+        if paths.is_empty() {
             return Ok(());
-        };
+        }
         let Some(exe) = get_gui_exe_path() else {
             return Ok(());
         };
         let mut cmd = Command::new(exe);
         match self.0 {
             ActionKind::PackQuick => {
-                cmd.arg("--pack").arg(&path);
+                cmd.arg("--pack");
+                for p in &paths {
+                    cmd.arg(p);
+                }
             }
             ActionKind::PackQueue => {
-                cmd.arg("--queue").arg(&path);
+                cmd.arg("--queue");
+                for p in &paths {
+                    cmd.arg(p);
+                }
             }
             ActionKind::OpenNsc => {
-                cmd.arg(&path);
+                cmd.arg(&paths[0]);
             }
             ActionKind::ExtractHere => {
-                cmd.arg("--extract-here").arg(&path);
+                cmd.arg("--extract-here").arg(&paths[0]);
             }
             ActionKind::ExtractFolder => {
-                cmd.arg("--extract-folder").arg(&path);
+                cmd.arg("--extract-folder").arg(&paths[0]);
             }
         }
         let _ = cmd.spawn();
@@ -344,6 +383,8 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
 struct SubCommandEnum {
     cmds: Vec<IExplorerCommand>,
     index: AtomicU32,
+    #[allow(dead_code)]
+    _dll: DllRef,
 }
 
 impl IEnumExplorerCommand_Impl for SubCommandEnum_Impl {
@@ -400,12 +441,8 @@ impl IEnumExplorerCommand_Impl for SubCommandEnum_Impl {
         Ok(SubCommandEnum {
             cmds: self.cmds.clone(),
             index: AtomicU32::new(self.index.load(Ordering::Relaxed)),
+            _dll: DllRef::new(),
         }
         .into())
     }
-}
-
-#[allow(dead_code)]
-fn _unused_w_check() -> PCWSTR {
-    w!("NSComp")
 }

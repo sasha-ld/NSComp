@@ -1173,7 +1173,8 @@
       if (compactStartTs > 0) cElapsed.textContent = fmtElapsed(Date.now() - compactStartTs);
     }
 
-    async function runCompactPack(srcPath, outPath) {
+    async function runCompactPack(srcPaths, outPath) {
+      const inputs = Array.isArray(srcPaths) ? srcPaths : [srcPaths];
       isCompactMode = true;
       document.body.classList.add('compact-mode');
       cTargetName.textContent = outPath.split(/[\\/]/).pop() || outPath;
@@ -1182,7 +1183,7 @@
       startCompactTimer();
       try {
         const res = await invoke('pack_archive', {
-          inputs: [srcPath],
+          inputs,
           outputPath: outPath,
           algo: 'auto',
           blockMb: 32,
@@ -1465,15 +1466,16 @@
     });
 
     invoke('get_startup_args').then((arg) => {
-      if (arg && arg.path) {
+      if (arg && (arg.path || (arg.paths && arg.paths.length))) {
+        const paths = (arg.paths && arg.paths.length) ? arg.paths : [arg.path];
         if (arg.mode === 'pack' && arg.output_path) {
-          runCompactPack(arg.path, arg.output_path);
+          runCompactPack(paths, arg.output_path);
         } else if ((arg.mode === 'extract-here' || arg.mode === 'extract-folder') && arg.output_path) {
-          runCompactExtract(arg.path, arg.output_path, null);
+          runCompactExtract(paths[0], arg.output_path, null);
         } else if (arg.mode === 'queue') {
-          addPathsToQueue([arg.path], true);
+          addPathsToQueue(paths, true);
         } else if (arg.mode === 'open') {
-          addPathsToQueue([arg.path], false);
+          addPathsToQueue([paths[0]], false);
         }
       }
     }).catch(() => {});

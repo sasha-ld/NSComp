@@ -4354,6 +4354,7 @@ struct LzDpModel {
     align_probs: [DualProb; 16],    // младшие 4 бита для слотов >= 14 (LSB-first)
 
     // v0.28.0: Q20 LogMix2 + 17-pt SSE (включается при lz_flags & 4 != 0)
+    fast_price: bool,
     lit_prev: Vec<[DualProb; 256]>, // 256 контекстов (Order-1 по полному prev_byte)
     is_match_prev: [DualProb; 64],  // prev_byte >> 2
     mix_is_match: [LogMix2; 12],
@@ -4385,6 +4386,7 @@ impl LzDpModel {
             spec_pos: [[DualProb::new(2048); 32]; 10],
             align_probs: [DualProb::new(2048); 16],
 
+            fast_price: false,
             lit_prev: if use_q20_sse { vec![[DualProb::new(2048); 256]; 256] } else { Vec::new() },
             is_match_prev: [DualProb::new(1024); 64],
             mix_is_match: [LogMix2::new(768, 256); 12],
@@ -4705,9 +4707,27 @@ impl LzDpModel {
         let mut sym = 1usize;
         let mut pr = 0u32;
         if self.use_q20_sse {
-            let lut = log_lut();
             let p_prev = &self.lit_prev[prev_byte as usize];
             let mut matched = state >= 7;
+            if self.fast_price {
+                for i in (0..8).rev() {
+                    let bit = ((lit >> i) & 1) != 0;
+                    let idx = if matched {
+                        let mb = ((match_byte >> i) & 1) as usize;
+                        ((1 + mb) << 8) + sym
+                    } else {
+                        sym
+                    };
+                    let pm = (probs[idx].prob() + p_prev[sym].prob()) >> 1;
+                    pr += pt.prob_bit_price(pm, bit);
+                    if matched && (bit as usize) != (((match_byte >> i) & 1) as usize) {
+                        matched = false;
+                    }
+                    sym = (sym << 1) | (bit as usize);
+                }
+                return pr;
+            }
+            let lut = log_lut();
             for i in (0..8).rev() {
                 let bit = ((lit >> i) & 1) != 0;
                 let bit_idx = 7 - i;
@@ -4771,11 +4791,17 @@ impl LzDpModel {
     fn is_match_price(&self, pt: &LzPriceTable, state: usize, pos_state: usize, prev_byte: u8, bit: bool) -> u32 {
         let idx = state * self.pos_states + pos_state;
         if self.use_q20_sse {
-            let (pm, _, _) = self.mix_is_match[state].predict(
-                log_lut(),
-                self.is_match[idx].prob(),
-                self.is_match_prev[(prev_byte >> 2) as usize].prob(),
-            );
+            let pm = if self.fast_price {
+                (self.is_match[idx].prob() * 3 + self.is_match_prev[(prev_byte >> 2) as usize].prob()) >> 2
+            } else {
+                self.mix_is_match[state]
+                    .predict(
+                        log_lut(),
+                        self.is_match[idx].prob(),
+                        self.is_match_prev[(prev_byte >> 2) as usize].prob(),
+                    )
+                    .0
+            };
             pt.prob_bit_price(pm, bit)
         } else {
             pt.bit_price(&self.is_match[idx], bit)
@@ -5221,6 +5247,8 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
 
     lz_flags |= 4; // v0.28.0: Q20 LogMix2 + 17-pt SSE
     let mut model = LzDpModel::new(pos_states, true);
+    model.fast_price = !ultra;
+    let opt_buf = if ultra { LZ_OPT_BUF } else { 128usize };
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut reps = [1usize; 4];
     let mut state = 0usize;
@@ -5276,10 +5304,13 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 let d = reps[r];
                 if d <= pos && data[pos - d] == data[pos] {
                     let l = 1 + lz_match_len(data, pos - d + 1, pos + 1, max_len0 - 1);
-                    rep_lens[r] = l;
-                    if l > best_rep_len {
-                        best_rep_len = l;
-                        best_rep = r;
+                    // В формате short_rep существует только для r == 0; 1-байтный rep[1..3] не должен срывать быстрый путь литерала
+                    if r == 0 || l >= 2 {
+                        rep_lens[r] = l;
+                        if l > best_rep_len {
+                            best_rep_len = l;
+                            best_rep = r;
+                        }
                     }
                 }
             }
@@ -5291,6 +5322,16 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             indexed_up_to = pos + 1;
         }
 
+        // На шумных участках в Auto отсекаем случайные далёкие 4-байтные коллизии, чтобы не входить вхолостую в DP
+        if noisy_auto {
+            while let Some(&(ml, md)) = matches.last() {
+                if ml == 4 && md > 16_384 {
+                    matches.pop();
+                } else {
+                    break;
+                }
+            }
+        }
         let max_m_len = matches.last().map(|x| x.0).unwrap_or(0);
 
         // Быстрый путь для длинных матчей >= nice_len (48 в Auto, 128 в Ultra)
@@ -5372,7 +5413,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             reps: [reps[0] as u32, reps[1] as u32, reps[2] as u32, reps[3] as u32],
         };
         let mut len_end = 1usize;
-        let max_cur = (n - pos).min(LZ_OPT_BUF);
+        let max_cur = (n - pos).min(opt_buf);
 
         let ps0 = pos & pos_mask;
         let prev_b0 = if pos == 0 { 0 } else { data[pos - 1] };
@@ -5609,13 +5650,14 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             let cur_reps = cur_node.reps;
             let ps = p_abs & pos_mask;
 
-            lz_find_matches(data, p_abs, &head3, &head4, &head8, &prev, chain_limit, max_dist3, &mut matches);
+            let h8_inner: &[[u32; 4]] = if ultra { &head8 } else { &[] };
+            lz_find_matches(data, p_abs, &head3, &head4, h8_inner, &prev, chain_limit, max_dist3, &mut matches);
             if p_abs >= indexed_up_to {
                 insert_idx(p_abs, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
                 indexed_up_to = p_abs + 1;
             }
 
-            let max_rem = (n - p_abs).min(LZ_MAX_LEN).min(LZ_OPT_BUF - cur);
+            let max_rem = (n - p_abs).min(LZ_MAX_LEN).min(opt_buf - cur);
             if max_rem == 0 {
                 break;
             }
@@ -5917,7 +5959,6 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                     pos += 1;
                 }
                 1 => {
-                    lit_streak = 0;
                     model.enc_is_match(&mut rc, state, ps, pb, true);
                     model.enc_is_rep(&mut rc, state, true);
                     model.enc_is_rep0(&mut rc, state, true);
@@ -5926,7 +5967,11 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                     pos += 1;
                 }
                 2..=5 => {
-                    lit_streak = 0;
+                    if step_len < 6 {
+                        lit_streak = lit_streak.saturating_sub(step_len * 4);
+                    } else {
+                        lit_streak = 0;
+                    }
                     let r = (kind - 2) as usize;
                     model.enc_is_match(&mut rc, state, ps, pb, true);
                     model.enc_is_rep(&mut rc, state, true);
@@ -5960,7 +6005,11 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                     pos += step_len;
                 }
                 _ => {
-                    lit_streak = 0;
+                    if step_len < 6 {
+                        lit_streak = lit_streak.saturating_sub(step_len * 4);
+                    } else {
+                        lit_streak = 0;
+                    }
                     model.enc_is_match(&mut rc, state, ps, pb, true);
                     model.enc_is_rep(&mut rc, state, false);
                     model.match_len.encode(&mut rc, step_len, ps);
@@ -6735,11 +6784,18 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 || (n <= 524_288 && !is_arch)
                 || (has_precomp && !is_arch)
                 || (is_pdf && !is_arch)
-                || (!is_arch && (is_float32_block(data) || choose_byte_shuffle_stride(data) > 1));
+                || (!is_arch
+                    && (is_float32_block(data)
+                        || ((mode == CompressMode::Ultra || n <= 2 * 1024 * 1024)
+                            && choose_byte_shuffle_stride(data) > 1)));
 
             let mut best_mode = 0u8;
             let mut best_len = n;
             let mut best_owned: Option<Vec<u8>> = None;
+
+            if is_cancelled() {
+                return Vec::new();
+            }
 
             if let Some(p_lz) = p_lz_dp {
                 if p_lz.len() < best_len {
@@ -7187,6 +7243,9 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let limit = n - 8;
 
     while i <= limit {
+        if (i & 0xFFFFF) == 0 && is_cancelled() {
+            return None;
+        }
         // SWAR-пропуск 8 байт за итерацию, если ни у одного байта не выполняется (b & 0x1F) == 0
         let w = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
         let m = w & 0x1F1F_1F1F_1F1F_1F1F;

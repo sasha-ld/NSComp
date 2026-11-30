@@ -572,21 +572,28 @@ fn e8e9_should_apply(data: &[u8]) -> bool {
     if n < 16_384 {
         return false;
     }
-    let mut hits = 0usize;
+    let mut real_hits = 0usize;
+    let mut zero_hits = 0usize;
     let mut i = 0usize;
     while i + 5 <= n {
         let op = data[i];
         if op == 0xE8 || op == 0xE9 {
-            let hi = data[i + 4];
-            if hi == 0x00 || hi == 0xFF {
-                hits += 1;
+            let v = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]);
+            if v == 0 {
+                // Неслинкованные релокации E8 00 00 00 00 в .rlib/.lib/.o/.obj — x64_filter_pass их портит!
+                zero_hits += 1;
+            } else {
+                let hi = data[i + 4];
+                if hi == 0x00 || hi == 0xFF {
+                    real_hits += 1;
+                }
             }
             i += 5;
         } else {
             i += 1;
         }
     }
-    hits >= 64 && hits * 2000 >= n
+    real_hits >= 64 && real_hits * 2000 >= n && zero_hits.saturating_mul(3) < real_hits
 }
 
 fn e8e9_encode(buf: &mut [u8]) {
@@ -9068,7 +9075,9 @@ fn content_aware_chunks<'a>(data: &'a [u8], max_block: usize, min_block: usize) 
             let prev_ascii = 0.5 * (wins[wi - 1].ascii_ratio + wins[wi - 2].ascii_ratio);
             let next_ascii = 0.5 * (wins[wi].ascii_ratio + wins[wi + 1].ascii_ratio);
 
-            let strong_hist_shift = tv_blk >= 0.44 && tv_loc >= 0.40 && tv_ahead <= 0.34;
+            // Не режем между двумя бинарными окнами (чтобы не дробить словарь LZ-DualProb в .pdb/.rlib/.dll!)
+            let either_text = cur_ascii >= 0.65 || next_ascii >= 0.65;
+            let strong_hist_shift = either_text && tv_blk >= 0.44 && tv_loc >= 0.40 && tv_ahead <= 0.34;
             let text_bin_shift = (cur_ascii - next_ascii).abs() >= 0.35 && (prev_ascii - next_ascii).abs() >= 0.35 && tv_ahead <= 0.35;
 
             if strong_hist_shift || text_bin_shift {

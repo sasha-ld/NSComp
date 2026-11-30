@@ -327,9 +327,18 @@ where
     };
     fn ext_group(ext: &str) -> &str {
         match ext {
-            "rlib" | "rmeta" | "o" | "lib" => "_obj_lib",
+            "rlib" | "rmeta" | "o" | "obj" | "lib" => "_obj_lib",
             _ => ext,
         }
+    }
+    fn strip_cargo_hash(stem: &str) -> &str {
+        if let Some(pos) = stem.rfind('-') {
+            let suf = &stem[pos + 1..];
+            if suf.len() >= 8 && suf.len() <= 24 && suf.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return &stem[..pos];
+            }
+        }
+        stem
     }
     collected.sort_by(|a, b| {
         b.2.cmp(&a.2).then_with(|| {
@@ -355,9 +364,12 @@ where
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let base_a = strip_cargo_hash(&stem_a);
+            let base_b = strip_cargo_hash(&stem_b);
             is_incompressible_ext(&ext_a)
                 .cmp(&is_incompressible_ext(&ext_b))
                 .then_with(|| ext_group(&ext_a).cmp(ext_group(&ext_b)))
+                .then_with(|| base_a.cmp(base_b))
                 .then_with(|| stem_a.cmp(&stem_b))
                 .then_with(|| ext_a.cmp(&ext_b))
                 .then_with(|| a.0.cmp(&b.0))

@@ -24,7 +24,18 @@ fn win_long_path(p: &Path) -> PathBuf {
     } else {
         std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf())
     };
-    let norm = abs.to_string_lossy().replace('/', r"\");
+    // Лексически нормализуем '.' и '..', т.к. префикс \\?\ в ядре Windows отключает их разбор (иначе os error 123)
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    let norm = clean.to_string_lossy().replace('/', r"\");
     if let Some(rest) = norm.strip_prefix(r"\\") {
         PathBuf::from(format!(r"\\?\UNC\{}", rest))
     } else {
@@ -523,8 +534,14 @@ where
         }
         let base_done = *processed_bytes;
         let chunk_len_uncomp = buf.len();
-        let (comp, st) = codec::compress_bytes_with_progress(buf, mode, block_size, |db, tb, dbytes, _| {
-            let cur = (base_done + dbytes).min(total_bytes_usize);
+        let (comp, st) = codec::compress_bytes_with_progress(buf, mode, block_size, |db, tb, dbytes, tbytes| {
+            // Масштабируем прогресс пропорционально исходному чанку (до LRM), чтобы % и МБ/с не занижались при сильной дедупликации
+            let scaled = if tbytes > 0 {
+                ((chunk_len_uncomp as u128 * dbytes as u128) / tbytes as u128) as usize
+            } else {
+                0
+            };
+            let cur = (base_done + scaled).min(total_bytes_usize);
             on_progress(db, tb, cur, total_bytes_usize.max(1));
         });
         if codec::is_cancelled() {
@@ -1554,6 +1571,9 @@ where
             advance_dirs_and_empty(&mut entry_idx, &mut verified_files);
 
             for cidx in 0..chunk_count {
+                if codec::is_cancelled() {
+                    return Err("Операция отменена пользователем".into());
+                }
                 let mut clen_buf = [0u8; 4];
                 reader
                     .read_exact(&mut clen_buf)

@@ -4875,6 +4875,7 @@ fn lz_find_matches(
     head8: &[[u32; 4]],
     prev: &[u32],
     chain_limit: usize,
+    max_dist3: usize,
     out: &mut Vec<(usize, usize)>,
 ) {
     out.clear();
@@ -4885,17 +4886,23 @@ fn lz_find_matches(
     }
     let mut best_len = 2usize;
 
-    let p3 = head3[lz_hash3(data, pos)];
-    if p3 != u32::MAX {
-        let p = p3 as usize;
-        if p < pos {
-            let dist = pos - p;
-            if dist <= 8192 && data[p] == data[pos] && data[p + 1] == data[pos + 1] && data[p + 2] == data[pos + 2] {
-                let l = 3 + lz_match_len(data, p + 3, pos + 3, max_len - 3);
-                out.push((l, dist));
-                best_len = l;
-                if best_len == max_len {
-                    return;
+    if max_dist3 > 0 {
+        let p3 = head3[lz_hash3(data, pos)];
+        if p3 != u32::MAX {
+            let p = p3 as usize;
+            if p < pos {
+                let dist = pos - p;
+                if dist <= max_dist3
+                    && data[p] == data[pos]
+                    && data[p + 1] == data[pos + 1]
+                    && data[p + 2] == data[pos + 2]
+                {
+                    let l = 3 + lz_match_len(data, p + 3, pos + 3, max_len - 3);
+                    out.push((l, dist));
+                    best_len = l;
+                    if best_len == max_len {
+                        return;
+                    }
                 }
             }
         }
@@ -5225,7 +5232,8 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
     let mut matches: Vec<(usize, usize)> = Vec::with_capacity(64);
     let mut actions: Vec<(u8, usize, usize)> = Vec::with_capacity(LZ_OPT_BUF);
 
-    let insert_idx = |p: usize, head3: &mut [u32], head4: &mut [u32], head8: &mut [[u32; 4]], prev: &mut [u32]| {
+    let nice_len = if ultra { 128usize } else { 48usize };
+    let insert_idx = |p: usize, skip_odd_h8: bool, head3: &mut [u32], head4: &mut [u32], head8: &mut [[u32; 4]], prev: &mut [u32]| {
         if p + 3 <= n {
             head3[lz_hash3(data, p)] = p as u32;
         }
@@ -5234,7 +5242,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             prev[p & LZ_PREV_MASK] = head4[h4];
             head4[h4] = p as u32;
         }
-        if !head8.is_empty() && p + 8 <= n {
+        if !head8.is_empty() && (!skip_odd_h8 || (p & 1) == 0) && p + 8 <= n {
             let s = &mut head8[lz_hash8(data, p)];
             s[3] = s[2];
             s[2] = s[1];
@@ -5244,15 +5252,20 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
     };
 
     while pos < n {
+        if (pos & 0xFFFF) == 0 && is_cancelled() {
+            return Vec::new();
+        }
+        let noisy_auto = !ultra && lit_streak >= 32;
         if indexed_up_to < pos {
             for p in indexed_up_to..pos {
-                insert_idx(p, &mut head3, &mut head4, &mut head8, &mut prev);
+                insert_idx(p, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
             }
             indexed_up_to = pos;
         }
 
         // На высокоэнтропийных участках без матчей (lit_streak >= 64) снижаем глубину до 8; Normal -> 48, Ultra -> 96
         let chain_limit = if lit_streak >= 64 { 8 } else if ultra { 96 } else { 48 };
+        let max_dist3 = if ultra { 8192 } else if noisy_auto { 0 } else { 1024 };
         let max_len0 = (n - pos).min(LZ_MAX_LEN);
 
         let mut rep_lens = [0usize; 4];
@@ -5272,16 +5285,16 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             }
         }
 
-        lz_find_matches(data, pos, &head3, &head4, &head8, &prev, chain_limit, &mut matches);
+        lz_find_matches(data, pos, &head3, &head4, &head8, &prev, chain_limit, max_dist3, &mut matches);
         if pos >= indexed_up_to {
-            insert_idx(pos, &mut head3, &mut head4, &mut head8, &mut prev);
+            insert_idx(pos, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
             indexed_up_to = pos + 1;
         }
 
         let max_m_len = matches.last().map(|x| x.0).unwrap_or(0);
 
-        // Быстрый путь для длинных матчей >= 128
-        if best_rep_len >= 128 || max_m_len >= 128 {
+        // Быстрый путь для длинных матчей >= nice_len (48 в Auto, 128 в Ultra)
+        if best_rep_len >= nice_len || max_m_len >= nice_len {
             lit_streak = 0;
             let ps = pos & pos_mask;
             let prev_byte = if pos == 0 { 0 } else { data[pos - 1] };
@@ -5596,9 +5609,9 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             let cur_reps = cur_node.reps;
             let ps = p_abs & pos_mask;
 
-            lz_find_matches(data, p_abs, &head3, &head4, &head8, &prev, chain_limit, &mut matches);
+            lz_find_matches(data, p_abs, &head3, &head4, &head8, &prev, chain_limit, max_dist3, &mut matches);
             if p_abs >= indexed_up_to {
-                insert_idx(p_abs, &mut head3, &mut head4, &mut head8, &mut prev);
+                insert_idx(p_abs, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
                 indexed_up_to = p_abs + 1;
             }
 
@@ -5607,7 +5620,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
                 break;
             }
 
-            if matches.last().map(|x| x.0).unwrap_or(0) >= 128 {
+            if matches.last().map(|x| x.0).unwrap_or(0) >= nice_len {
                 len_end = cur;
                 break;
             }
@@ -9361,7 +9374,7 @@ where
             return false;
         }
         if lrm_active {
-            return true;
+            return precomp_significant;
         }
         let b_end = b_start + len;
         precomp_ranges.iter().any(|&(s, e)| s < b_end && e > b_start)
@@ -9379,6 +9392,9 @@ where
     if total_blocks == 1 {
         let (b_start, c) = chunks[0];
         let b = compress_block_mode(c, mode, block_has_precomp(b_start, c.len()), rays_per_block);
+        if is_cancelled() {
+            return (Vec::new(), stats);
+        }
         on_progress(1, 1, c.len(), total_bytes);
         blocks.push(b);
     } else {

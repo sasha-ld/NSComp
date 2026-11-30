@@ -116,6 +116,7 @@ async fn open_archive_info(
     archive_path: String,
     password: Option<String>,
 ) -> Result<GuiArchiveInfo, String> {
+    nscomp::codec::reset_cancel();
     tauri::async_runtime::spawn_blocking(move || {
         let p = PathBuf::from(&archive_path);
         let info = archive::list_any_archive(&p, password.as_deref())?;
@@ -265,6 +266,7 @@ async fn test_archive(
     archive_path: String,
     password: Option<String>,
 ) -> Result<GuiExtractResult, String> {
+    nscomp::codec::reset_cancel();
     tauri::async_runtime::spawn_blocking(move || {
         let arc = PathBuf::from(&archive_path);
         let t0 = Instant::now();

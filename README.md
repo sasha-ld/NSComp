@@ -5,7 +5,9 @@
 A fast, lossless file archiver in pure Rust built around an original forward-looking post-BWT transform **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** (proposed by **A. Ksenofontov, 2026**) paired with a hybrid **`LZ-DualProb`** binary engine.
 
 ## Key Features
-- **Hybrid `NS12` Compression Engine (`v0.29.0`, 100% backward-compatible with `v0.18–v0.28` and `NS11`):**
+- **Hybrid `NS12` Compression Engine (`v0.30.0`, 100% backward-compatible with `v0.18–v0.29` and `NS11`):**
+  - **Quantized LLM Weights (`GGUF`) → `NS-GGUF` (`mode = 9`, `v0.30.0`):**
+    - Self-detecting multi-threaded block codec for **`Q4_K`** (144 B superblocks, deterministic `q_zero` nibble context) and **`Q6_K`** (210 B superblocks, signed `FP16` scale + ZigZag `i8` + reconstructed 6-bit weights) — works across **all chunks** of multi-GB `.gguf` models without requiring a `"GGUF"` header (`16.5–18.3 MiB/s/core`, **2×+ more bytes saved than `7-Zip`** on `Qwen3.6-35B-Q4_K_M`!)
   - **Text / JSON / Code / Office / PDF / PNG / WAV / Float32 / x86-64 & ARM64 Code → `BWT-NS v3.1` (`mode = 7`, `mode = 8` Multi-Ray, `mode = 5`, `mode = 6`):**
     - BWT run-collapsing + `pos + 1` skip + tuned `NUM_CAP = 0` (Pre-LZP/XML) / `2` (text/JSON) / `3` (shuffled) / `5` (`BCJ-Planar` binary) + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + **Order-2 Markov `last_after2[prev2, prev]` + Order-1 `last_after[prev]`** priority scoring
     - **Q20 Logistic Mixers (`LogMix2/3/4`) + 17-point SSE** (`v0.28.0`) + adaptive binary tree `rank_bits[oct][node]` + 3-bit `r0_hist`/`run_hist`/`num_hist` + character-class `run_digit`/`run_cont`
@@ -29,21 +31,22 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
   - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
   - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
 - **Speed/Ratio Presets (`v0.27–v0.29`, CLI `-m fast|normal|ultra` & Desktop GUI dropdown):** `Fast` (`4 MB` greedy `LZ-DualProb`, no precomp), `Normal` (`32 MB` balanced `Auto` + `BWT-NS v3.1` + `GetOptimum + head8`), `Ultra` (`64 MB` full `GetOptimum + head8 + Rep0 bridges` for maximum ratio).
-- **Minimalist Granite Desktop GUI (Tauri v2, Virtual Scroll for 100k+ files, Lucide icons, dark/light theme)** + **native Windows 11 top-level Explorer Context Menu (`IExplorerCommand` COM DLL + Sparse MSIX)** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.29.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
+- **Minimalist Granite Desktop GUI (Tauri v2, Virtual Scroll for 100k+ files, Lucide icons, dark/light theme)** + **native Windows 11 top-level Explorer Context Menu (`IExplorerCommand` COM DLL + Sparse MSIX, supporting `.nsc/.zip/.7z/.tar/.tar.gz/.tgz`)** + **selective 1-file/folder extraction with `< 1 ms` chunk seek** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.30.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
 ## Prior Art & Originality
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Order-2/Order-1 Markov `last_after2[prev2, prev]` / `last_after[prev]`.
 
 ## Benchmarks (`v0.26–v0.29` vs `7-Zip`)
 
-### Real-World Multi-GB Benchmarks (`v0.29.0`, 1-click Explorer Context Menu vs `7-Zip`)
+### Real-World Multi-GB Benchmarks (`v0.29–v0.30`, 1-click Explorer Context Menu vs `7-Zip`)
 
-| Workload | Raw Size | `7-Zip` | **`NSComp v0.29.0`** | vs `7-Zip` |
+| Workload | Raw Size | `7-Zip` | **`NSComp v0.30.0`** | vs `7-Zip` |
 |---|---:|---:|---:|---:|
+| **`skpress_2021.pst`** (Outlook mailbox) | `11.00 GiB` | `3.05 GiB` (`3 197 266 KB`) | **`1.52 GiB` (`1 597 476 KB`)** | **`−1.53 GiB` (−50.04%, 2.00× smaller!)** |
 | **7× Outlook `.pst` Mailboxes** (`2018–2024`) | `43.76 GiB` | `9.72 GiB` (`10 192 744 KB`) | **`5.52 GiB` (`5 783 799 KB`)** | **`−4.20 GiB` (−43.26%!)** |
 | **Rust + Tauri + Svelte Project** (`20 880` files) | `9.74 GiB` | `985.16 MiB` (`1 008 804 KB`) | **`893.11 MiB` (`914 543 KB`)** | **`−92.05 MiB` (−9.34%)** *(214.8 MiB/s CRC32)* |
 | **`mmproj-Qwen3.6-35B-A3B-BF16.gguf`** (`BF16`) | `861.0 MiB` | `600.2 MiB` (`614 603 KB`) | **`563.4 MiB` (`576 878 KB`)** | **`−36.84 MiB` (−6.14%)** |
-| **`Qwen3.6-35B-A3B-Q4_K_M.gguf`** (`Q4_K_M`) | `19.71 GiB` | `19.19 GiB` (`20 125 258 KB`) | **`19.07 GiB` (`19 998 115 KB`)** | **`−124.16 MiB`** *(+23.3% more bytes saved)* |
+| **`Qwen3.6-35B-A3B-Q4_K_M.gguf`** (`Q4_K_M`) | `19.71 GiB` | `19.19 GiB` (`20 125 258 KB`) | **`18.66 GiB` (`19 569 018 KB`)** | **`−543.2 MiB`** *(1.05 GiB saved, **2.02×** `7-Zip`!)* |
 
 ### 22-File Mixed Real-World Corpus (`3.10 GB`, vs `7-Zip -mx=9`, `-b 32`)
 Across 22 mixed real-world files (JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp`** achieves a **clean sweep of `22 / 22` (`100%`) wins** over **`7-Zip -mx=9`** and saves **`−288.7 MB` (`−15.24%`)** in total archive size (`1 605.3 MB` vs `1 894.0 MB`, further improved in `v0.28–v0.29` with `Q20 LogMix + SSE`):

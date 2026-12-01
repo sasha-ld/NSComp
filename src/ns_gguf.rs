@@ -243,7 +243,8 @@ fn detect_q4k_phase(data: &[u8]) -> Option<usize> {
         for r in 0..63 {
             let b1 = sample[r * 144 + p + 1];
             let b3 = sample[r * 144 + p + 3];
-            if (b1 & 0x80) == 0 && b1 <= 0x48 && (b3 & 0x80) == 0 && b3 <= 0x48 {
+            // Маскируем знаковый бит (0x7F), т.к. в llama.cpp FP16-масштабы могут иметь знак
+            if (b1 & 0x7F) <= 0x48 && (b3 & 0x7F) <= 0x48 {
                 ok += 1;
             }
         }
@@ -275,7 +276,8 @@ fn detect_q6k_phase(data: &[u8]) -> Option<usize> {
         let mut ok = 0usize;
         for r in 0..47 {
             let b = sample[r * 210 + p + 209];
-            if (b & 0x80) == 0 && b <= 0x48 {
+            // В llama.cpp FP16 d у Q6_K знаковый (0x00, 0x01, 0x80, 0x81...), поэтому проверяем (b & 0x7F) <= 0x48
+            if (b & 0x7F) <= 0x48 {
                 ok += 1;
             }
         }
@@ -286,8 +288,7 @@ fn detect_q6k_phase(data: &[u8]) -> Option<usize> {
                 let h11 = entropy_at(&sample[p..], 210, 11, 47);
                 let h12 = entropy_at(&sample[p..], 210, 12, 47);
                 let h13 = entropy_at(&sample[p..], 210, 13, 47);
-                let h195 = entropy_at(&sample[p..], 210, 195, 47);
-                if h10 > 4.6 && h11 > 4.6 && h12 > 4.6 && h13 > 4.6 && h195 < h10 {
+                if h10 > 4.6 && h11 > 4.6 && h12 > 4.6 && h13 > 4.6 {
                     return Some((start + p) % 210);
                 }
             }
@@ -537,7 +538,12 @@ pub fn decode_gguf_block(payload: &[u8], orig_n: usize) -> Result<Vec<u8>, Strin
         GGUF_KIND_Q6K => 210usize,
         _ => return Err(format!("Неизвестный тип блока NS-GGUF: {}", kind)),
     };
-    if head >= stride || tail >= stride || head + tail > orig_n || 3 + head + tail > payload.len() {
+    if orig_n > 128 * 1024 * 1024
+        || head >= stride
+        || tail >= stride
+        || head + tail > orig_n
+        || 3 + head + tail + 5 > payload.len()
+    {
         return Err("Некорректные границы блока NS-GGUF".into());
     }
     let body_len = orig_n - head - tail;

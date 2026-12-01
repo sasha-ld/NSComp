@@ -6685,7 +6685,14 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             if p.len() < n { wrap_block(n, 2, &p) } else { wrap_block(n, 0, data) }
         }
         CompressMode::Fast => {
-            // Быстрый режим: жадный LZ-DualProb (без DP GetOptimum и BWT) + LZP-4
+            // Быстрый режим: NS-GGUF (быстрее и плотнее Fast LZ на Q4_K/Q6_K) + жадный LZ-DualProb + LZP-4
+            if let Some((gguf_kind, gguf_phase)) = crate::ns_gguf::detect_gguf_block(data) {
+                if let Some(p_gguf) = crate::ns_gguf::encode_gguf_block(data, gguf_kind, gguf_phase) {
+                    if p_gguf.len() < n * 99 / 100 {
+                        return wrap_block(n, 9, &p_gguf);
+                    }
+                }
+            }
             match classify_noise(data) {
                 NoiseClass::PureNoise => return wrap_block(n, 0, data),
                 NoiseClass::MixedTailNoise => {
@@ -6702,7 +6709,14 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             }
         }
         CompressMode::BwtNs => {
-            // Максимальный режим: пробуем BWT-NS v3 (cap 0/2/3) и LZ-DualProb GetOptimum и берём минимум!
+            // Максимальный режим: проверяем NS-GGUF, BWT-NS v3 (cap 0/2/3) и LZ-DualProb GetOptimum и берём минимум!
+            if let Some((gguf_kind, gguf_phase)) = crate::ns_gguf::detect_gguf_block(data) {
+                if let Some(p_gguf) = crate::ns_gguf::encode_gguf_block(data, gguf_kind, gguf_phase) {
+                    if p_gguf.len() < n * 99 / 100 {
+                        return wrap_block(n, 9, &p_gguf);
+                    }
+                }
+            }
             let (filtered, flags, esc) = apply_bwt_prefilters(data);
             let (bwt, primary) = bwt_encode(&filtered);
             let (mut best_ns_mode, mut best_p) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, num_rays);
@@ -6761,7 +6775,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             // Проверяем ДО classify_noise, т.к. Q6_K имеет высокую байтовую энтропию (~7.94 бит/байт).
             if let Some((gguf_kind, gguf_phase)) = crate::ns_gguf::detect_gguf_block(data) {
                 if let Some(p_gguf) = crate::ns_gguf::encode_gguf_block(data, gguf_kind, gguf_phase) {
-                    if p_gguf.len() < n * 97 / 100 {
+                    if p_gguf.len() < n * 99 / 100 {
                         return wrap_block(n, 9, &p_gguf);
                     }
                 }

@@ -1545,7 +1545,11 @@ where
             f.read_exact(&mut tlen_buf)
                 .map_err(|_| "Повреждённый размер оглавления NSCA".to_string())?;
             let toc_len = u32::from_le_bytes(tlen_buf) as usize;
-            if (toc_len as u64) > archive_size {
+            if toc_offset
+                .checked_add(4 + toc_len as u64)
+                .map(|end| end > archive_size)
+                .unwrap_or(true)
+            {
                 return Err("Некорректный размер оглавления NSCA".into());
             }
             let mut toc_buf = vec![0u8; toc_len];
@@ -1567,11 +1571,15 @@ where
             let mut solid_cursor = 0u64;
             let mut extracted_files = 0usize;
             let mut extracted_bytes = 0u64;
+            let mut matched_any = false;
             let mut max_wanted_end = 0u64;
             let mut wanted_total_bytes = 0u64;
 
             for (idx, e) in entries.iter().enumerate() {
                 let want = matches_any_filter(&e.path, &filters);
+                if want {
+                    matched_any = true;
+                }
                 if e.is_dir {
                     ranges.push((solid_cursor, solid_cursor));
                     if want {
@@ -1611,6 +1619,9 @@ where
             }
 
             if wanted_indices.is_empty() {
+                if !matched_any {
+                    return Err("Указанный путь не найден в архиве".into());
+                }
                 on_progress(1, 1, 1, 1);
                 return Ok((extracted_files, 0));
             }
@@ -1895,7 +1906,60 @@ where
         return Ok((extracted_files, extracted_bytes));
     }
 
-    // Fallback (7z / однофайловый NS12)
+    // 4. 7Z selective (не распаковывает весь архив целиком!)
+    if nread >= 6 && &head[0..6] == b"7z\xBC\xAF\x27\x1C" {
+        let pass_obj = match password.filter(|p| !p.is_empty()) {
+            Some(p) => sevenz_rust::Password::from(p),
+            None => sevenz_rust::Password::empty(),
+        };
+        let mut sz = sevenz_rust::SevenZReader::open(path, pass_obj).map_err(|e| {
+            let s = e.to_string();
+            if s.to_lowercase().contains("password") || s.to_lowercase().contains("decrypt") {
+                "PASSWORD_REQUIRED".into()
+            } else {
+                format!("Ошибка открытия 7Z: {}", s)
+            }
+        })?;
+        let mut extracted_files = 0usize;
+        let mut extracted_bytes = 0u64;
+        let mut matched_any = false;
+        on_progress(0, 1, 0, 1);
+        sz.for_each_entries(|entry, reader| {
+            if codec::is_cancelled() {
+                return Err(sevenz_rust::Error::Other("Операция отменена пользователем".into()));
+            }
+            if !matches_any_filter(entry.name(), &filters) {
+                if !entry.is_directory() {
+                    let _ = io::copy(reader, &mut io::sink())?;
+                }
+                return Ok(true);
+            }
+            matched_any = true;
+            let rel = sanitize_rel_path(entry.name())
+                .map_err(|e| sevenz_rust::Error::Other(e.into()))?;
+            let target = dest_dir.join(rel);
+            if entry.is_directory() {
+                fs::create_dir_all(win_long_path(&target))?;
+            } else {
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(win_long_path(p))?;
+                }
+                let mut out_f = create_output_file(&target)?;
+                let copied = io::copy(reader, &mut out_f)?;
+                extracted_files += 1;
+                extracted_bytes += copied;
+            }
+            Ok(true)
+        })
+        .map_err(|e| format!("Ошибка выборочной распаковки 7Z: {}", e))?;
+        if !matched_any {
+            return Err("Указанный путь не найден в архиве 7Z".into());
+        }
+        on_progress(1, 1, 1, 1);
+        return Ok((extracted_files, extracted_bytes));
+    }
+
+    // Fallback (однофайловый NS12)
     extract_any_archive(path, dest_dir, password, on_progress)
 }
 

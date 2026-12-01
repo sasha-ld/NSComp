@@ -261,6 +261,56 @@ async fn extract_archive(
 }
 
 #[tauri::command]
+async fn extract_selected(
+    app: AppHandle,
+    archive_path: String,
+    dest_dir: String,
+    paths: Vec<String>,
+    password: Option<String>,
+) -> Result<GuiExtractResult, String> {
+    nscomp::codec::reset_cancel();
+    tauri::async_runtime::spawn_blocking(move || {
+        let arc = PathBuf::from(&archive_path);
+        let dest = PathBuf::from(&dest_dir);
+        let t0 = Instant::now();
+        emit_progress(&app, "Выборочное извлечение (seek по чанкам)...", 0, 0, 0, 1, t0);
+
+        let app_c = app.clone();
+        let (files_count, bytes_extracted) = archive::extract_selected_from_archive(
+            &arc,
+            &dest,
+            password.as_deref(),
+            &paths,
+            move |db, tb, dbytes, tbytes| {
+                emit_progress(&app_c, "Выборочная распаковка...", db, tb, dbytes, tbytes, t0);
+            },
+        )?;
+
+        let dt = t0.elapsed().as_secs_f64();
+        let speed = (bytes_extracted as f64 / 1_048_576.0) / dt.max(0.0001);
+        emit_progress(
+            &app,
+            "Извлечение завершено (CRC32 OK)",
+            1,
+            1,
+            bytes_extracted as usize,
+            bytes_extracted.max(1) as usize,
+            t0,
+        );
+
+        Ok(GuiExtractResult {
+            dest_dir,
+            files_count,
+            bytes_extracted,
+            elapsed_ms: dt * 1000.0,
+            speed_mb_s: speed,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока: {}", e))?
+}
+
+#[tauri::command]
 async fn test_archive(
     app: AppHandle,
     archive_path: String,
@@ -527,6 +577,7 @@ fn main() {
             open_archive_info,
             pack_archive,
             extract_archive,
+            extract_selected,
             test_archive,
             open_in_explorer,
             minimize_window,

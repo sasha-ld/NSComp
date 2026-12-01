@@ -702,4 +702,65 @@ mod tests {
             assert_eq!(d, payload1, "preset roundtrip failed");
         }
     }
+
+    #[test]
+    fn selective_extract_seek_roundtrip() {
+        let base = std::env::temp_dir().join("nscomp_test_selective");
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let sub = src.join("docs");
+        std::fs::create_dir_all(&sub).unwrap();
+        let data_a = b"alpha_payload_1234567890".repeat(200);
+        let data_b = b"beta_document_content_abcdef".repeat(300);
+        let data_c = b"gamma_ignored_file".repeat(150);
+        std::fs::write(src.join("a.txt"), &data_a).unwrap();
+        std::fs::write(sub.join("b.txt"), &data_b).unwrap();
+        std::fs::write(src.join("c.bin"), &data_c).unwrap();
+        std::fs::write(sub.join("empty.txt"), b"").unwrap();
+
+        let arc = base.join("bundle.nsc");
+        crate::archive::create_nsc_archive(
+            &[src.clone()],
+            &arc,
+            CompressMode::Fast,
+            1_048_576,
+            None,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        // 1. Извлекаем только один файл src/docs/b.txt
+        let out1 = base.join("out_one");
+        let (fc1, bytes1) = crate::archive::extract_selected_from_archive(
+            &arc,
+            &out1,
+            None,
+            &["src/docs/b.txt".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(fc1, 1);
+        assert_eq!(bytes1, data_b.len() as u64);
+        assert_eq!(std::fs::read(out1.join("src/docs/b.txt")).unwrap(), data_b);
+        assert!(!out1.join("src/a.txt").exists());
+        assert!(!out1.join("src/c.bin").exists());
+
+        // 2. Извлекаем всю подпапку src/docs (включая empty.txt)
+        let out2 = base.join("out_dir");
+        let (fc2, bytes2) = crate::archive::extract_selected_from_archive(
+            &arc,
+            &out2,
+            None,
+            &["src/docs".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(fc2, 2);
+        assert_eq!(bytes2, data_b.len() as u64);
+        assert_eq!(std::fs::read(out2.join("src/docs/b.txt")).unwrap(), data_b);
+        assert_eq!(std::fs::read(out2.join("src/docs/empty.txt")).unwrap(), b"");
+        assert!(!out2.join("src/a.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

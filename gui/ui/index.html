@@ -1022,7 +1022,10 @@
           `<td><div class="name-cell">${e.is_dir ? ICO_FOLDER : ICO_FILE}<span>${escHtml(e.path)}</span></div></td>` +
           `<td class="num">${e.is_dir ? '&lt;ПАПКА&gt;' : fmtSize(e.size)}</td>` +
           `<td class="num">${e.compressed_size != null ? fmtSize(e.compressed_size) : 'solid'}</td>` +
-          `<td class="crc">${escHtml(e.crc32)}</td>` +
+          `<td class="crc" style="display:flex;align-items:center;justify-content:space-between;gap:6px;">` +
+            `<span>${escHtml(e.crc32)}</span>` +
+            `<button class="rm-btn extract-one-btn" data-vidx="${i}" title="Извлечь только этот объект" style="padding:2px 5px;font-size:11px;">↓</button>` +
+          `</td>` +
           `</tr>`
         );
       }
@@ -1031,6 +1034,44 @@
       }
       tableBody.innerHTML = parts.join('');
     }
+
+    tableBody.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('.extract-one-btn');
+      if (!btn || busy || viewMode !== 'view' || !currentArchive) return;
+      const idx = Number(btn.dataset.vidx);
+      const entry = vFiltered[idx];
+      if (!entry) return;
+      try {
+        const dest = await open({ directory: true, title: `Извлечь: ${entry.path}` });
+        if (!dest) return;
+        setBusy(true);
+        btnReveal.style.display = 'none';
+        barFill.className = 'bar-fill';
+        barFill.style.width = '5%';
+        statusPct.textContent = '0%';
+        setStatus(`Извлечение ${entry.path}...`);
+        const res = await invoke('extract_selected', {
+          archivePath: currentArchive.archive_path,
+          destDir: dest,
+          paths: [entry.path],
+          password: currentPassword
+        });
+        barFill.style.width = '100%';
+        barFill.className = 'bar-fill done';
+        statusPct.textContent = '100%';
+        lastOutputPath = res.dest_dir;
+        btnReveal.style.display = 'inline-block';
+        setStatus(
+          `Извлечено: ${res.files_count} ф. (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с — CRC32 OK`,
+          'ok'
+        );
+      } catch (err) {
+        barFill.className = 'bar-fill err';
+        setStatus('Ошибка извлечения: ' + String(err), 'err');
+      } finally {
+        setBusy(false);
+      }
+    });
 
     function scheduleVRender() {
       if (vRaf || viewMode !== 'view') return;

@@ -22,7 +22,7 @@ fn print_usage() {
     println!("Многофайловые архивы (папки, CRC32, пароль на просмотр и распаковку):");
     println!("  nscomp a  <out.nsc> <file_or_dir...> [-m fast|normal|ultra] [-b MB] [-p PASS]  Создать solid-архив");
     println!("  nscomp l  <archive> [-p PASS]                                                  Показать содержимое (.nsc/.zip/.7z/.tar.gz)");
-    println!("  nscomp x  <archive> <dest_dir> [-p PASS]                                       Извлечь архив (.nsc/.zip/.7z/.tar.gz)");
+    println!("  nscomp x  <archive> <dest_dir> [file_or_dir...] [-p PASS]                      Извлечь архив (или выбранные пути через seek)");
     println!();
     println!("Одиночный файл (сырой поток NS12, обратная совместимость с NS11):");
     println!("  nscomp c  <in> <out.nsc> [-m fast|normal|ultra] [-b MB]   Сжать (пресет: fast / normal / ultra)");
@@ -164,8 +164,14 @@ fn main() {
             }
             let arc = Path::new(positional[1]);
             let dest = Path::new(positional[2]);
+            let selected: Vec<String> = positional[3..].iter().map(|s| (*s).to_string()).collect();
             let t0 = Instant::now();
-            match archive::extract_any_archive(arc, dest, password.as_deref(), |_, _, _, _| {}) {
+            let res = if selected.is_empty() {
+                archive::extract_any_archive(arc, dest, password.as_deref(), |_, _, _, _| {})
+            } else {
+                archive::extract_selected_from_archive(arc, dest, password.as_deref(), &selected, |_, _, _, _| {})
+            };
+            match res {
                 Ok((files, bytes)) => {
                     let dt = t0.elapsed().as_secs_f64();
                     println!(

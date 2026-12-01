@@ -6757,6 +6757,15 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
         }
         CompressMode::Auto | CompressMode::Ultra => {
             let lz_level = if mode == CompressMode::Ultra { 2u8 } else { 1u8 };
+            // v0.30.0: Самодетектирующийся многопоточный NS-GGUF (mode = 9) для Q4_K (144 Б) и Q6_K (210 Б).
+            // Проверяем ДО classify_noise, т.к. Q6_K имеет высокую байтовую энтропию (~7.94 бит/байт).
+            if let Some((gguf_kind, gguf_phase)) = crate::ns_gguf::detect_gguf_block(data) {
+                if let Some(p_gguf) = crate::ns_gguf::encode_gguf_block(data, gguf_kind, gguf_phase) {
+                    if p_gguf.len() < n * 97 / 100 {
+                        return wrap_block(n, 9, &p_gguf);
+                    }
+                }
+            }
             match classify_noise(data) {
                 NoiseClass::PureNoise => return wrap_block(n, 0, data),
                 NoiseClass::MixedTailNoise => {
@@ -6946,6 +6955,14 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     }
     if mode == 8 {
         return decompress_block_bwt_ns_v31_multiray(data, pos, n);
+    }
+    if mode == 9 {
+        if *pos + _comp_len > data.len() {
+            return Err("Неожиданный конец блока NS-GGUF".into());
+        }
+        let payload = &data[*pos..*pos + _comp_len];
+        *pos += _comp_len;
+        return crate::ns_gguf::decode_gguf_block(payload, n);
     }
     if mode != 1 {
         return Err(format!("Неизвестный режим блока: {}", mode));
@@ -9527,6 +9544,7 @@ where
             1 | 3 | 5 | 6 | 7 | 8 => stats.bwt_ns += 1,
             2 => stats.lzp += 1,
             4 => stats.lz += 1,
+            9 => stats.precomp += 1,
             _ => {}
         }
         out.extend_from_slice(&block);

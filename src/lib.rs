@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod codec;
 pub mod ns_deflate;
+pub mod ns_gguf;
 pub mod ns_jpeg;
 
 #[cfg(test)]
@@ -762,5 +763,71 @@ mod tests {
         assert!(!out2.join("src/a.txt").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ns_gguf_q4k_and_q6k_roundtrip() {
+        // 1. Синтетический поток Q4_K (144 Б/суперблок) с ненулевым смещением head=17 и tail=29
+        let mut q4 = Vec::with_capacity(17 + 700 * 144 + 29);
+        q4.extend_from_slice(&[0xABu8; 17]);
+        let mut rng = 0x1234_5678u32;
+        for b in 0..700usize {
+            // FP16 d и dmin — маленькие положительные числа (b1, b3 in 0x20..0x38)
+            q4.push((b & 0xFF) as u8);
+            q4.push(0x28 + (b & 3) as u8);
+            q4.push(((b * 7) & 0xFF) as u8);
+            q4.push(0x24 + (b & 3) as u8);
+            // scales[12]
+            for j in 0..12 {
+                q4.push(((b + j * 5) & 0x3F) as u8);
+            }
+            // qs[128] — реалистичные гауссовы 4-битные веса 0..15 с пиком около 7
+            for _ in 0..128 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let a = (rng >> 24) & 15;
+                let b1 = (rng >> 20) & 15;
+                let lo = ((a + b1) >> 1) as u8;
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let c = (rng >> 24) & 15;
+                let d1 = (rng >> 20) & 15;
+                let hi = ((c + d1) >> 1) as u8;
+                q4.push(lo | (hi << 4));
+            }
+        }
+        q4.extend_from_slice(&[0xCDu8; 29]);
+        let (comp_q4, st_q4) = compress_bytes_with_progress(&q4, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert!(st_q4.precomp >= 1, "expected NS-GGUF mode=9 to trigger on Q4_K");
+        assert!(comp_q4.len() < q4.len() * 95 / 100);
+        assert_eq!(decompress_bytes_with_progress(&comp_q4, |_, _, _, _| {}).unwrap(), q4);
+
+        // 2. Синтетический поток Q6_K (210 Б/суперблок) с head=31 и tail=19
+        let mut q6 = Vec::with_capacity(31 + 500 * 210 + 19);
+        q6.extend_from_slice(&[0x55u8; 31]);
+        for b in 0..500usize {
+            // ql[128] + qh[64] (веса вокруг 32 -> qh преимущественно 0xAA / 0x55)
+            for k in 0..128 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                q6.push(((rng >> 24) as u8).wrapping_add(k as u8));
+            }
+            for _ in 0..64 {
+                q6.push(0xAA); // high 2 bits == 2 (вокруг 32)
+            }
+            // scales[16] — маленькие i8
+            for j in 0..16 {
+                q6.push(((b + j) % 9) as u8);
+            }
+            // FP16 d
+            q6.push((b & 0xFF) as u8);
+            q6.push(0x2C + (b & 3) as u8);
+        }
+        q6.extend_from_slice(&[0xEEu8; 19]);
+        let (comp_q6, st_q6) = compress_bytes_with_progress(&q6, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert!(st_q6.precomp >= 1, "expected NS-GGUF mode=9 to trigger on Q6_K");
+        assert!(comp_q6.len() < q6.len() * 85 / 100);
+        assert_eq!(decompress_bytes_with_progress(&comp_q6, |_, _, _, _| {}).unwrap(), q6);
+
+        // 3. Fuzz-защита декодера NS-GGUF
+        assert!(crate::ns_gguf::decode_gguf_block(&[99, 0, 0], 144).is_err());
+        assert!(crate::ns_gguf::decode_gguf_block(&[1, 200, 0], 144).is_err());
     }
 }

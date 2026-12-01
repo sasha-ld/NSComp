@@ -506,6 +506,7 @@ fn is_float32_block(data: &[u8]) -> bool {
     let mut plausible = 0usize;
     let mut non_zero = 0usize;
     let mut cnt_rot_b3 = [0u32; 256];
+    let mut cnt_b1 = [0u32; 256];
     for i in 0..count {
         let v = u32::from_le_bytes(sample[i * 4..i * 4 + 4].try_into().unwrap());
         let exp = (v >> 23) & 0xFF;
@@ -516,6 +517,7 @@ fn is_float32_block(data: &[u8]) -> bool {
             non_zero += 1;
         }
         cnt_rot_b3[(v.rotate_left(1) >> 24) as usize] += 1;
+        cnt_b1[sample[i * 4 + 1] as usize] += 1;
     }
 
     if plausible * 100 < count * 75 || non_zero * 4 < count {
@@ -523,13 +525,20 @@ fn is_float32_block(data: &[u8]) -> bool {
     }
     let cf = count as f64;
     let mut h_rot = 0.0f64;
+    let mut h_b1 = 0.0f64;
     for b in 0..256 {
         if cnt_rot_b3[b] > 0 {
             let p = (cnt_rot_b3[b] as f64) / cf;
             h_rot -= p * p.log2();
         }
+        if cnt_b1[b] > 0 {
+            let p = (cnt_b1[b] as f64) / cf;
+            h_b1 -= p * p.log2();
+        }
     }
-    h_rot < 4.8
+    // В паре BF16 байт b1 (биты 8..15) — такая же экспонента, как b3 (h_b1 ≈ h_rot);
+    // в настоящем FP32 байт b1 — средняя мантисса с заметно более высокой энтропией.
+    h_rot < 4.8 && h_b1 > h_rot + 1.0
 }
 
 fn float32_planar_encode(data: &[u8]) -> Vec<u8> {

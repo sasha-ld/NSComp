@@ -148,14 +148,17 @@ fn get_selected_paths(items: Option<&IShellItemArray>) -> Vec<PathBuf> {
 }
 
 fn is_nsc_archive(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    matches!(
-        ext.as_deref(),
-        Some("nsc" | "zip" | "7z" | "tar" | "tgz" | "gz")
-    )
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    lower.ends_with(".nsc")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.gz")
 }
 
 #[derive(Clone, Copy)]

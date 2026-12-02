@@ -541,20 +541,24 @@
     return { bwt: out, primary };
   }
 
-  function computeMtfZeroCount(str) {
+  function computeMtfStats(str) {
     const alpha = Array.from(new Set(str.split(''))).sort();
     const mtf = [...alpha];
-    let zeros = 0, sumIdx = 0;
+    const mtfModel = makeModel();
+    let zeros = 0, sumIdx = 0, bits = 0;
     for (const ch of str) {
       const idx = mtf.indexOf(ch);
       if (idx === 0) zeros++;
       sumIdx += idx;
+      if (mtf.length > 1) {
+        bits += encodeRankBits(mtfModel, idx, mtf.length);
+      }
       if (idx > 0) {
         mtf.splice(idx, 1);
         mtf.unshift(ch);
       }
     }
-    return { zeros, sumIdx };
+    return { zeros, sumIdx, bits, bytes: Math.ceil(bits / 8) };
   }
 
   function pushRunAB(extra) {
@@ -816,7 +820,7 @@
       rawStr, origBytes, finalBits, finalBytes, shannon,
       bwt, primary, useBwt,
       runChars, runExtra, snapshots,
-      mtf: computeMtfZeroCount(bwt)
+      mtf: computeMtfStats(bwt)
     };
   }
 
@@ -901,6 +905,11 @@
     const saved = 100 - ratio;
     const bpb = sim.origBytes > 0 ? (sim.finalBits / sim.origBytes) : 0;
     const curBytes = (snap.cumBits / 8).toFixed(1);
+    const mtfDiffBits = sim.finalBits - sim.mtf.bits;
+    const mtfDiffPct = sim.mtf.bits > 0 ? (mtfDiffBits / sim.mtf.bits * 100) : 0;
+    const mtfDiffLabel = mtfDiffBits <= 0
+      ? `NS экономит ${(-mtfDiffBits).toFixed(1)} бит (−${(-mtfDiffPct).toFixed(1)}%)`
+      : `MTF меньше на ${mtfDiffBits.toFixed(1)} бит (+${mtfDiffPct.toFixed(1)}%)`;
     document.getElementById('sizeBanner').innerHTML = `
       <div class="size-card">
         <div class="s-lbl">Исходный размер</div>
@@ -911,6 +920,11 @@
         <div class="s-lbl">Конечный размер (NS12)</div>
         <div class="s-val">${sim.finalBytes} Б <span style="font-size:13px;font-weight:600;">(${ratio.toFixed(1)}%)</span></div>
         <div class="s-sub">${sim.finalBits.toFixed(1)} бит · ${bpb.toFixed(2)} бит/байт · ${saved >= 0 ? '−' + saved.toFixed(1) + '%' : '+' + (-saved).toFixed(1) + '%'}</div>
+      </div>
+      <div class="size-card">
+        <div class="s-lbl">NS vs классический MTF</div>
+        <div class="s-val">${sim.finalBits.toFixed(0)} <span style="font-size:14px;color:#94a3b8;font-weight:600;">vs</span> ${sim.mtf.bits.toFixed(0)} <span style="font-size:13px;font-weight:600;">бит</span></div>
+        <div class="s-sub" style="color:${mtfDiffBits <= 0 ? 'var(--green)' : 'var(--amber)'};">${mtfDiffLabel}</div>
       </div>
       <div class="size-card">
         <div class="s-lbl">Накоплено к шагу ${curStep + 1}</div>
@@ -929,10 +943,11 @@
     const zeroBitCnt = snap.symTokens.filter(t => t.zero).length;
     document.getElementById('statsArea').innerHTML = `
       <div class="stat-box">Исходный размер: <b>${sim.origBytes} Б</b> → Конечный (поток NS12): <b>${sim.finalBytes} Б</b> (${bpb.toFixed(2)} бит/байт)</div>
+      <div class="stat-box">NS vs MTF (DualProb): <b>${sim.finalBits.toFixed(1)} бит</b> (${sim.finalBytes} Б) против <b>${sim.mtf.bits.toFixed(1)} бит</b> (${sim.mtf.bytes} Б)</div>
       <div class="stat-box">Серий RLE: <b>${sim.runChars.length}</b></div>
       <div class="stat-box">Токенов op: <b>${snap.opTokens.length}</b> (NUM(0): <b>${num0Cnt}</b>)</div>
       <div class="stat-box">Токенов sym: <b>${snap.symTokens.length - zeroBitCnt}</b> (0-бит пропусков: <b>${zeroBitCnt}</b>)</div>
-      <div class="stat-box">Для сравнения MTF: <b>${sim.mtf.zeros}</b> нулей, сумма индексов <b>${sim.mtf.sumIdx}</b></div>
+      <div class="stat-box">MTF индексы: <b>${sim.mtf.zeros}</b> нулей, сумма индексов <b>${sim.mtf.sumIdx}</b></div>
     `;
   }
 

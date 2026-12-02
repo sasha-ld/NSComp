@@ -3,6 +3,10 @@ pub mod codec;
 pub mod ns_deflate;
 pub mod ns_gguf;
 pub mod ns_jpeg;
+pub mod ns_mp3;
+#[allow(dead_code)]
+mod ns_mp3_tables;
+pub mod ns_wav;
 
 #[cfg(test)]
 mod tests {
@@ -829,5 +833,147 @@ mod tests {
         // 3. Fuzz-защита декодера NS-GGUF
         assert!(crate::ns_gguf::decode_gguf_block(&[99, 0, 0], 144).is_err());
         assert!(crate::ns_gguf::decode_gguf_block(&[1, 200, 0], 144).is_err());
+    }
+
+    #[test]
+    fn ns_wav_lpc_pcm16_pcm24_and_guards() {
+        for &(ch, bps) in &[(1u8, 2u8), (2, 2), (1, 3), (2, 3)] {
+            let frames = 6000usize;
+            let mut pcm = Vec::with_capacity(frames * (ch as usize) * (bps as usize));
+            for i in 0..frames {
+                let t = i as f64 * 0.045;
+                // Включаем тихий участок (wasted/silent) и гармонический сигнал
+                let l: i32 = if i < 4096 && i >= 3500 {
+                    0
+                } else {
+                    let scale = if bps == 3 { 2_000_000.0 } else { 14_000.0 };
+                    ((t.sin() * 0.7 + (t * 2.3).cos() * 0.3) * scale) as i32
+                };
+                let r = l.wrapping_add(((t * 0.5).sin() * 200.0) as i32);
+                let vals = if ch == 2 { [l, r] } else { [l, 0] };
+                for c in 0..(ch as usize) {
+                    if bps == 2 {
+                        pcm.extend_from_slice(&(vals[c] as i16).to_le_bytes());
+                    } else {
+                        let v = (vals[c] as u32) & 0x00FF_FFFF;
+                        pcm.push((v & 0xFF) as u8);
+                        pcm.push(((v >> 8) & 0xFF) as u8);
+                        pcm.push(((v >> 16) & 0xFF) as u8);
+                    }
+                }
+            }
+            let comp = crate::ns_wav::compress_wav_lpc(&pcm, ch, bps).expect("wav lpc encode");
+            assert!(comp.len() < pcm.len() * 60 / 100, "ch={} bps={} comp={}/{}", ch, bps, comp.len(), pcm.len());
+            let dec = crate::ns_wav::decompress_wav_lpc(&comp, pcm.len(), ch, bps).expect("wav lpc decode");
+            assert_eq!(dec, pcm);
+        }
+        // Защита от битых/OOM потоков
+        assert!(crate::ns_wav::decompress_wav_lpc(&[1, 2, 3], 1024, 2, 2).is_err());
+        assert!(crate::ns_wav::decompress_wav_lpc(&[0; 16], 300 * 1024 * 1024, 2, 2).is_err());
+        assert!(crate::ns_wav::decompress_wav_lpc(&[0; 16], 1024, 3, 2).is_err());
+    }
+
+    #[test]
+    fn ns_mp3_synthetic_stream_and_guards() {
+        // Собираем 16 валидных фреймов MPEG-1 Layer III (128 kbps, 44.1 kHz, stereo -> 417 Б/фрейм)
+        let mut mp3 = Vec::new();
+        mp3.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x0a1234567890");
+        let frames_start = mp3.len();
+        for f in 0..16usize {
+            // 4-байтовый заголовок: FF FB 90 64 (MPEG-1, Layer III, no CRC, 128k, 44.1k, pad=0, joint stereo)
+            mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+            // 32-байтовый side_info (все part2_3_length = 64 бит -> 4*(64/8)=32 Б, big_values=0, count1table=1 (Table B))
+            let mut side = [0u8; 32];
+            // Записываем part2_3_length=64 (0x040) и count1table_select=1 в каждый из 4 грануло-каналов (биты 20, 79, 138, 197)
+            let set_bits = |buf: &mut [u8], bit_off: usize, val: u32, nbits: usize| {
+                for b in 0..nbits {
+                    if ((val >> (nbits - 1 - b)) & 1) != 0 {
+                        let p = bit_off + b;
+                        buf[p >> 3] |= 1u8 << (7 - (p & 7));
+                    }
+                }
+            };
+            for gc in 0..4usize {
+                let base = 20 + gc * 59;
+                set_bits(&mut side, base, 64, 12);     // part2_3_length = 64 bits
+                set_bits(&mut side, base + 58, 1, 1);  // count1table_select = 1 (Table B: 1111 = all-zero quad)
+            }
+            mp3.extend_from_slice(&side);
+            // 381 Б main_data слот (417 - 4 - 32): 32 Б 0xFF (нулевые квады Table B) + 349 Б предсказуемого паттерна
+            mp3.extend_from_slice(&[0xFFu8; 32]);
+            for k in 0..349usize {
+                mp3.push(((f + k) & 7) as u8);
+            }
+        }
+        assert!(crate::ns_mp3::probe_mp3_stream(&mp3, frames_start, 1_048_576).is_some());
+        let (comp, st) = compress_bytes_with_progress(&mp3, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert!(st.precomp >= 1, "expected NS-MP3 precomp to trigger");
+        assert!(comp.len() < mp3.len() * 50 / 100);
+        assert_eq!(decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap(), mp3);
+
+        // Защита от битых/OOM потоков NS-MP3
+        assert!(crate::ns_mp3::decompress_mp3_stream(&[1, 0, 0], 4096).is_err());
+        assert!(crate::ns_mp3::decompress_mp3_stream(&[99; 16], 4096).is_err());
+        assert!(crate::ns_mp3::decompress_mp3_stream(&[1; 16], 300 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn security_tar_symlink_plain_gz_and_opaque_fast_path() {
+        let base = std::env::temp_dir().join(format!("nscomp_sec_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Защита от TarSlip (симлинк внутри TAR должен отклоняться!)
+        let evil_tar = base.join("evil.tar");
+        {
+            let f = fs::File::create(&evil_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_cksum();
+            b.append_link(&mut hdr, "escape", "/etc/passwd").unwrap();
+            b.finish().unwrap();
+        }
+        let out_evil = base.join("out_evil");
+        assert!(extract_any_archive(&evil_tar, &out_evil, None, |_, _, _, _| {}).is_err());
+
+        // 2. Обычный одиночный .gz (НЕ tar.gz) распаковывается чисто
+        let plain_gz = base.join("dump.txt.gz");
+        let payload = b"Plain single-file gzip payload for NSComp verification!\n".repeat(50);
+        {
+            use std::io::Write;
+            let f = fs::File::create(&plain_gz).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            enc.write_all(&payload).unwrap();
+            enc.finish().unwrap();
+        }
+        let out_gz = base.join("out_gz");
+        let (fcnt, fbytes) = extract_any_archive(&plain_gz, &out_gz, None, |_, _, _, _| {}).unwrap();
+        assert_eq!(fcnt, 1);
+        assert_eq!(fbytes as usize, payload.len());
+        assert_eq!(fs::read(out_gz.join("dump.txt")).unwrap(), payload);
+
+        // 3. Быстрый RAW-путь для .mp4 в solid-архиве + побитовая целостность
+        let src = base.join("mix");
+        fs::create_dir_all(&src).unwrap();
+        let mut fake_mp4 = vec![0u8; 200_000];
+        let mut rng = 0x1234_5678u32;
+        for b in &mut fake_mp4 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (rng >> 24) as u8;
+        }
+        let text_data = b"Hello NSComp solid archive! ".repeat(500);
+        fs::write(src.join("clip.mp4"), &fake_mp4).unwrap();
+        fs::write(src.join("notes.txt"), &text_data).unwrap();
+        let arc = base.join("mix.nsc");
+        let summary = create_nsc_archive(&[src], &arc, CompressMode::Auto, 1_048_576, None, |_, _, _, _| {}).unwrap();
+        assert!(summary.stats.raw >= 1, "expected opaque .mp4 chunk to take fast RAW path");
+        let out_mix = base.join("out_mix");
+        extract_any_archive(&arc, &out_mix, None, |_, _, _, _| {}).unwrap();
+        assert_eq!(fs::read(out_mix.join("mix/clip.mp4")).unwrap(), fake_mp4);
+        assert_eq!(fs::read(out_mix.join("mix/notes.txt")).unwrap(), text_data);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

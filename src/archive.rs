@@ -166,12 +166,51 @@ fn derive_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_rel_path(raw: &str) -> Result<PathBuf, String> {
     let normalized = raw.replace('\\', "/");
     let mut out = PathBuf::new();
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(seg) => out.push(seg),
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.contains(':') || s.contains('\0') {
+                    return Err(format!("Небезопасный символ в пути архива: {}", raw));
+                }
+                if s.ends_with('.') || s.ends_with(' ') || is_windows_reserved_name(&s) {
+                    return Err(format!("Недопустимое имя файла в архиве: {}", raw));
+                }
+                out.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!("Небезопасный путь в архиве: {}", raw));
@@ -379,15 +418,32 @@ where
         }
     }
 
-    // Сначала директории, потом сжимаемые файлы (сгруппированы по расширению + имени файла, чтобы дубликаты
-    // вроде package.json / index.d.ts и пары libfoo.rlib + libfoo.rmeta ложились рядом в одном чанке!),
-    // а медиа/архивы — в конец!
-    let is_incompressible_ext = |ext: &str| -> bool {
+    // Сначала директории, потом обычные сжимаемые файлы (0), затем Precomp-расширяемые контейнеры (1: docx/xlsx/pdf/zip/png),
+    // затем медиа-прекомпрессоры (2: jpg/mp3/wav/bmp), а действительно несжимаемые видео/архивы (3: mp4/mkv/7z/zst/flac) — в самый конец!
+    let is_opaque_incompressible_ext = |ext: &str| -> bool {
         matches!(
             ext,
-            "jpg" | "jpeg" | "png" | "webp" | "gif" | "mp4" | "mkv" | "avi" | "mp3" | "ogg"
-                | "flac" | "zip" | "7z" | "rar" | "gz" | "xz" | "zst" | "nsc" | "pdf"
+            "mp4" | "mkv" | "avi" | "webm" | "mov" | "ogg" | "opus" | "aac" | "flac" | "7z"
+                | "rar" | "xz" | "zst" | "avif" | "heic" | "webp" | "nsc"
         )
+    };
+    let is_precomp_expandable_ext = |ext: &str| -> bool {
+        matches!(
+            ext,
+            "docx" | "xlsx" | "pptx" | "odt" | "ods" | "epub" | "jar" | "apk" | "zip" | "gz"
+                | "pdf" | "png"
+        )
+    };
+    let ext_tier = |ext: &str| -> u8 {
+        if is_opaque_incompressible_ext(ext) {
+            3
+        } else if matches!(ext, "jpg" | "jpeg" | "mp3" | "wav" | "bmp" | "gif") {
+            2
+        } else if is_precomp_expandable_ext(ext) {
+            1
+        } else {
+            0
+        }
     };
     fn strip_cargo_hash(stem: &str) -> &str {
         if let Some(pos) = stem.rfind('-') {
@@ -441,8 +497,8 @@ where
             let (ext_b, grp_b, base_b) = file_group_and_base(&b.0);
             let parent_a = Path::new(&a.0).parent().and_then(|s| s.to_str()).unwrap_or("");
             let parent_b = Path::new(&b.0).parent().and_then(|s| s.to_str()).unwrap_or("");
-            is_incompressible_ext(&ext_a)
-                .cmp(&is_incompressible_ext(&ext_b))
+            ext_tier(&ext_a)
+                .cmp(&ext_tier(&ext_b))
                 .then_with(|| grp_a.cmp(&grp_b))
                 .then_with(|| base_a.cmp(&base_b))
                 .then_with(|| b.4.cmp(&a.4))
@@ -521,6 +577,7 @@ where
     let mut writer_handle_opt = Some(writer_handle);
 
     let flush_chunk = |buf: &mut Vec<u8>,
+                           chunk_is_opaque: bool,
                            tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
                            chunk_count: &mut u32,
                            processed_bytes: &mut usize,
@@ -534,16 +591,24 @@ where
         }
         let base_done = *processed_bytes;
         let chunk_len_uncomp = buf.len();
-        let (comp, st) = codec::compress_bytes_with_progress(buf, mode, block_size, |db, tb, dbytes, tbytes| {
-            // Масштабируем прогресс пропорционально исходному чанку (до LRM), чтобы % и МБ/с не занижались при сильной дедупликации
-            let scaled = if tbytes > 0 {
-                ((chunk_len_uncomp as u128 * dbytes as u128) / tbytes as u128) as usize
-            } else {
-                0
-            };
-            let cur = (base_done + scaled).min(total_bytes_usize);
-            on_progress(db, tb, cur, total_bytes_usize.max(1));
-        });
+        let (comp, st) = if chunk_is_opaque {
+            let raw_stream = codec::wrap_raw_stream(buf, block_size);
+            let blocks_cnt = (chunk_len_uncomp + block_size - 1) / block_size;
+            let cur = (base_done + chunk_len_uncomp).min(total_bytes_usize);
+            on_progress(blocks_cnt, blocks_cnt, cur, total_bytes_usize.max(1));
+            (raw_stream, BlockStats { raw: blocks_cnt, ..BlockStats::default() })
+        } else {
+            codec::compress_bytes_with_progress(buf, mode, block_size, |db, tb, dbytes, tbytes| {
+                // Масштабируем прогресс пропорционально исходному чанку (до LRM), чтобы % и МБ/с не занижались при сильной дедупликации
+                let scaled = if tbytes > 0 {
+                    ((chunk_len_uncomp as u128 * dbytes as u128) / tbytes as u128) as usize
+                } else {
+                    0
+                };
+                let cur = (base_done + scaled).min(total_bytes_usize);
+                on_progress(db, tb, cur, total_bytes_usize.max(1));
+            })
+        };
         if codec::is_cancelled() {
             return Err("Операция отменена пользователем".into());
         }
@@ -571,6 +636,9 @@ where
         Ok(())
     };
 
+    let mut chunk_is_opaque = false;
+    let mut chunk_has_expandable = false;
+
     let run_res: Result<PackSummary, String> = (|| {
         for (rel_path, full_path, is_dir, mtime, est_len) in collected {
             if codec::is_cancelled() {
@@ -587,21 +655,46 @@ where
                     crc32: 0,
                 });
             } else {
-                let (_, grp, base) = file_group_and_base(&rel_path);
+                let (ext, grp, base) = file_group_and_base(&rel_path);
+                let file_is_opaque = is_opaque_incompressible_ext(&ext);
+                let file_is_expandable = is_precomp_expandable_ext(&ext);
                 let gkey = (grp, base);
                 let est_usize = est_len.min(usize::MAX as u64) as usize;
                 let group_changed = prev_gkey.as_ref().map(|p| p != &gkey).unwrap_or(false);
+                // Для Precomp-расширяемых контейнеров (docx/xlsx/pdf/zip/png) держим потолок 96-128 МиБ,
+                // чтобы их распакованные XML не упирались в 512 МиБ лимит precomp_encode!
+                let cur_soft = if chunk_has_expandable || file_is_expandable {
+                    solid_soft_target.min(96 * 1024 * 1024)
+                } else {
+                    solid_soft_target
+                };
+                let cur_hard = if chunk_has_expandable || file_is_expandable {
+                    solid_hard_target.min(128 * 1024 * 1024)
+                } else if file_is_opaque {
+                    solid_hard_target.min(256 * 1024 * 1024)
+                } else {
+                    solid_hard_target
+                };
                 if !solid_buf.is_empty()
-                    && ((solid_buf.len() >= solid_soft_target && group_changed && est_len != prev_file_len)
-                        || solid_buf.len().saturating_add(est_usize) > solid_hard_target)
+                    && (file_is_opaque != chunk_is_opaque
+                        || (solid_buf.len() >= cur_soft && group_changed && est_len != prev_file_len)
+                        || solid_buf.len().saturating_add(est_usize) > cur_hard)
                 {
                     flush_chunk(
                         &mut solid_buf,
+                        chunk_is_opaque,
                         write_tx_opt.as_ref().unwrap(),
                         &mut chunk_count,
                         &mut processed_bytes,
                         &mut total_stats,
                     )?;
+                    chunk_has_expandable = false;
+                }
+                if solid_buf.is_empty() {
+                    chunk_is_opaque = file_is_opaque;
+                }
+                if file_is_expandable {
+                    chunk_has_expandable = true;
                 }
                 prev_gkey = Some(gkey);
                 prev_file_len = est_len;
@@ -628,18 +721,20 @@ where
 
                     let mut off = 0usize;
                     while off < n {
-                        let space = solid_hard_target.saturating_sub(solid_buf.len()).max(1);
+                        let space = cur_hard.saturating_sub(solid_buf.len()).max(1);
                         let take = space.min(n - off);
                         solid_buf.extend_from_slice(&slice[off..off + take]);
                         off += take;
-                        if solid_buf.len() >= solid_hard_target {
+                        if solid_buf.len() >= cur_hard {
                             flush_chunk(
                                 &mut solid_buf,
+                                chunk_is_opaque,
                                 write_tx_opt.as_ref().unwrap(),
                                 &mut chunk_count,
                                 &mut processed_bytes,
                                 &mut total_stats,
                             )?;
+                            chunk_has_expandable = file_is_expandable;
                         }
                     }
                 }
@@ -658,6 +753,7 @@ where
 
         flush_chunk(
             &mut solid_buf,
+            chunk_is_opaque,
             write_tx_opt.as_ref().unwrap(),
             &mut chunk_count,
             &mut processed_bytes,
@@ -1385,49 +1481,113 @@ where
         return Ok((extracted_files, extracted_bytes));
     }
 
-    // 4. 7Z
+    // 4. 7Z (потоково: sanitize_rel_path + win_long_path + is_cancelled, без двойного чтения!)
     if nread >= 6 && &head[0..6] == b"7z\xBC\xAF\x27\x1C" {
+        let pass_obj = match password.filter(|p| !p.is_empty()) {
+            Some(p) => sevenz_rust::Password::from(p),
+            None => sevenz_rust::Password::empty(),
+        };
+        let mut sz = sevenz_rust::SevenZReader::open(path, pass_obj).map_err(|e| {
+            let s = e.to_string();
+            if s.to_lowercase().contains("password") || s.to_lowercase().contains("decrypt") {
+                "PASSWORD_REQUIRED".into()
+            } else {
+                format!("Ошибка открытия 7Z: {}", s)
+            }
+        })?;
+        let mut extracted_files = 0usize;
+        let mut extracted_bytes = 0u64;
         on_progress(0, 1, 0, 1);
-        match password.filter(|p| !p.is_empty()) {
-            Some(pwd) => sevenz_rust::decompress_file_with_password(path, dest_dir, pwd.into())
-                .map_err(|e| format!("Ошибка распаковки 7Z: {}", e))?,
-            None => sevenz_rust::decompress_file(path, dest_dir).map_err(|e| {
-                let s = e.to_string();
-                if s.to_lowercase().contains("password") || s.to_lowercase().contains("decrypt") {
-                    "PASSWORD_REQUIRED".into()
-                } else {
-                    format!("Ошибка распаковки 7Z: {}", s)
+        sz.for_each_entries(|entry, reader| {
+            if codec::is_cancelled() {
+                return Err(sevenz_rust::Error::Other("Операция отменена пользователем".into()));
+            }
+            let rel = sanitize_rel_path(entry.name())
+                .map_err(|e| sevenz_rust::Error::Other(e.into()))?;
+            let target = dest_dir.join(rel);
+            if entry.is_directory() {
+                fs::create_dir_all(win_long_path(&target))?;
+            } else {
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(win_long_path(p))?;
                 }
-            })?,
-        }
+                let mut out_f = create_output_file(&target)?;
+                let copied = io::copy(reader, &mut out_f)?;
+                extracted_files += 1;
+                extracted_bytes += copied;
+            }
+            Ok(true)
+        })
+        .map_err(|e| format!("Ошибка распаковки 7Z: {}", e))?;
         on_progress(1, 1, 1, 1);
-        let info = list_any_archive(path, password)?;
-        let fcnt = info.entries.iter().filter(|e| !e.is_dir).count();
-        return Ok((fcnt, info.total_uncompressed));
+        return Ok((extracted_files, extracted_bytes));
     }
 
-    // 5. TAR.GZ / TGZ
+    // 5. TAR.GZ / TGZ или одиночный GZ
     let lower = path.to_string_lossy().to_lowercase();
     if (nread >= 2 && head[0] == 0x1F && head[1] == 0x8B) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let gz = GzDecoder::new(file);
+        let is_tar_gz = lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || {
+            // Проверяем наличие TAR-сигнатуры "ustar" по смещению 257 в распакованном потоке
+            let probe_f = open_input_file(path).map_err(|e| e.to_string())?;
+            let mut gz_probe = GzDecoder::new(probe_f);
+            let mut hdr512 = [0u8; 512];
+            let mut got = 0usize;
+            while got < 512 {
+                match gz_probe.read(&mut hdr512[got..]) {
+                    Ok(0) => break,
+                    Ok(k) => got += k,
+                    Err(_) => break,
+                }
+            }
+            got >= 263 && &hdr512[257..262] == b"ustar"
+        };
+
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
+        let mut gz = GzDecoder::new(file);
+        if !is_tar_gz {
+            // Одиночный .gz файл (например, dump.sql.gz -> dump.sql)
+            let raw_stem = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("output")
+                .strip_suffix(".gz")
+                .or_else(|| path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".GZ")))
+                .unwrap_or("output.bin");
+            let rel = sanitize_rel_path(raw_stem)?;
+            let target = dest_dir.join(rel);
+            if let Some(p) = target.parent() {
+                fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
+            }
+            let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
+            let copied = io::copy(&mut gz, &mut out_f).map_err(|e| format!("Ошибка GZ: {}", e))?;
+            on_progress(1, 1, 1, 1);
+            return Ok((1, copied));
+        }
+
         let mut tar = tar::Archive::new(gz);
         let mut extracted_files = 0usize;
         let mut extracted_bytes = 0u64;
         for entry in tar.entries().map_err(|e| format!("Ошибка TAR.GZ: {}", e))? {
+            if codec::is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
             let mut entry = entry.map_err(|e| e.to_string())?;
+            let etype = entry.header().entry_type();
+            if etype.is_symlink() || etype.is_hard_link() {
+                return Err("Небезопасная ссылка (symlink/hardlink) в TAR.GZ архиве".into());
+            }
             let rel = sanitize_rel_path(&entry.path().map_err(|e| e.to_string())?.to_string_lossy())?;
             let target = dest_dir.join(rel);
-            if entry.header().entry_type().is_dir() {
-                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            } else {
+            if etype.is_dir() {
+                fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
+            } else if etype.is_file() {
                 if let Some(p) = target.parent() {
-                    fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
                 }
-                let sz = entry.size();
-                entry.unpack(&target).map_err(|e| e.to_string())?;
+                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
+                let copied = io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
                 extracted_files += 1;
-                extracted_bytes += sz;
+                extracted_bytes += copied;
             }
         }
         on_progress(1, 1, 1, 1);
@@ -1436,24 +1596,31 @@ where
 
     // 6. TAR
     if lower.ends_with(".tar") {
-        let file = File::open(path).map_err(|e| e.to_string())?;
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
         let mut tar = tar::Archive::new(file);
         let mut extracted_files = 0usize;
         let mut extracted_bytes = 0u64;
         for entry in tar.entries().map_err(|e| format!("Ошибка TAR: {}", e))? {
+            if codec::is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
             let mut entry = entry.map_err(|e| e.to_string())?;
+            let etype = entry.header().entry_type();
+            if etype.is_symlink() || etype.is_hard_link() {
+                return Err("Небезопасная ссылка (symlink/hardlink) в TAR архиве".into());
+            }
             let rel = sanitize_rel_path(&entry.path().map_err(|e| e.to_string())?.to_string_lossy())?;
             let target = dest_dir.join(rel);
-            if entry.header().entry_type().is_dir() {
-                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            } else {
+            if etype.is_dir() {
+                fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
+            } else if etype.is_file() {
                 if let Some(p) = target.parent() {
-                    fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
                 }
-                let sz = entry.size();
-                entry.unpack(&target).map_err(|e| e.to_string())?;
+                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
+                let copied = io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
                 extracted_files += 1;
-                extracted_bytes += sz;
+                extracted_bytes += copied;
             }
         }
         on_progress(1, 1, 1, 1);
@@ -1845,7 +2012,7 @@ where
         return Ok((extracted_files, extracted_bytes));
     }
 
-    // 3. TAR.GZ / TGZ / TAR selective
+    // 3. TAR.GZ / TGZ / TAR selective (с защитой от TarSlip и поддержкой отмены)
     let lower = path.to_string_lossy().to_lowercase();
     if (nread >= 2 && head[0] == 0x1F && head[1] == 0x8B) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = open_input_file(path).map_err(|e| e.to_string())?;
@@ -1854,23 +2021,30 @@ where
         let mut extracted_files = 0usize;
         let mut extracted_bytes = 0u64;
         for entry in tar.entries().map_err(|e| format!("Ошибка TAR.GZ: {}", e))? {
+            if codec::is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
             let mut entry = entry.map_err(|e| e.to_string())?;
             let raw_name = entry.path().map_err(|e| e.to_string())?.to_string_lossy().to_string();
             if !matches_any_filter(&raw_name, &filters) {
                 continue;
             }
+            let etype = entry.header().entry_type();
+            if etype.is_symlink() || etype.is_hard_link() {
+                return Err("Небезопасная ссылка (symlink/hardlink) в TAR.GZ архиве".into());
+            }
             let rel = sanitize_rel_path(&raw_name)?;
             let target = dest_dir.join(rel);
-            if entry.header().entry_type().is_dir() {
+            if etype.is_dir() {
                 fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
-            } else {
+            } else if etype.is_file() {
                 if let Some(p) = target.parent() {
                     fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
                 }
-                let sz = entry.size();
-                entry.unpack(win_long_path(&target)).map_err(|e| e.to_string())?;
+                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
+                let copied = io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
                 extracted_files += 1;
-                extracted_bytes += sz;
+                extracted_bytes += copied;
             }
         }
         on_progress(1, 1, 1, 1);
@@ -1883,23 +2057,30 @@ where
         let mut extracted_files = 0usize;
         let mut extracted_bytes = 0u64;
         for entry in tar.entries().map_err(|e| format!("Ошибка TAR: {}", e))? {
+            if codec::is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
             let mut entry = entry.map_err(|e| e.to_string())?;
             let raw_name = entry.path().map_err(|e| e.to_string())?.to_string_lossy().to_string();
             if !matches_any_filter(&raw_name, &filters) {
                 continue;
             }
+            let etype = entry.header().entry_type();
+            if etype.is_symlink() || etype.is_hard_link() {
+                return Err("Небезопасная ссылка (symlink/hardlink) в TAR архиве".into());
+            }
             let rel = sanitize_rel_path(&raw_name)?;
             let target = dest_dir.join(rel);
-            if entry.header().entry_type().is_dir() {
+            if etype.is_dir() {
                 fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
-            } else {
+            } else if etype.is_file() {
                 if let Some(p) = target.parent() {
                     fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
                 }
-                let sz = entry.size();
-                entry.unpack(win_long_path(&target)).map_err(|e| e.to_string())?;
+                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
+                let copied = io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
                 extracted_files += 1;
-                extracted_bytes += sz;
+                extracted_bytes += copied;
             }
         }
         on_progress(1, 1, 1, 1);

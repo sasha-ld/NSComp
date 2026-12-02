@@ -1653,18 +1653,182 @@ fn sais(text: &[u32], alpha: usize) -> Vec<u32> {
     sa
 }
 
+/// Верхнеуровневый SA-IS напрямую по `&[u8]` (без аллокации `Vec<u32>` на 4*n байт и с битовой упаковкой `is_s`!):
+/// экономит ~156 МиБ ОЗУ на каждом 32-МиБ блоке и ускоряет BWT за счёт кэша L3.
+fn sais_u8(data: &[u8]) -> Vec<u32> {
+    let raw_n = data.len();
+    let n = raw_n + 1; // виртуальный стоп-символ 0 на позиции raw_n
+
+    #[inline(always)]
+    fn sym(data: &[u8], i: usize) -> usize {
+        if i < data.len() {
+            (data[i] as usize) + 1
+        } else {
+            0
+        }
+    }
+
+    let mut is_s_bits = vec![0u64; (n + 63) >> 6];
+    #[inline(always)]
+    fn get_s(bits: &[u64], i: usize) -> bool {
+        ((bits[i >> 6] >> (i & 63)) & 1) != 0
+    }
+    #[inline(always)]
+    fn set_s(bits: &mut [u64], i: usize) {
+        bits[i >> 6] |= 1u64 << (i & 63);
+    }
+
+    set_s(&mut is_s_bits, n - 1);
+    let mut next_s = true;
+    for i in (0..raw_n).rev() {
+        let ci = (data[i] as usize) + 1;
+        let cn = sym(data, i + 1);
+        let cur_s = ci < cn || (ci == cn && next_s);
+        if cur_s {
+            set_s(&mut is_s_bits, i);
+        }
+        next_s = cur_s;
+    }
+
+    let is_lms = |bits: &[u64], i: usize| -> bool { i > 0 && get_s(bits, i) && !get_s(bits, i - 1) };
+
+    let mut bucket_sizes = [0u32; 257];
+    bucket_sizes[0] = 1;
+    for &b in data {
+        bucket_sizes[(b as usize) + 1] += 1;
+    }
+
+    let get_heads = |sizes: &[u32; 257]| -> [u32; 257] {
+        let mut heads = [0u32; 257];
+        let mut sum = 0u32;
+        for i in 0..257 {
+            heads[i] = sum;
+            sum += sizes[i];
+        }
+        heads
+    };
+    let get_tails = |sizes: &[u32; 257]| -> [u32; 257] {
+        let mut tails = [0u32; 257];
+        let mut sum = 0u32;
+        for i in 0..257 {
+            sum += sizes[i];
+            tails[i] = sum;
+        }
+        tails
+    };
+
+    let induce = |sa: &mut [u32], bits: &[u64]| {
+        let mut heads = get_heads(&bucket_sizes);
+        for i in 0..n {
+            let p = sa[i];
+            if p != u32::MAX && p > 0 {
+                let prev = (p - 1) as usize;
+                if !get_s(bits, prev) {
+                    let c = (data[prev] as usize) + 1;
+                    sa[heads[c] as usize] = prev as u32;
+                    heads[c] += 1;
+                }
+            }
+        }
+        let mut tails = get_tails(&bucket_sizes);
+        for i in (0..n).rev() {
+            let p = sa[i];
+            if p != u32::MAX && p > 0 {
+                let prev = (p - 1) as usize;
+                if get_s(bits, prev) {
+                    let c = (data[prev] as usize) + 1;
+                    tails[c] -= 1;
+                    sa[tails[c] as usize] = prev as u32;
+                }
+            }
+        }
+    };
+
+    let mut sa = vec![u32::MAX; n];
+    let mut tails = get_tails(&bucket_sizes);
+    for i in 1..n {
+        if is_lms(&is_s_bits, i) {
+            let c = sym(data, i);
+            tails[c] -= 1;
+            sa[tails[c] as usize] = i as u32;
+        }
+    }
+    induce(&mut sa, &is_s_bits);
+
+    let mut lms_names = vec![u32::MAX; n];
+    let mut cur_name = 0u32;
+    let mut prev_lms = usize::MAX;
+    let mut lms_count = 0usize;
+
+    for i in 0..n {
+        let p = sa[i] as usize;
+        if is_lms(&is_s_bits, p) {
+            lms_count += 1;
+            if prev_lms != usize::MAX {
+                let mut same = true;
+                let mut d = 0usize;
+                loop {
+                    let a = prev_lms + d;
+                    let b = p + d;
+                    if sym(data, a) != sym(data, b) || get_s(&is_s_bits, a) != get_s(&is_s_bits, b) {
+                        same = false;
+                        break;
+                    }
+                    if d > 0 && (is_lms(&is_s_bits, a) || is_lms(&is_s_bits, b)) {
+                        if is_lms(&is_s_bits, a) != is_lms(&is_s_bits, b) {
+                            same = false;
+                        }
+                        break;
+                    }
+                    d += 1;
+                }
+                if !same {
+                    cur_name += 1;
+                }
+            }
+            lms_names[p] = cur_name;
+            prev_lms = p;
+        }
+    }
+
+    let mut lms_pos = Vec::with_capacity(lms_count);
+    let mut reduced = Vec::with_capacity(lms_count);
+    for i in 0..n {
+        if lms_names[i] != u32::MAX {
+            lms_pos.push(i as u32);
+            reduced.push(lms_names[i]);
+        }
+    }
+    drop(lms_names);
+
+    let lms_sa = if (cur_name as usize) + 1 < lms_count {
+        sais(&reduced, (cur_name as usize) + 1)
+    } else {
+        let mut direct = vec![0u32; lms_count];
+        for (i, &name) in reduced.iter().enumerate() {
+            direct[name as usize] = i as u32;
+        }
+        direct
+    };
+
+    sa.fill(u32::MAX);
+    let mut tails = get_tails(&bucket_sizes);
+    for i in (0..lms_count).rev() {
+        let p = lms_pos[lms_sa[i] as usize];
+        let c = sym(data, p as usize);
+        tails[c] -= 1;
+        sa[tails[c] as usize] = p;
+    }
+    induce(&mut sa, &is_s_bits);
+    sa
+}
+
 fn bwt_encode(data: &[u8]) -> (Vec<u8>, u32) {
     let n = data.len();
     if n <= 1 {
         return (data.to_vec(), 0);
     }
-    let mut text = Vec::with_capacity(n + 1);
-    for &b in data {
-        text.push((b as u32) + 1);
-    }
-    text.push(0);
-
-    let sa = sais(&text, 257);
+    let sa = sais_u8(data);
     let mut out = Vec::with_capacity(n);
     let mut primary = 0u32;
     for (i, &p) in sa.iter().enumerate() {
@@ -1694,6 +1858,26 @@ fn bwt_decode(last: &[u8], primary: u32) -> Vec<u8> {
     }
 
     let prim = primary as usize;
+    if n < (1 << 24) {
+        // Merged-TL: упаковываем (next_row << 8) | byte -> 1 случайное чтение памяти на байт вместо 2!
+        let mut lf = vec![0u32; n + 1];
+        let mut pos = starts;
+        for i in 0..n {
+            let row = if i < prim { i } else { i + 1 };
+            let b = last[i] as usize;
+            lf[row] = (pos[b] << 8) | (b as u32);
+            pos[b] += 1;
+        }
+        let mut out = vec![0u8; n];
+        let mut cur = 0usize;
+        for i in (0..n).rev() {
+            let entry = lf[cur];
+            out[i] = (entry & 0xFF) as u8;
+            cur = (entry >> 8) as usize;
+        }
+        return out;
+    }
+
     let mut lf = vec![0u32; n + 1];
     let mut pos = starts;
     for i in 0..n {
@@ -5001,7 +5185,7 @@ fn lz_find_matches(
     }
 }
 
-fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
     let mut lz_flags = 0u8;
     let owned_buf: Option<Vec<u8>> = if e8e9_should_apply(raw_data) {
         let mut b = raw_data.to_vec();
@@ -6042,7 +6226,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
     payload
 }
 
-fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
     if *pos >= data.len() {
         return Err("Неожиданный конец заголовка LZ-DualProb".into());
     }
@@ -8161,6 +8345,18 @@ enum PrecompRec {
         payload: Vec<u8>,
         orig_body_len: usize,
     },
+    WavLpc {
+        lit_len: usize,
+        channels: u8,
+        bps_bytes: u8,
+        data_len: usize,
+        payload: Vec<u8>,
+    },
+    Mp3Stream {
+        lit_len: usize,
+        orig_len: usize,
+        payload: Vec<u8>,
+    },
 }
 
 /// Разбирает заголовок GZIP (RFC 1952, 1F 8B 08) и возвращает смещение начала сырого Deflate-потока.
@@ -8296,6 +8492,17 @@ fn precomp_scan_range(data: &[u8], start: usize, end: usize, max_single: usize) 
                 continue;
             }
             i += 2;
+            continue;
+        }
+
+        if b0 == 0xFF && i + 4096 <= n && (data[i + 1] & 0xFE) == 0xFA {
+            let scan_cap = (lim.saturating_sub(i)).max(16_384).min(max_single);
+            if let Some(mp3_end) = crate::ns_mp3::probe_mp3_stream(data, i, scan_cap) {
+                hits.push(i);
+                i = mp3_end;
+                continue;
+            }
+            i += 1;
             continue;
         }
 
@@ -8622,9 +8829,54 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
             continue;
         }
 
-        // 0b. WAV PCM-16 / PCM-24 (RIFF/WAVE): Stereo Mid/Side + 2nd-order Δ² + ZigZag + Planar -> BWT-NS v2
+        // 0c2. MPEG-1 Layer III (.mp3): NS-MP3 (биективный репакер Хаффмана + bit reservoir -> DualProb RC;
+        // каждый гранул уже побитово проверен inline внутри compress_mp3_stream!)
+        if b0 == 0xFF && i + 4096 <= n && (data[i + 1] & 0xFE) == 0xFA {
+            if let Some((consumed, payload)) = crate::ns_mp3::compress_mp3_stream(&data[i..], max_single) {
+                if expanded.capacity() == 0 {
+                    expanded.reserve(n.min(4 * 1024 * 1024));
+                }
+                let lit_len = i - lit_start;
+                expanded.extend_from_slice(&data[lit_start..i]);
+                has_jpeg = true;
+                total_corr += payload.len();
+                records.push(PrecompRec::Mp3Stream {
+                    lit_len,
+                    orig_len: consumed,
+                    payload,
+                });
+                lit_start = i + consumed;
+                cur_min_i = lit_start;
+                continue;
+            }
+            continue;
+        }
+
+        // 0b. WAV PCM-16 / PCM-24 (RIFF/WAVE): NS-WAV-LPC (4-mode Stereo + LPC-12 + DualProb RC) с фоллбеком на Δ²+Planar
         if b0 == 0x52 && i + 44 <= n && &data[i..i + 4] == b"RIFF" && &data[i + 8..i + 12] == b"WAVE" {
             if let Some((data_off, usable, channels, bps_bytes)) = parse_wav_pcm(data, i) {
+                let pcm_raw = &data[data_off..data_off + usable];
+                if let Some(payload) = crate::ns_wav::compress_wav_lpc(pcm_raw, channels, bps_bytes) {
+                    if payload.len() + 32 < usable {
+                        if expanded.capacity() == 0 {
+                            expanded.reserve(n.min(4 * 1024 * 1024));
+                        }
+                        let lit_len = data_off - lit_start;
+                        expanded.extend_from_slice(&data[lit_start..data_off]);
+                        has_wav = true;
+                        total_corr += payload.len();
+                        records.push(PrecompRec::WavLpc {
+                            lit_len,
+                            channels,
+                            bps_bytes,
+                            data_len: usable,
+                            payload,
+                        });
+                        lit_start = data_off + usable;
+                        cur_min_i = lit_start;
+                        continue;
+                    }
+                }
                 if expanded.capacity() == 0 {
                     expanded.reserve(n);
                 }
@@ -8632,9 +8884,9 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 expanded.extend_from_slice(&data[lit_start..data_off]);
                 let exp_s = expanded.len();
                 let enc = if bps_bytes == 3 {
-                    wav_pcm24_encode(&data[data_off..data_off + usable], channels)
+                    wav_pcm24_encode(pcm_raw, channels)
                 } else {
-                    wav_pcm16_encode(&data[data_off..data_off + usable], channels)
+                    wav_pcm16_encode(pcm_raw, channels)
                 };
                 expanded.extend_from_slice(&enc);
                 exp_ranges.push((exp_s, expanded.len()));
@@ -8908,6 +9160,22 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
                 meta.extend_from_slice(payload);
                 write_varint(&mut meta, *orig_body_len);
             }
+            PrecompRec::WavLpc { lit_len, channels, bps_bytes, data_len, payload } => {
+                meta.push(11u8);
+                write_varint(&mut meta, *lit_len);
+                meta.push(*channels);
+                meta.push(*bps_bytes);
+                write_varint(&mut meta, *data_len);
+                write_varint(&mut meta, payload.len());
+                meta.extend_from_slice(payload);
+            }
+            PrecompRec::Mp3Stream { lit_len, orig_len, payload } => {
+                meta.push(12u8);
+                write_varint(&mut meta, *lit_len);
+                write_varint(&mut meta, *orig_len);
+                write_varint(&mut meta, payload.len());
+                meta.extend_from_slice(payload);
+            }
         }
     }
 
@@ -9157,6 +9425,44 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
                 ));
             }
             out.extend_from_slice(&body);
+        } else if kind == 11 {
+            let lit_len = read_varint(meta, &mut mpos)?;
+            if mpos + 2 > meta.len() {
+                return Err("Повреждённый заголовок NS-WAV-LPC".into());
+            }
+            let channels = meta[mpos];
+            let bps_bytes = meta[mpos + 1];
+            mpos += 2;
+            let data_len = read_varint(meta, &mut mpos)?;
+            let payload_len = read_varint(meta, &mut mpos)?;
+            if mpos + payload_len > meta.len() || data_len > orig_len {
+                return Err("Повреждённый поток NS-WAV-LPC".into());
+            }
+            let payload = &meta[mpos..mpos + payload_len];
+            mpos += payload_len;
+            if epos + lit_len > expanded.len() {
+                return Err("Неожиданный конец литералов NS-WAV-LPC".into());
+            }
+            out.extend_from_slice(&expanded[epos..epos + lit_len]);
+            epos += lit_len;
+            let decoded = crate::ns_wav::decompress_wav_lpc(payload, data_len, channels, bps_bytes)?;
+            out.extend_from_slice(&decoded);
+        } else if kind == 12 {
+            let lit_len = read_varint(meta, &mut mpos)?;
+            let expected_mp3_len = read_varint(meta, &mut mpos)?;
+            let payload_len = read_varint(meta, &mut mpos)?;
+            if mpos + payload_len > meta.len() || expected_mp3_len > orig_len {
+                return Err("Повреждённый поток NS-MP3".into());
+            }
+            let payload = &meta[mpos..mpos + payload_len];
+            mpos += payload_len;
+            if epos + lit_len > expanded.len() {
+                return Err("Неожиданный конец литералов NS-MP3".into());
+            }
+            out.extend_from_slice(&expanded[epos..epos + lit_len]);
+            epos += lit_len;
+            let decoded = crate::ns_mp3::decompress_mp3_stream(payload, expected_mp3_len)?;
+            out.extend_from_slice(&decoded);
         } else {
             return Err(format!("Неизвестный тип записи Precomp: {}", kind));
         }
@@ -9327,6 +9633,20 @@ fn content_aware_chunks<'a>(data: &'a [u8], max_block: usize, min_block: usize) 
         blk_start = end;
     }
     chunks
+}
+
+/// Быстрая упаковка заведомо несжимаемого чанка (mp4/mkv/7z/zst/flac) напрямую в валидный NS12 RAW-поток
+/// на скорости SSD без прогона Precomp и LRM.
+pub fn wrap_raw_stream(input: &[u8], block_size: usize) -> Vec<u8> {
+    let bs = block_size.max(65_536);
+    let mut out = Vec::with_capacity(13 + input.len() + (input.len() / bs + 1) * 9);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&(input.len() as u64).to_le_bytes());
+    out.push(0u8); // stream_flags = 0 (no LRM, no Precomp)
+    for c in input.chunks(bs) {
+        out.extend_from_slice(&wrap_block(c.len(), 0, c));
+    }
+    out
 }
 
 pub fn compress_bytes_with_progress<F>(

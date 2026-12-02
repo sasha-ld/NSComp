@@ -300,7 +300,7 @@
   <header>
     <div>
       <h1>NSComp (NS12) — Визуализатор алгоритма <code>BWT-NS</code></h1>
-      <p>Наглядный пошаговый разбор: <b>BWT</b> → <b>RLE</b> → <b>numbers (NUM_CAP=5, пропуск pos+1)</b> + <b>symbols (barrier + ewma_gap + last_after)</b> → <b>DualProb Range Coder</b></p>
+      <p>Наглядный пошаговый разбор: <b>BWT</b> → <b>RLE</b> → <b>numbers (пропуск pos+1)</b> + <b>symbols (barrier + ewma_gap + last_after)</b> → <b>DualProb Range Coder</b></p>
     </div>
     <div class="badge">A. Ksenofontov · NS12</div>
   </header>
@@ -316,6 +316,12 @@
         <option value='{"id":1,"ok":true},{"id":2,"ok":true}'>JSON-фрагмент</option>
         <option value="the cat sat on the mat and the rat">Текст: the cat sat...</option>
         <option value='{"user":"alex","role":"admin","active":true},{"user":"ivan","role":"admin","active":true},{"user":"olga","role":"admin","active":true}'>Длинный JSON (140 Б)</option>
+      </select>
+      <select id="numCapSelect" title="Размер ближнего окна numbers">
+        <option value="0">NUM_CAP = 0 (1 слот · XML/LZP)</option>
+        <option value="2" selected>NUM_CAP = 2 (3 слота · текст/JSON)</option>
+        <option value="3">NUM_CAP = 3 (4 слота · шаффл)</option>
+        <option value="5">NUM_CAP = 5 (6 слотов · v2/код)</option>
       </select>
       <label class="chk"><input type="checkbox" id="chkBwt" checked /> Применить BWT</label>
       <button class="primary" id="btnBuild">Запустить</button>
@@ -361,7 +367,7 @@
   <!-- numbers и symbols -->
   <div class="grid2">
     <div class="card">
-      <div class="card-title"><span style="white-space:nowrap;">3. Окно <code>numbers</code> (NUM_CAP = 5)</span><span style="font-size:11px;color:#94a3b8;white-space:nowrap;"><code>pos+1</code> пропущен!</span></div>
+      <div class="card-title"><span style="white-space:nowrap;">3. Окно <code>numbers</code> (<span id="numCapLabel">NUM_CAP = 2</span>)</span><span style="font-size:11px;color:#94a3b8;white-space:nowrap;"><code>pos+1</code> пропущен!</span></div>
       <div class="num-list" id="numbersArea"></div>
     </div>
     <div class="card">
@@ -388,7 +394,7 @@
 </div>
 
 <script>
-  const NUM_CAP = 5;
+  let NUM_CAP = 2;
 
   // Точная модель DualProb из NS12 (считает реальную стоимость в битах и байтах Range Coder)
   function makeDualProb(init12) {
@@ -955,7 +961,9 @@
     stopPlay();
     const raw = document.getElementById('inputStr').value || 'banana';
     const useBwt = document.getElementById('chkBwt').checked;
-    sim = buildSimulation(raw.slice(0, 200), useBwt);
+    NUM_CAP = Number(document.getElementById('numCapSelect').value);
+    document.getElementById('numCapLabel').textContent = `NUM_CAP = ${NUM_CAP}`;
+    sim = buildSimulation(raw.slice(0, 1200), useBwt);
     curStep = 0;
 
     document.getElementById('origView').textContent = sim.rawStr.split('').map(fmtChar).join('');
@@ -975,6 +983,7 @@
 
   document.getElementById('btnBuild').onclick = rebuild;
   document.getElementById('chkBwt').onchange = rebuild;
+  document.getElementById('numCapSelect').onchange = rebuild;
   document.getElementById('presetSelect').onchange = (e) => {
     if (e.target.value) {
       document.getElementById('inputStr').value = e.target.value;

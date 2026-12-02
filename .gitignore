@@ -14,3 +14,4 @@
 *.7z
 *.zip
 Cargo.lock
+docs/manual.html

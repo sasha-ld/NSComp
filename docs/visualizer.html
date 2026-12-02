@@ -26,7 +26,7 @@
       color: var(--text);
       font-family: "Segoe UI", system-ui, sans-serif;
     }
-    .wrap { max-width: 1140px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .wrap { max-width: min(1480px, 96vw); margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
     header {
       background: linear-gradient(135deg, #0f172a, #1e1b4b);
       border: 1px solid var(--border);
@@ -64,6 +64,8 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 12px;
     }
     .controls-row {
       display: flex;
@@ -123,7 +125,7 @@
       flex: 1 1 240px;
     }
     .stage-pill .lbl { color: var(--muted); font-size: 11px; font-family: "Segoe UI", sans-serif; margin-bottom: 3px; }
-    .stage-pill .val { color: #f8fafc; word-break: break-all; }
+    .stage-pill .val { color: #f8fafc; overflow-wrap: anywhere; }
 
     /* Объяснение текущего шага */
     .explain {
@@ -164,10 +166,10 @@
     /* Две колонки: numbers и symbols */
     .grid2 {
       display: grid;
-      grid-template-columns: 320px 1fr;
+      grid-template-columns: minmax(360px, 420px) 1fr;
       gap: 14px;
     }
-    @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+    @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
 
     .num-list { display: flex; flex-wrap: wrap; gap: 6px; }
     .num-item {
@@ -359,7 +361,7 @@
   <!-- numbers и symbols -->
   <div class="grid2">
     <div class="card">
-      <div class="card-title"><span>3. Окно <code>numbers</code> (NUM_CAP = 5)</span><span style="font-size:11px;color:#94a3b8;"><code>pos+1</code> пропущен!</span></div>
+      <div class="card-title"><span style="white-space:nowrap;">3. Окно <code>numbers</code> (NUM_CAP = 5)</span><span style="font-size:11px;color:#94a3b8;white-space:nowrap;"><code>pos+1</code> пропущен!</span></div>
       <div class="num-list" id="numbersArea"></div>
     </div>
     <div class="card">

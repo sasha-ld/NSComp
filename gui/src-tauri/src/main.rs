@@ -5,8 +5,65 @@ use nscomp::codec::{BlockStats, CompressMode};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, WindowEvent};
+
+static ACTIVE_OPS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static CLOSE_WAITER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn active_ops() -> &'static (Mutex<usize>, Condvar) {
+    ACTIVE_OPS.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+struct ActiveOpGuard;
+
+impl ActiveOpGuard {
+    fn acquire() -> Result<Self, String> {
+        let (lock, _) = active_ops();
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err("Приложение закрывается".into());
+        }
+        if *count > 0 {
+            return Err("Уже выполняется другая операция с архивом".into());
+        }
+        *count += 1;
+        // Сбрасываем флаг отмены строго под тем же мьютексом, что и begin_shutdown,
+        // и только при отсутствии других активных операций, чтобы не потерять ручную отмену.
+        nscomp::codec::reset_cancel();
+        Ok(Self)
+    }
+}
+
+impl Drop for ActiveOpGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = active_ops();
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+fn begin_shutdown_and_check_active() -> bool {
+    let (lock, _) = active_ops();
+    let count = lock.lock().unwrap_or_else(|e| e.into_inner());
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    nscomp::codec::request_cancel();
+    *count > 0
+}
+
+fn wait_for_active_ops() {
+    let (lock, cvar) = active_ops();
+    let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *count > 0 {
+        count = cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+    }
+}
 
 #[derive(Clone, Serialize)]
 struct ProgressPayload {
@@ -26,6 +83,7 @@ struct GuiEntry {
     size: u64,
     compressed_size: Option<u64>,
     crc32: String,
+    uses_aes_mac: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -116,8 +174,9 @@ async fn open_archive_info(
     archive_path: String,
     password: Option<String>,
 ) -> Result<GuiArchiveInfo, String> {
-    nscomp::codec::reset_cancel();
+    let op_guard = ActiveOpGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _op_guard = op_guard;
         let p = PathBuf::from(&archive_path);
         let info = archive::list_any_archive(&p, password.as_deref())?;
         Ok(GuiArchiveInfo {
@@ -139,6 +198,7 @@ async fn open_archive_info(
                     } else {
                         format!("{:08X}", e.crc32)
                     },
+                    uses_aes_mac: e.uses_aes_mac,
                 })
                 .collect(),
         })
@@ -158,8 +218,9 @@ async fn pack_archive(
 ) -> Result<GuiPackResult, String> {
     let mode = parse_mode(&algo);
     let block_size = block_mb.clamp(1, 64) * 1_048_576;
-    nscomp::codec::reset_cancel();
+    let op_guard = ActiveOpGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _op_guard = op_guard;
         let paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
         let out = PathBuf::from(&output_path);
         let t0 = Instant::now();
@@ -219,12 +280,13 @@ async fn extract_archive(
     dest_dir: String,
     password: Option<String>,
 ) -> Result<GuiExtractResult, String> {
-    nscomp::codec::reset_cancel();
+    let op_guard = ActiveOpGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _op_guard = op_guard;
         let arc = PathBuf::from(&archive_path);
         let dest = PathBuf::from(&dest_dir);
         let t0 = Instant::now();
-        emit_progress(&app, "Извлечение и проверка CRC32...", 0, 0, 0, 1, t0);
+        emit_progress(&app, "Извлечение архива...", 0, 0, 0, 1, t0);
 
         let app_c = app.clone();
         let (files_count, bytes_extracted) = archive::extract_any_archive(
@@ -240,7 +302,7 @@ async fn extract_archive(
         let speed = (bytes_extracted as f64 / 1_048_576.0) / dt.max(0.0001);
         emit_progress(
             &app,
-            "Извлечение завершено (CRC32 OK)",
+            "Извлечение завершено",
             1,
             1,
             bytes_extracted as usize,
@@ -268,8 +330,9 @@ async fn extract_selected(
     paths: Vec<String>,
     password: Option<String>,
 ) -> Result<GuiExtractResult, String> {
-    nscomp::codec::reset_cancel();
+    let op_guard = ActiveOpGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _op_guard = op_guard;
         let arc = PathBuf::from(&archive_path);
         let dest = PathBuf::from(&dest_dir);
         let t0 = Instant::now();
@@ -290,7 +353,7 @@ async fn extract_selected(
         let speed = (bytes_extracted as f64 / 1_048_576.0) / dt.max(0.0001);
         emit_progress(
             &app,
-            "Извлечение завершено (CRC32 OK)",
+            "Извлечение завершено",
             1,
             1,
             bytes_extracted as usize,
@@ -316,18 +379,19 @@ async fn test_archive(
     archive_path: String,
     password: Option<String>,
 ) -> Result<GuiExtractResult, String> {
-    nscomp::codec::reset_cancel();
+    let op_guard = ActiveOpGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _op_guard = op_guard;
         let arc = PathBuf::from(&archive_path);
         let t0 = Instant::now();
-        emit_progress(&app, "Проверка целостности и CRC32...", 0, 0, 0, 1, t0);
+        emit_progress(&app, "Проверка целостности архива...", 0, 0, 0, 1, t0);
 
         let app_c = app.clone();
         let (files_count, bytes_verified) = archive::test_any_archive(
             &arc,
             password.as_deref(),
             move |db, tb, dbytes, tbytes| {
-                emit_progress(&app_c, "Проверка CRC32...", db, tb, dbytes, tbytes, t0);
+                emit_progress(&app_c, "Проверка целостности...", db, tb, dbytes, tbytes, t0);
             },
         )?;
 
@@ -335,7 +399,7 @@ async fn test_archive(
         let speed = (bytes_verified as f64 / 1_048_576.0) / dt.max(0.0001);
         emit_progress(
             &app,
-            "Архив цел (CRC32 OK)",
+            "Архив цел",
             1,
             1,
             bytes_verified as usize,
@@ -353,6 +417,11 @@ async fn test_archive(
     })
     .await
     .map_err(|e| format!("Ошибка потока: {}", e))?
+}
+
+#[tauri::command]
+async fn is_directory_path(path: PathBuf) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || path.is_dir()).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -544,7 +613,6 @@ fn cancel_operation() {
 
 #[tauri::command]
 fn close_window(app: AppHandle) -> Result<(), String> {
-    nscomp::codec::request_cancel();
     if let Some(w) = app.get_webview_window("main") {
         w.close().map_err(|e| e.to_string())?;
     }
@@ -554,6 +622,23 @@ fn close_window(app: AppHandle) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if begin_shutdown_and_check_active() {
+                    // Не даём процессу завершиться посреди публикации/отката файлов:
+                    // скрываем окно и ждём штатного завершения фоновой операции.
+                    api.prevent_close();
+                    let _ = window.hide();
+                    if !CLOSE_WAITER_STARTED.swap(true, Ordering::SeqCst) {
+                        let win = window.clone();
+                        std::thread::spawn(move || {
+                            wait_for_active_ops();
+                            let _ = win.destroy();
+                        });
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let st = parse_startup_args();
             if st.compact {
@@ -575,6 +660,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_startup_args,
             open_archive_info,
+            is_directory_path,
             pack_archive,
             extract_archive,
             extract_selected,

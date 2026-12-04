@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.ru.md)
 
-A fast, lossless file archiver in pure Rust built around an original forward-looking post-BWT transform **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** (proposed by **A. Ksenofontov, 2026**) paired with a hybrid **`LZ-DualProb`** binary engine.
+A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** post-BWT scheme with barrier pruning (**A. Ksenofontov, 2026**), the **`LZ-DualProb`** binary engine, **`Precomp → BCJ(x64) → LRM`** (with XOR-bridged near-duplicate matching), and reversible container **`Precomp`**.
 
 ## Key Features
 - **Hybrid `NS12` Compression Engine (`v0.30.0`, 100% backward-compatible with `v0.18–v0.29` and `NS11`):**
@@ -33,8 +33,12 @@ A fast, lossless file archiver in pure Rust built around an original forward-loo
 - **Speed/Ratio Presets (`v0.27–v0.29`, CLI `-m fast|normal|ultra` & Desktop GUI dropdown):** `Fast` (`4 MB` greedy `LZ-DualProb`, no precomp), `Normal` (`32 MB` balanced `Auto` + `BWT-NS v3.1` + `GetOptimum + head8`), `Ultra` (`64 MB` full `GetOptimum + head8 + Rep0 bridges` for maximum ratio).
 - **Minimalist Granite Desktop GUI (Tauri v2, Virtual Scroll for 100k+ files, Lucide icons, dark/light theme)** + **native Windows 11 top-level Explorer Context Menu (`IExplorerCommand` COM DLL + Sparse MSIX, supporting `.nsc/.zip/.7z/.tar/.tar.gz/.tgz`)** + **selective 1-file/folder extraction with `< 1 ms` chunk seek** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.30.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
-## Prior Art & Originality
-`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms (whose earliest known precursor is **Distance Coding**, Edgar Binder 2000 / Deorowicz 2002). Unlike Distance Coding — which encodes unbounded forward distances up to the full block size — `BWT-NS` replaces large distances with a bounded 256-entry waiting room (`symbols`), derives a free mathematical lower bound (`barrier`) that prunes impossible candidates (yielding 0-bit resolutions when `eligible.len() == 1`), and ranks remaining candidates via `(pos - barrier) + ewma_gap[ch]` + Order-2/Order-1 Markov `last_after2[prev2, prev]` / `last_after[prev]`.
+## Prior Art & How `BWT-NS` Differs
+`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms:
+- **Distance Coding** ([Edgar Binder, 2000; reviewed in Sebastian Deorowicz's dissertation, 2003, p. 51](https://sun.aei.polsl.pl/~sdeor/pub/deo03.pdf#page=59)) already introduced looking forward after `BWT` and, in one variant, counting only unfilled positions.
+- **Distance Coding with escapes** ([Travis Gagie & Giovanni Manzini, 2008](https://www.di.unipmn.it/TechnicalReports/TR-INF-2008-03-02-UNIPMN.pdf#page=12)) explored skipping expensive long distances by emitting the escaped symbol together with its preceding run length when it returns.
+
+**How `BWT-NS` differs:** a close repeat claims an exact free slot in the short `numbers` window, while a distant repeat derives a free exact lower bound (**`barrier`**) from the upper edge of `numbers` and stores it alongside the symbol in the `symbols` waiting queue. At every intermediate step, symbols with `barrier >= pos` are pruned at zero bit cost (yielding 0-bit resolutions when `eligible.len() == 1`), and open candidates are ranked by `(pos - barrier) + ewma_gap[ch]` + Order-2/Order-1 Markov `last_after2[prev2, prev]` / `last_after[prev]`.
 
 ## Benchmarks (`v0.26–v0.29` vs `7-Zip`)
 
@@ -78,6 +82,8 @@ Across 22 mixed real-world files (JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSCo
 
 ## Build & Run
 
+Building the CLI and desktop GUI requires Rust 1.93 or later.
+
 ### CLI & Tests
 ```bash
 cargo test --release
@@ -94,6 +100,6 @@ cargo build --release
 ```
 
 ## Documentation
-- `docs/ALGORITHM.md` — public technical specification of `BWT-NS`, `NS11`, and `NSCA`
-- `docs/manual.html` — step-by-step visual guide (Russian)
+- `docs/article_habr.md` — origin story of `NSComp` (from an Excel puzzle to a multi-engine archiver, Russian)
+- `docs/ALGORITHM.md` — public technical specification of `BWT-NS`, `NS12`, and `NSCA`
 - `docs/visualizer.html` — interactive visualizer of the `numbers + symbols` algorithm

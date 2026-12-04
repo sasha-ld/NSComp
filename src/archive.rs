@@ -5,7 +5,9 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
 };
 use crc32fast::Hasher as Crc32;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::convert::TryInto;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -64,15 +66,563 @@ fn open_input_file(p: &Path) -> io::Result<File> {
     }
 }
 
-fn create_output_file(p: &Path) -> io::Result<File> {
-    let lp = win_long_path(p);
-    File::create(lp)
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn make_temp_sibling(target: &Path) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_name = format!(".nscomp_tmp_{}_{}", pid, seq);
+    match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn create_exclusive_temp_sibling(target: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..128 {
+        let p = make_temp_sibling(target);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(win_long_path(&p))
+        {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Не удалось создать уникальный временный файл",
+    ))
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    /// Эксклюзивно создаёт новый временный файл рядом с `target` (`create_new(true)`).
+    /// Гард возвращается и ставится на автоочистку в `Drop` только после успешного создания файла.
+    fn create(target: &Path) -> io::Result<(Self, File)> {
+        let (path, file) = create_exclusive_temp_sibling(target)?;
+        Ok((Self { path, armed: true }, file))
+    }
+
+    fn commit(mut self, dst: &Path) -> io::Result<()> {
+        let res = replace_file_atomic(&self.path, dst);
+        if res.is_ok() {
+            self.armed = false;
+        }
+        res
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(win_long_path(&self.path));
+        }
+    }
+}
+
+fn check_cancelled() -> Result<(), String> {
+    if codec::is_cancelled() {
+        return Err("Операция отменена пользователем".into());
+    }
+    Ok(())
+}
+
+struct CancelReader<R>(R);
+
+impl<R: Read> Read for CancelReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_cancelled().map_err(io::Error::other)?;
+        self.0.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for CancelReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        check_cancelled().map_err(io::Error::other)?;
+        self.0.seek(pos)
+    }
+}
+
+fn read_archive_to_end(path: &Path) -> Result<Vec<u8>, String> {
+    let file = open_input_file(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    CancelReader(file).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn copy_with_cancel<R: Read + ?Sized, W: Write>(reader: &mut R, writer: &mut W) -> Result<u64, String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        check_cancelled()?;
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+fn ns12_output_name(path: &Path) -> String {
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "restored.bin".into());
+    let bytes = fname.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".nsc") {
+        fname[..fname.len() - 4].to_string()
+    } else {
+        format!("{}.out", fname)
+    }
+}
+
+#[cfg(windows)]
+fn move_file_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // dw_flags = 0 (без MOVEFILE_REPLACE_EXISTING): ядро Windows атомарно отказывает,
+    // если целевой путь уже занят другим процессом!
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn delete_readonly_file_preserve_attr(path_lp: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_DISPOSITION_INFO_EX: u32 = 21;
+    const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
+    const FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0010;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct FileDispositionInfoEx {
+        flags: u32,
+    }
+
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn SetFileInformationByHandle(
+            h_file: isize,
+            file_information_class: u32,
+            lp_file_information: *const std::ffi::c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let wide: Vec<u16> = path_lp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let info = FileDispositionInfoEx {
+        flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FILE_DISPOSITION_INFO_EX,
+            (&info as *const FileDispositionInfoEx).cast(),
+            std::mem::size_of::<FileDispositionInfoEx>() as u32,
+        )
+    };
+    let err = if ok == 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+    match err {
+        None => Ok(()),
+        Some(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn is_disposition_ex_unsupported(err: &io::Error) -> bool {
+    // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50),
+    // ERROR_INVALID_PARAMETER (87), ERROR_CALL_NOT_IMPLEMENTED (120).
+    matches!(err.raw_os_error(), Some(1) | Some(50) | Some(87) | Some(120))
+}
+
+fn remove_readonly_fallback<FSet, FRem>(
+    mut set_readonly: FSet,
+    mut remove_file: FRem,
+) -> io::Result<()>
+where
+    FSet: FnMut(bool) -> io::Result<()>,
+    FRem: FnMut() -> io::Result<()>,
+{
+    set_readonly(false)?;
+    match remove_file() {
+        Ok(()) => Ok(()),
+        Err(e2) if e2.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e2) => {
+            if let Err(restore_err) = set_readonly(true) {
+                return Err(io::Error::new(
+                    e2.kind(),
+                    format!(
+                        "{}; не удалось восстановить атрибут «только чтение» ({})",
+                        e2, restore_err
+                    ),
+                ));
+            }
+            Err(e2)
+        }
+    }
+}
+
+fn remove_backup_file(path: &Path) -> io::Result<()> {
+    let lp = win_long_path(path);
+    match fs::remove_file(&lp) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            // На Windows `DeleteFileW` отказывает для файлов с атрибутом «только чтение».
+            if let Ok(meta) = fs::symlink_metadata(&lp) {
+                let base_perms = meta.permissions();
+                if base_perms.readonly() {
+                    // Сначала пытаемся удалить через FileDispositionInfoEx (IGNORE_READONLY_ATTRIBUTE),
+                    // чтобы не трогать атрибут «только чтение» у самого файла и его жёстких ссылок.
+                    #[cfg(windows)]
+                    match delete_readonly_file_preserve_attr(&lp) {
+                        Ok(()) => return Ok(()),
+                        Err(e_ex) if e_ex.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(e_ex) if !is_disposition_ex_unsupported(&e_ex) => {
+                            // При отказе в доступе, блокировке и любых других не-«не поддерживается»
+                            // ошибках не снимаем read-only, чтобы не повредить атрибуты файла/жёстких ссылок.
+                            return Err(e_ex);
+                        }
+                        Err(_) => {}
+                    }
+
+                    // Фолбэк только для ФС/ОС без FileDispositionInfoEx (например, FAT32):
+                    // временно снимаем read-only, а при неудаче удаления возвращаем атрибут обратно
+                    // и явно сообщаем, если восстановить атрибут не удалось.
+                    return remove_readonly_fallback(
+                        |ro| {
+                            let mut p = base_perms.clone();
+                            p.set_readonly(ro);
+                            fs::set_permissions(&lp, p)
+                        },
+                        || fs::remove_file(&lp),
+                    );
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+    let tmp_lp = win_long_path(tmp);
+    let dst_lp = win_long_path(dst);
+    if let Ok(meta) = fs::symlink_metadata(&dst_lp) {
+        if meta.is_dir() || is_symlink_or_reparse(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Нельзя заменить каталог или ссылку файлом: {}",
+                    dst.display()
+                ),
+            ));
+        }
+    }
+    match fs::rename(&tmp_lp, &dst_lp) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            #[cfg(windows)]
+            {
+                if let Ok(meta) = fs::symlink_metadata(&dst_lp) {
+                    if meta.is_dir() || is_symlink_or_reparse(&meta) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "Нельзя заменить каталог или ссылку файлом: {}",
+                                dst.display()
+                            ),
+                        ));
+                    }
+                    let mut moved_bak = None;
+                    for _ in 0..128 {
+                        let cand = make_temp_sibling(dst);
+                        let cand_lp = win_long_path(&cand);
+                        match move_file_no_replace(&dst_lp, &cand_lp) {
+                            Ok(()) => {
+                                moved_bak = Some((cand, cand_lp));
+                                break;
+                            }
+                            Err(me) if me.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some((bak, bak_lp)) = moved_bak {
+                        match fs::rename(&tmp_lp, &dst_lp) {
+                            Ok(()) => {
+                                if let Err(rm_err) = remove_backup_file(&bak) {
+                                    return Err(io::Error::new(
+                                        rm_err.kind(),
+                                        format!(
+                                            "Файл {} заменён, но не удалось удалить временную резервную копию {} ({})",
+                                            dst.display(),
+                                            bak.display(),
+                                            rm_err
+                                        ),
+                                    ));
+                                }
+                                return Ok(());
+                            }
+                            Err(e2) => {
+                                if let Err(rb_err) = fs::rename(&bak_lp, &dst_lp) {
+                                    return Err(io::Error::new(
+                                        e2.kind(),
+                                        format!(
+                                            "Ошибка замены {}: {}; ошибка отката ({}): резервная копия осталась в {}",
+                                            dst.display(),
+                                            e2,
+                                            rb_err,
+                                            bak.display()
+                                        ),
+                                    ));
+                                }
+                                return Err(e2);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_dir_chain_no_symlinks(dir: &Path) -> Result<(), String> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|c| c.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp);
+        match comp {
+            Component::Prefix(_) | Component::RootDir => continue,
+            _ => {}
+        }
+        if let Ok(meta) = fs::symlink_metadata(win_long_path(&cur)) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Обнаружена небезопасная символическая ссылка или junction в папке назначения: {}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_symlink_components(dest_dir: &Path, rel: &Path) -> Result<(), String> {
+    ensure_dir_chain_no_symlinks(dest_dir)?;
+    let mut cur = dest_dir.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(win_long_path(&cur)) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Обнаружена небезопасная символическая ссылка или junction по пути: {}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn zip_extra_has_aes_ae2(extra: Option<&[u8]>) -> bool {
+    let Some(mut data) = extra else {
+        return false;
+    };
+    while data.len() >= 4 {
+        let header_id = u16::from_le_bytes([data[0], data[1]]);
+        let field_len = u16::from_le_bytes([data[2], data[3]]) as usize;
+        data = &data[4..];
+        if field_len > data.len() {
+            break;
+        }
+        let payload = &data[..field_len];
+        data = &data[field_len..];
+        // WinZip AES Extra Data Field (0x9901):
+        // [0..2] = версия AE (1 = AE-1, 2 = AE-2), [2..4] = "AE", [4] = strength, [5..7] = method
+        if header_id == 0x9901 && payload.len() >= 7 && &payload[2..4] == b"AE" {
+            let ae_ver = u16::from_le_bytes([payload[0], payload[1]]);
+            return ae_ver == 2;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_zip_magic(head: &[u8], nread: usize) -> bool {
+    nread >= 4
+        && (head[0..4] == *b"PK\x03\x04"
+            || head[0..4] == *b"PK\x05\x06"
+            || head[0..4] == *b"PK\x07\x08")
+}
+
+fn is_tar_gz_file(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return true;
+    }
+    let Ok(probe_file) = open_input_file(path) else {
+        return false;
+    };
+    let mut bytes = [0u8; 512];
+    if MultiGzDecoder::new(CancelReader(probe_file)).read_exact(&mut bytes).is_err() || &bytes[257..262] != b"ustar" {
+        return false;
+    }
+    // TAR считает байты поля контрольной суммы как восемь пробелов.
+    let checksum = bytes[..148]
+        .iter()
+        .chain(&bytes[156..])
+        .map(|&b| u32::from(b))
+        .sum::<u32>()
+        + 8 * u32::from(b' ');
+    tar::Header::from_byte_slice(&bytes).cksum().is_ok_and(|stored| stored == checksum)
+}
+
+fn verify_gzip_tail(reader: &mut impl Read) -> Result<(), String> {
+    copy_with_cancel(reader, &mut io::sink())
+        .map_err(|e| format!("Ошибка контрольной суммы GZIP в TAR.GZ: {}", e))?;
+    Ok(())
+}
+
+fn plain_gz_output_name(path: &Path) -> String {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("output.bin");
+    if let Some(stem) = fname.get(..fname.len().saturating_sub(3)) {
+        if !stem.is_empty() && fname[stem.len()..].eq_ignore_ascii_case(".gz") {
+            return stem.to_string();
+        }
+    }
+    format!("{}.out", fname)
+}
+
+fn read_chunk_len(reader: &mut BufReader<File>, toc_offset: u64, cidx: u32) -> Result<usize, String> {
+    let start = reader.stream_position().map_err(|e| e.to_string())?;
+    let available = toc_offset.saturating_sub(start);
+    if available < 4 {
+        return Err(format!("Обрезанный заголовок чанка #{} в архиве NSCA", cidx));
+    }
+    let mut clen_buf = [0u8; 4];
+    reader
+        .read_exact(&mut clen_buf)
+        .map_err(|_| format!("Обрезанный заголовок чанка #{} в архиве NSCA", cidx))?;
+    let clen = u32::from_le_bytes(clen_buf) as usize;
+    let rem = available - 4;
+    if (clen as u64) > rem {
+        return Err(format!(
+            "Некорректный размер чанка #{} в архиве NSCA ({} > остатка секции данных {})",
+            cidx, clen, rem
+        ));
+    }
+    Ok(clen)
+}
+
+fn read_nsca_bytes(reader: &mut impl Read, len: usize) -> Result<Vec<u8>, String> {
+    check_cancelled()?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|e| format!("Недостаточно памяти для чтения NSCA: {}", e))?;
+    data.resize(len, 0);
+    for block in data.chunks_mut(64 * 1024) {
+        check_cancelled()?;
+        reader.read_exact(block).map_err(|e| format!("Не удалось прочитать данные NSCA: {}", e))?;
+    }
+    Ok(data)
+}
+
+fn read_bounded_chunk(reader: &mut BufReader<File>, toc_offset: u64, cidx: u32) -> Result<Vec<u8>, String> {
+    let clen = read_chunk_len(reader, toc_offset, cidx)?;
+    read_nsca_bytes(reader, clen)
+}
+
+fn ensure_chunks_end(reader: &mut BufReader<File>, toc_offset: u64) -> Result<(), String> {
+    if reader.stream_position().map_err(|e| e.to_string())? != toc_offset {
+        return Err("Лишние байты между чанками и оглавлением NSCA".into());
+    }
+    Ok(())
 }
 
 #[inline]
 fn apply_mtime(file: &File, mtime: u64) {
     if mtime > 0 {
-        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime));
+        if let Some(ts) = UNIX_EPOCH.checked_add(Duration::from_secs(mtime)) {
+            let _ = file.set_modified(ts);
+        }
     }
 }
 
@@ -99,6 +649,7 @@ pub struct ArchiveEntry {
     pub compressed_size: Option<u64>,
     pub mtime: u64,
     pub crc32: u32,
+    pub uses_aes_mac: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +694,11 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<u64, String> {
         }
         let b = data[*pos];
         *pos += 1;
-        val |= ((b & 0x7F) as u64) << shift;
+        let digit = u64::from(b & 0x7F);
+        if digit > u64::MAX >> shift {
+            return Err("Слишком большой varint в оглавлении".into());
+        }
+        val |= digit << shift;
         if (b & 0x80) == 0 {
             return Ok(val);
         }
@@ -238,28 +793,55 @@ fn serialize_toc(entries: &[ArchiveEntry]) -> Vec<u8> {
     out
 }
 
+fn checked_entries_total_size(entries: &[ArchiveEntry]) -> Result<u64, String> {
+    entries.iter().try_fold(0u64, |acc, e| {
+        acc.checked_add(e.size)
+            .ok_or_else(|| "Переполнение суммарного размера записей в архиве".to_string())
+    })
+}
+
 fn deserialize_toc(data: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
     let mut pos = 0usize;
-    let count = read_varint(data, &mut pos)? as usize;
-    // Одна запись TOC физически занимает >= 7 байт — защита от OOM на повреждённом varint
-    let mut entries = Vec::with_capacity(count.min(data.len() / 7));
+    let count = usize::try_from(read_varint(data, &mut pos)?)
+        .map_err(|_| "Некорректное число записей в оглавлении NSCA")?;
+    // Одна запись занимает не менее восьми байт, включая длину пути и CRC32.
+    if count > (data.len() - pos) / 8 {
+        return Err("Некорректное число записей в оглавлении NSCA".into());
+    }
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(count).map_err(|e| e.to_string())?;
     for _ in 0..count {
-        let plen = read_varint(data, &mut pos)? as usize;
-        if pos + plen + 1 > data.len() {
+        check_cancelled()?;
+        let plen = usize::try_from(read_varint(data, &mut pos)?)
+            .map_err(|_| "Некорректная длина пути в оглавлении NSCA")?;
+        let path_end = pos
+            .checked_add(plen)
+            .ok_or_else(|| "Переполнение длины пути в оглавлении".to_string())?;
+        if path_end.checked_add(1).map_or(true, |e| e > data.len()) {
             return Err("Повреждённая запись оглавления".into());
         }
-        let path = String::from_utf8(data[pos..pos + plen].to_vec())
+        let path = String::from_utf8(data[pos..path_end].to_vec())
             .map_err(|_| "Некорректная UTF-8 строка пути в оглавлении".to_string())?;
-        pos += plen;
-        let is_dir = data[pos] != 0;
+        pos = path_end;
+        let is_dir = match data[pos] {
+            0 => false,
+            1 => true,
+            _ => return Err("Некорректный тип записи в оглавлении NSCA".into()),
+        };
         pos += 1;
         let size = read_varint(data, &mut pos)?;
+        if is_dir && size != 0 {
+            return Err("Некорректный размер каталога в оглавлении NSCA".into());
+        }
         let mtime = read_varint(data, &mut pos)?;
-        if pos + 4 > data.len() {
+        let crc_end = pos
+            .checked_add(4)
+            .ok_or_else(|| "Повреждённый CRC32 в оглавлении".to_string())?;
+        if crc_end > data.len() {
             return Err("Повреждённый CRC32 в оглавлении".into());
         }
-        let crc32 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        pos += 4;
+        let crc32 = u32::from_le_bytes(data[pos..crc_end].try_into().unwrap());
+        pos = crc_end;
         entries.push(ArchiveEntry {
             path,
             is_dir,
@@ -267,8 +849,13 @@ fn deserialize_toc(data: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
             compressed_size: None,
             mtime,
             crc32,
+            uses_aes_mac: false,
         });
     }
+    if pos != data.len() {
+        return Err("Лишние байты в оглавлении NSCA".into());
+    }
+    checked_entries_total_size(&entries)?;
     Ok(entries)
 }
 
@@ -283,6 +870,333 @@ fn file_mtime(meta: &fs::Metadata) -> u64 {
 /// Потоково упаковывает произвольный список файлов и папок в solid-архив `.nsc` (формат NSCA Chunked + NS12).
 /// Пиковое потребление ОЗУ ограничено размером solid-чанка (~128 МБ), даже для многогигабайтных папок.
 /// Если передан `password`, шифрует каждый чанк и оглавление (имена файлов скрыты!) с помощью ChaCha20-Poly1305.
+#[cfg(windows)]
+mod win_fs_cmp {
+    use std::cmp::Ordering;
+    use std::collections::BTreeSet;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    #[repr(C)]
+    struct FileTime {
+        lo: u32,
+        hi: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    extern "system" {
+        fn CompareStringOrdinal(
+            lp_string1: *const u16,
+            cch_count1: i32,
+            lp_string2: *const u16,
+            cch_count2: i32,
+            b_ignore_case: i32,
+        ) -> i32;
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    const CSTR_LESS_THAN: i32 = 1;
+    const CSTR_EQUAL: i32 = 2;
+    const CSTR_GREATER_THAN: i32 = 3;
+
+    pub fn ordinal_cmp_ignore_case(a: &[u16], b: &[u16]) -> Ordering {
+        if a.is_empty() || b.is_empty() {
+            return a.len().cmp(&b.len());
+        }
+        let (la, lb) = match (i32::try_from(a.len()), i32::try_from(b.len())) {
+            (Ok(x), Ok(y)) => (x, y),
+            _ => return a.cmp(b),
+        };
+        match unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) } {
+            CSTR_LESS_THAN => Ordering::Less,
+            CSTR_EQUAL => Ordering::Equal,
+            CSTR_GREATER_THAN => Ordering::Greater,
+            _ => a.cmp(b),
+        }
+    }
+
+    pub fn ordinal_eq_ignore_case(a: &[u16], b: &[u16]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        ordinal_cmp_ignore_case(a, b) == Ordering::Equal
+    }
+
+    pub fn existing_file_id(p: &Path) -> Option<(u32, u64)> {
+        let f = File::open(super::win_long_path(p)).ok()?;
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), info.as_mut_ptr()) };
+        if ok == 0 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        let idx = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        Some((info.volume_serial_number, idx))
+    }
+
+    struct OrdWinPath(Vec<u16>);
+
+    impl PartialEq for OrdWinPath {
+        fn eq(&self, other: &Self) -> bool {
+            ordinal_eq_ignore_case(&self.0, &other.0)
+        }
+    }
+
+    impl Eq for OrdWinPath {}
+
+    impl PartialOrd for OrdWinPath {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for OrdWinPath {
+        fn cmp(&self, other: &Self) -> Ordering {
+            ordinal_cmp_ignore_case(&self.0, &other.0)
+        }
+    }
+
+    /// Множество имён с точным сравнением по правилам NTFS (`CompareStringOrdinal(..., TRUE)`)
+    /// и гарантированной сложностью O(log N) в худшем случае для любых Unicode-имён.
+    pub struct WinPathSet {
+        set: BTreeSet<OrdWinPath>,
+    }
+
+    impl WinPathSet {
+        pub fn new() -> Self {
+            Self {
+                set: BTreeSet::new(),
+            }
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.set.is_empty()
+        }
+
+        pub fn contains(&self, s: &str) -> bool {
+            let key = OrdWinPath(std::ffi::OsStr::new(s).encode_wide().collect());
+            self.set.contains(&key)
+        }
+
+        pub fn insert(&mut self, s: &str) -> bool {
+            let key = OrdWinPath(std::ffi::OsStr::new(s).encode_wide().collect());
+            self.set.insert(key)
+        }
+    }
+}
+
+struct PackPathSet {
+    #[cfg(windows)]
+    inner: win_fs_cmp::WinPathSet,
+    #[cfg(not(windows))]
+    inner: std::collections::HashSet<String>,
+}
+
+impl PackPathSet {
+    fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            inner: win_fs_cmp::WinPathSet::new(),
+            #[cfg(not(windows))]
+            inner: std::collections::HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, s: &str) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.insert(s)
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.insert(s.to_string())
+        }
+    }
+
+    fn contains(&self, s: &str) -> bool {
+        self.inner.contains(s)
+    }
+}
+
+fn canonical_paths_equal(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let ua: Vec<u16> = std::ffi::OsStr::new(a).encode_wide().collect();
+        let ub: Vec<u16> = std::ffi::OsStr::new(b).encode_wide().collect();
+        win_fs_cmp::ordinal_eq_ignore_case(&ua, &ub)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn canonical_path_inside_dir(file_key: &str, dir_key: &str) -> bool {
+    let prefix = format!("{}/", dir_key.trim_end_matches('/'));
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let uf: Vec<u16> = std::ffi::OsStr::new(file_key).encode_wide().collect();
+        let up: Vec<u16> = std::ffi::OsStr::new(&prefix).encode_wide().collect();
+        uf.len() >= up.len() && win_fs_cmp::ordinal_eq_ignore_case(&uf[..up.len()], &up)
+    }
+    #[cfg(not(windows))]
+    {
+        file_key.starts_with(&prefix)
+    }
+}
+
+fn is_curdir_only(raw: &str) -> bool {
+    let normalized = raw.replace('\\', "/");
+    let mut saw_cur = false;
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => saw_cur = true,
+            _ => return false,
+        }
+    }
+    saw_cur
+}
+
+/// Отслеживает реально созданные в текущей операции распаковки файлы по их системному идентификатору на диске
+/// (`(VolumeSerial, FileIndex)` на Windows, `(dev, ino)` на Unix), поэтому 100% точно совпадает с правилами
+/// целевого тома без ложных коллизий (`İ`/`i̇`, `I`/`ı`, `σ`/`ς`) и без пропуска реальных коллизий (`A`/`a`, `А`/`а`).
+struct ExtractedFileTracker {
+    #[cfg(windows)]
+    seen_ids: std::collections::HashSet<(u32, u64)>,
+    /// Все извлечённые пути — для перехода «ID был -> ID пропал» / «ID нет» на сетевых томах.
+    #[cfg(windows)]
+    fallback_paths: win_fs_cmp::WinPathSet,
+    /// Пути, у которых при записи не удалось получить FileId — для обратного перехода «ID не было -> ID появился».
+    #[cfg(windows)]
+    untracked_id_paths: win_fs_cmp::WinPathSet,
+    #[cfg(unix)]
+    seen_ids: std::collections::HashSet<(u64, u64)>,
+    #[cfg(not(any(windows, unix)))]
+    seen_rel: std::collections::HashSet<String>,
+}
+
+impl ExtractedFileTracker {
+    fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            seen_ids: std::collections::HashSet::new(),
+            #[cfg(windows)]
+            fallback_paths: win_fs_cmp::WinPathSet::new(),
+            #[cfg(windows)]
+            untracked_id_paths: win_fs_cmp::WinPathSet::new(),
+            #[cfg(unix)]
+            seen_ids: std::collections::HashSet::new(),
+            #[cfg(not(any(windows, unix)))]
+            seen_rel: std::collections::HashSet::new(),
+        }
+    }
+
+    fn check_before_write(&self, target: &Path, rel: &Path) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if let Some(id) = win_fs_cmp::existing_file_id(target) {
+                if self.seen_ids.contains(&id) {
+                    let norm = rel.to_string_lossy().replace('\\', "/");
+                    return Err(format!(
+                        "Конфликт имён при распаковке: '{}' пересекается с уже извлечённым файлом на текущей ФС",
+                        norm
+                    ));
+                }
+                if !self.untracked_id_paths.is_empty() {
+                    let norm = rel.to_string_lossy().replace('\\', "/");
+                    if self.untracked_id_paths.contains(&norm) {
+                        return Err(format!(
+                            "Конфликт имён при распаковке: '{}' пересекается с уже извлечённым файлом на текущей ФС",
+                            norm
+                        ));
+                    }
+                }
+            } else if fs::symlink_metadata(win_long_path(target)).is_ok() {
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if self.fallback_paths.contains(&norm) {
+                    return Err(format!(
+                        "Конфликт имён при распаковке: '{}' пересекается с уже извлечённым файлом на текущей ФС",
+                        norm
+                    ));
+                }
+            }
+            Ok(())
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = fs::metadata(target) {
+                if self.seen_ids.contains(&(meta.dev(), meta.ino())) {
+                    let norm = rel.to_string_lossy().replace('\\', "/");
+                    return Err(format!(
+                        "Конфликт имён при распаковке: '{}' пересекается с уже извлечённым файлом на текущей ФС",
+                        norm
+                    ));
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            if self.seen_rel.contains(&norm) {
+                return Err(format!(
+                    "Конфликт имён при распаковке: '{}' пересекается с уже извлечённым файлом на текущей ФС",
+                    norm
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn record_after_write(&mut self, target: &Path, rel: &Path) {
+        #[cfg(windows)]
+        {
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            if let Some(id) = win_fs_cmp::existing_file_id(target) {
+                self.seen_ids.insert(id);
+            } else {
+                self.untracked_id_paths.insert(&norm);
+            }
+            // Всегда сохраняем имя в fallback_paths, чтобы коллизия была поймана при любом
+            // переходе доступности FileId на сетевых томах (Some->None и None->Some).
+            self.fallback_paths.insert(&norm);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = rel;
+            if let Ok(meta) = fs::metadata(target) {
+                self.seen_ids.insert((meta.dev(), meta.ino()));
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            self.seen_rel.insert(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
 fn canonical_compare_key(p: &Path) -> String {
     let abs = if p.exists() {
         fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -299,12 +1213,657 @@ fn canonical_compare_key(p: &Path) -> String {
         p.to_path_buf()
     };
     let s = abs.to_string_lossy().replace('\\', "/");
-    let trimmed = s.strip_prefix("//?/").unwrap_or(&s);
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_string()
+    s.strip_prefix("//?/").unwrap_or(&s).to_string()
+}
+
+#[cfg(windows)]
+type FileIdentity = (u32, u64);
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(any(windows, unix)))]
+type FileIdentity = ();
+
+fn extraction_file_id(path: &Path) -> Option<FileIdentity> {
+    #[cfg(windows)]
+    {
+        win_fs_cmp::existing_file_id(path)
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+struct StagedExtraction {
+    rel: PathBuf,
+    temp: TempFileGuard,
+}
+
+/// Проверяет, что входной и выходной пути не указывают на один и тот же файл (включая регистр и жёсткие ссылки).
+pub fn ensure_distinct_paths(input_path: &Path, output_path: &Path) -> Result<(), String> {
+    let long_in = win_long_path(input_path);
+    let long_out = win_long_path(output_path);
+    let in_key = canonical_compare_key(&long_in);
+    let out_key = canonical_compare_key(&long_out);
+    let in_id = extraction_file_id(&long_in);
+    let out_id = extraction_file_id(&long_out);
+    let same = canonical_paths_equal(&in_key, &out_key)
+        || matches!((in_id, out_id), (Some(a), Some(b)) if a == b);
+    if same {
+        return Err(format!(
+            "Выходной файл совпадает с исходным: {}",
+            output_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Атомарно записывает байты в `output_path`, гарантируя отсутствие совпадения с `input_path`,
+/// отсутствие ссылок/junction в родительской папке и сохранность существующего файла при ошибке.
+pub fn write_atomic_distinct_file(input_path: &Path, output_path: &Path, data: &[u8]) -> Result<(), String> {
+    ensure_distinct_paths(input_path, output_path)?;
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir_chain_no_symlinks(parent)?;
+        fs::create_dir_all(win_long_path(parent))
+            .map_err(|e| format!("Не удалось создать папку {}: {}", parent.display(), e))?;
+    }
+    let (tmp, mut out_f) = TempFileGuard::create(output_path)
+        .map_err(|e| format!("Не удалось создать временный файл для {}: {}", output_path.display(), e))?;
+    out_f
+        .write_all(data)
+        .map_err(|e| format!("Ошибка записи {}: {}", output_path.display(), e))?;
+    out_f.flush().map_err(|e| e.to_string())?;
+    drop(out_f);
+    tmp.commit(output_path)
+        .map_err(|e| format!("Не удалось сохранить {}: {}", output_path.display(), e))
+}
+
+fn move_existing_to_backup(target: &Path, backup_anchor: &Path) -> io::Result<Option<PathBuf>> {
+    let target_lp = win_long_path(target);
+    match fs::symlink_metadata(&target_lp) {
+        Ok(meta) => {
+            if meta.is_dir() || is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Нельзя заменить каталог или ссылку файлом: {}",
+                        target.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+
+    for _ in 0..128 {
+        let cand = make_temp_sibling(backup_anchor);
+        let cand_lp = win_long_path(&cand);
+        #[cfg(windows)]
+        let res = move_file_no_replace(&target_lp, &cand_lp);
+        #[cfg(not(windows))]
+        let res = if cand_lp.exists() {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "backup exists"))
+        } else {
+            fs::rename(&target_lp, &cand_lp)
+        };
+        match res {
+            Ok(()) => return Ok(Some(cand)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("Не удалось создать резервный путь для {}", target.display()),
+    ))
+}
+
+fn create_dir_all_tracked(
+    base: &Path,
+    rel_dir: &Path,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    for comp in rel_dir.components() {
+        check_cancelled()?;
+        cur.push(comp.as_os_str());
+        let cur_lp = win_long_path(&cur);
+        match fs::symlink_metadata(&cur_lp) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Запрещена распаковка через символическую ссылку или junction: {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Родительский путь занят файлом: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur_lp).map_err(|err| {
+                    format!("Ошибка создания папки {}: {}", cur.display(), err)
+                })?;
+                created.push(cur.clone());
+            }
+            Err(e) => {
+                return Err(format!("Ошибка проверки папки {}: {}", cur.display(), e));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rollback_batch_changes(
+    committed: Vec<(PathBuf, PathBuf, Option<PathBuf>)>,
+    created_dirs: Vec<PathBuf>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (target, _, backup) in committed.into_iter().rev() {
+        let target_lp = win_long_path(&target);
+        let remove_err = match fs::remove_file(&target_lp) {
+            Ok(()) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => Some(e),
+        };
+        if let Some(bak) = backup {
+            let bak_lp = win_long_path(&bak);
+            if let Err(rb_err) = fs::rename(&bak_lp, &target_lp) {
+                let reason = match remove_err {
+                    Some(rm_err) => format!("{}; {}", rm_err, rb_err),
+                    None => rb_err.to_string(),
+                };
+                errors.push(format!(
+                    "не удалось восстановить {} ({}); резервная копия сохранена в {}",
+                    target.display(),
+                    reason,
+                    bak.display()
+                ));
+            }
+        } else if let Some(rm_err) = remove_err {
+            errors.push(format!(
+                "не удалось удалить частично извлечённый файл {} ({})",
+                target.display(),
+                rm_err
+            ));
+        }
+    }
+    for dir in created_dirs.into_iter().rev() {
+        if let Err(e) = fs::remove_dir(win_long_path(&dir)) {
+            if e.kind() != io::ErrorKind::NotFound {
+                errors.push(format!(
+                    "не удалось удалить созданный каталог {} ({})",
+                    dir.display(),
+                    e
+                ));
+            }
+        }
+    }
+    errors
+}
+
+fn append_rollback_errors(orig_err: String, rollback_errors: Vec<String>) -> String {
+    if rollback_errors.is_empty() {
+        orig_err
+    } else {
+        format!("{}; ошибки отката: {}", orig_err, rollback_errors.join("; "))
+    }
+}
+
+fn create_dir_all_tracked_path(path: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+            _ => {}
+        }
+        let cur_lp = win_long_path(&cur);
+        match fs::symlink_metadata(&cur_lp) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Обнаружена небезопасная символическая ссылка или junction в папке назначения: {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("Путь назначения занят файлом: {}", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur_lp)
+                    .map_err(|err| format!("Не удалось создать папку {}: {}", cur.display(), err))?;
+                created.push(cur.clone());
+            }
+            Err(e) => {
+                return Err(format!("Не удалось проверить папку {}: {}", cur.display(), e));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Extraction<'a> {
+    dest_dir: &'a Path,
+    source_key: String,
+    source_id: Option<FileIdentity>,
+    seen_files: ExtractedFileTracker,
+    created_dest_dirs: Vec<PathBuf>,
+    committed_any: bool,
+}
+
+impl Drop for Extraction<'_> {
+    fn drop(&mut self) {
+        let _ = self.cleanup_created_dest_dirs();
+    }
+}
+
+impl<'a> Extraction<'a> {
+    fn cleanup_created_dest_dirs(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.committed_any {
+            return errors;
+        }
+        for dir in self.created_dest_dirs.drain(..).rev() {
+            if let Err(e) = fs::remove_dir(win_long_path(&dir)) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    errors.push(format!(
+                        "не удалось удалить созданный каталог {} ({})",
+                        dir.display(),
+                        e
+                    ));
+                }
+            }
+        }
+        errors
+    }
+
+    fn new(archive_path: &Path, dest_dir: &'a Path) -> Result<Self, String> {
+        check_cancelled()?;
+        ensure_dir_chain_no_symlinks(dest_dir)?;
+        let mut created_dest_dirs = Vec::new();
+        if let Err(e) = create_dir_all_tracked_path(dest_dir, &mut created_dest_dirs) {
+            let mut cleanup_errs = Vec::new();
+            for dir in created_dest_dirs.iter().rev() {
+                if let Err(rm_err) = fs::remove_dir(win_long_path(dir)) {
+                    if rm_err.kind() != io::ErrorKind::NotFound {
+                        cleanup_errs.push(format!(
+                            "не удалось удалить созданный каталог {} ({})",
+                            dir.display(),
+                            rm_err
+                        ));
+                    }
+                }
+            }
+            return Err(append_rollback_errors(e, cleanup_errs));
+        }
+        Ok(Self {
+            dest_dir,
+            source_key: canonical_compare_key(&win_long_path(archive_path)),
+            source_id: extraction_file_id(archive_path),
+            seen_files: ExtractedFileTracker::new(),
+            created_dest_dirs,
+            committed_any: false,
+        })
+    }
+
+    fn check_ancestor_dirs(&self, rel: &Path, include_self: bool) -> Result<(), String> {
+        let mut cur = self.dest_dir.to_path_buf();
+        let comps: Vec<_> = rel.components().collect();
+        let limit = if include_self { comps.len() } else { comps.len().saturating_sub(1) };
+        for comp in comps.into_iter().take(limit) {
+            cur.push(comp.as_os_str());
+            let cur_lp = win_long_path(&cur);
+            if let Ok(meta) = fs::symlink_metadata(&cur_lp) {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Запрещена распаковка через символическую ссылку или junction: {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Родительский путь занят файлом: {}",
+                        cur.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn checked_target(&self, rel: &Path) -> Result<PathBuf, String> {
+        check_cancelled()?;
+        ensure_no_symlink_components(self.dest_dir, rel)?;
+        self.check_ancestor_dirs(rel, false)?;
+        let target = self.dest_dir.join(rel);
+        let long_target = win_long_path(&target);
+        if let Ok(meta) = fs::symlink_metadata(&long_target) {
+            if meta.is_dir() || is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Нельзя заменить каталог или ссылку файлом: {}",
+                    target.display()
+                ));
+            }
+        }
+        let candidate = extraction_file_id(&long_target);
+        if candidate.is_some() || long_target.exists() {
+            let key = canonical_compare_key(&long_target);
+            let is_source = key == self.source_key || match (self.source_id, candidate) {
+                (Some(source), Some(candidate)) => source == candidate,
+                _ => canonical_paths_equal(&self.source_key, &key),
+            };
+            if is_source {
+                return Err(format!("Целевой файл совпадает с исходным архивом: {}", target.display()));
+            }
+        }
+        self.seen_files.check_before_write(&target, rel)?;
+        Ok(target)
+    }
+
+    fn begin_file(&self, name: &str) -> Result<(File, StagedExtraction), String> {
+        let rel = sanitize_rel_path(name)?;
+        let target = self.checked_target(&rel)?;
+        // Создаём временный файл в корне dest_dir (на том же томе), чтобы при ошибке
+        // до commit не оставалось лишних пустых родительских папок.
+        let stage_anchor = self.dest_dir.join("staged");
+        let (temp, file) = TempFileGuard::create(&stage_anchor)
+            .map_err(|e| format!("Ошибка создания {}: {}", target.display(), e))?;
+        Ok((file, StagedExtraction { rel, temp }))
+    }
+
+    fn stage_reader(
+        &self,
+        name: &str,
+        reader: &mut (impl Read + ?Sized),
+        mtime: Option<u64>,
+    ) -> Result<(StagedExtraction, u64), String> {
+        let (file, staged) = self.begin_file(name)?;
+        // Закрываем дескриптор до очистки временного пути при любой ошибке.
+        let copied = {
+            let mut file = file;
+            let copied = copy_with_cancel(reader, &mut file)?;
+            file.flush().map_err(|e| e.to_string())?;
+            if let Some(mtime) = mtime {
+                apply_mtime(&file, mtime);
+            }
+            copied
+        };
+        Ok((staged, copied))
+    }
+
+    fn commit(&mut self, staged: StagedExtraction) -> Result<(), String> {
+        let target = self.checked_target(&staged.rel)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(win_long_path(parent)).map_err(|e| e.to_string())?;
+        }
+        staged.temp.commit(&target)
+            .map_err(|e| format!("Ошибка записи {}: {}", target.display(), e))?;
+        self.seen_files.record_after_write(&target, &staged.rel);
+        self.committed_any = true;
+        Ok(())
+    }
+
+    /// Транзакционно публикует пакет отложенных папок и файлов.
+    /// При любой ошибке (конфликт пути, занятый/заблокированный файл) откатывает
+    /// уже заменённые файлы из резервных копий и удаляет созданные в этом пакете папки.
+    fn commit_batch(
+        &mut self,
+        staged_dirs: Vec<String>,
+        staged_files: Vec<StagedExtraction>,
+    ) -> Result<(), String> {
+        // Фаза 0: полная предварительная проверка путей без изменений на диске.
+        let mut dir_rels = Vec::with_capacity(staged_dirs.len());
+        for dir in &staged_dirs {
+            check_cancelled()?;
+            let rel = sanitize_rel_path(dir)?;
+            ensure_no_symlink_components(self.dest_dir, &rel)?;
+            self.check_ancestor_dirs(&rel, true)?;
+            dir_rels.push(rel);
+        }
+
+        let mut batch_files = PackPathSet::new();
+        let mut batch_dirs = PackPathSet::new();
+        for rel in &dir_rels {
+            let mut prefix = PathBuf::new();
+            for comp in rel.components() {
+                prefix.push(comp.as_os_str());
+                batch_dirs.insert(&prefix.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        for staged in &staged_files {
+            self.checked_target(&staged.rel)?;
+            let norm = staged.rel.to_string_lossy().replace('\\', "/");
+            if !batch_files.insert(&norm) {
+                return Err(format!(
+                    "Конфликт имён при распаковке: '{}' дублируется в выборке",
+                    norm
+                ));
+            }
+            let mut prefix = PathBuf::new();
+            let comps: Vec<_> = staged.rel.components().collect();
+            for comp in comps.into_iter().take(staged.rel.components().count().saturating_sub(1)) {
+                prefix.push(comp.as_os_str());
+                batch_dirs.insert(&prefix.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        for staged in &staged_files {
+            let norm = staged.rel.to_string_lossy().replace('\\', "/");
+            if batch_dirs.contains(&norm) {
+                return Err(format!(
+                    "Конфликт путей в выборке: '{}' используется и как файл, и как папка",
+                    norm
+                ));
+            }
+        }
+
+        // Фаза 1: создание недостающих каталогов с отслеживанием для отката.
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        for rel in &dir_rels {
+            if let Err(e) = create_dir_all_tracked(self.dest_dir, rel, &mut created_dirs) {
+                let rollback_errors = rollback_batch_changes(Vec::new(), created_dirs);
+                return Err(append_rollback_errors(e, rollback_errors));
+            }
+        }
+        for staged in &staged_files {
+            if let Some(parent_rel) = staged.rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Err(e) = create_dir_all_tracked(self.dest_dir, parent_rel, &mut created_dirs) {
+                    let rollback_errors = rollback_batch_changes(Vec::new(), created_dirs);
+                    return Err(append_rollback_errors(e, rollback_errors));
+                }
+            }
+        }
+
+        // Фаза 2: перенос существующих целей во временные резервные копии и публикация новых файлов.
+        let backup_anchor = self.dest_dir.join("backup");
+        let mut committed: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged_files.len());
+        for staged in staged_files {
+            if let Err(e) = check_cancelled() {
+                let rollback_errors = rollback_batch_changes(committed, created_dirs);
+                return Err(append_rollback_errors(e, rollback_errors));
+            }
+            let target = match self.checked_target(&staged.rel) {
+                Ok(t) => t,
+                Err(e) => {
+                    let rollback_errors = rollback_batch_changes(committed, created_dirs);
+                    return Err(append_rollback_errors(e, rollback_errors));
+                }
+            };
+            let backup = match move_existing_to_backup(&target, &backup_anchor) {
+                Ok(b) => b,
+                Err(e) => {
+                    let rollback_errors = rollback_batch_changes(committed, created_dirs);
+                    return Err(append_rollback_errors(
+                        format!("Ошибка записи {}: {}", target.display(), e),
+                        rollback_errors,
+                    ));
+                }
+            };
+            if let Err(e) = staged.temp.commit(&target) {
+                let mut rollback_errors = Vec::new();
+                if let Some(bak) = backup {
+                    if let Err(rb_err) = fs::rename(win_long_path(&bak), win_long_path(&target)) {
+                        rollback_errors.push(format!(
+                            "не удалось восстановить {} ({}); резервная копия сохранена в {}",
+                            target.display(),
+                            rb_err,
+                            bak.display()
+                        ));
+                    }
+                }
+                rollback_errors.extend(rollback_batch_changes(committed, created_dirs));
+                return Err(append_rollback_errors(
+                    format!("Ошибка записи {}: {}", target.display(), e),
+                    rollback_errors,
+                ));
+            }
+            self.seen_files.record_after_write(&target, &staged.rel);
+            committed.push((target, staged.rel, backup));
+        }
+
+        // Пока резервные копии на месте, отмена ещё может откатить весь пакет.
+        if let Err(e) = check_cancelled() {
+            let rollback_errors = rollback_batch_changes(committed, created_dirs);
+            return Err(append_rollback_errors(e, rollback_errors));
+        }
+
+        // Фаза 3: все файлы успешно опубликованы — удаляем резервные копии.
+        self.committed_any = true;
+        let mut cleanup_errors = Vec::new();
+        for (_, _, backup) in committed {
+            if let Some(bak) = backup {
+                if let Err(e) = remove_backup_file(&bak) {
+                    cleanup_errors.push(format!(
+                        "не удалось удалить временную резервную копию {} ({})",
+                        bak.display(),
+                        e
+                    ));
+                }
+            }
+        }
+        if !cleanup_errors.is_empty() {
+            return Err(format!(
+                "Файлы распакованы, но не удалось очистить временные резервные копии: {}",
+                cleanup_errors.join("; ")
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_file(&mut self, name: &str, reader: &mut (impl Read + ?Sized), mtime: Option<u64>) -> Result<u64, String> {
+        let (staged, copied) = self.stage_reader(name, reader, mtime)?;
+        self.commit(staged)?;
+        Ok(copied)
+    }
+}
+
+fn check_nsca_crc(entry: &ArchiveEntry, actual: u32) -> Result<(), String> {
+    if actual != entry.crc32 {
+        if entry.size == 0 {
+            return Err(format!("Ошибка CRC32 для пустого файла {}", entry.path));
+        }
+        return Err(format!(
+            "Ошибка контрольной суммы CRC32 для файла {} (ожидалось {:08X}, получено {:08X})",
+            entry.path, entry.crc32, actual
+        ));
+    }
+    Ok(())
+}
+
+type CollectedEntry = (String, PathBuf, bool, u64, u64);
+
+fn solid_minhash(path: &Path, len: u64) -> io::Result<[u64; 32]> {
+    const WINDOW: usize = 4096;
+    const WINDOWS: usize = 4;
+    let mut bins = [u64::MAX; 32];
+    if len < 8 {
+        return Ok(bins);
+    }
+
+    let mut file = open_input_file(path)?;
+    let mut sample = [0; WINDOWS * WINDOW];
+    let sample_size = sample.len() as u64;
+    let (windows, width) = if len <= sample_size {
+        (1, len as usize)
+    } else {
+        (WINDOWS, WINDOW)
+    };
+    for (i, bytes) in sample[..windows * width].chunks_exact_mut(width).enumerate() {
+        if i > 0 {
+            let last_offset = len - width as u64;
+            let offset = if i == WINDOWS - 1 {
+                last_offset
+            } else {
+                last_offset / (WINDOWS - 1) as u64 * i as u64
+            };
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        file.read_exact(bytes)?;
+        for shingle in bytes.windows(8) {
+            let mut hash = u64::from_le_bytes(shingle.try_into().unwrap());
+            hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            hash ^= hash >> 31;
+            // One permutation: the upper five bits select the bin, the rest rank the shingle.
+            let bin = (hash >> 59) as usize;
+            bins[bin] = bins[bin].min(hash & ((1 << 59) - 1));
+        }
+    }
+    Ok(bins)
+}
+
+fn sort_solid_group(files: &mut [CollectedEntry], min_score: usize) -> Result<(), String> {
+    if files.len() < 3 {
+        return Ok(());
+    }
+
+    let mut signatures = Vec::with_capacity(files.len());
+    for entry in files.iter() {
+        check_cancelled()?;
+        signatures.push(solid_minhash(&entry.1, entry.4).unwrap_or([u64::MAX; 32]));
+    }
+
+    let search_limit = if files.len() <= 2048 { files.len() } else { 128 };
+    let mut remaining: VecDeque<_> = (1..files.len()).collect();
+    let mut destinations = vec![0; files.len()];
+    let mut previous = 0;
+    for destination in 1..files.len() {
+        check_cancelled()?;
+        let mut best = (0, 0);
+        for (index, &candidate) in remaining.iter().take(search_limit).enumerate() {
+            let score = signatures[previous]
+                .iter()
+                .zip(&signatures[candidate])
+                .filter(|&(&a, &b)| a == b && a != u64::MAX)
+                .count();
+            if score >= min_score && score > best.1 {
+                best = (index, score);
+            }
+        }
+        // The queue retains the original sorted order for ties and unrelated files.
+        previous = remaining.remove(best.0).unwrap();
+        destinations[previous] = destination;
+    }
+
+    for index in 0..files.len() {
+        while destinations[index] != index {
+            let destination = destinations[index];
+            files.swap(index, destination);
+            destinations.swap(index, destination);
+        }
+    }
+    Ok(())
 }
 
 pub fn create_nsc_archive<F>(
@@ -318,24 +1877,30 @@ pub fn create_nsc_archive<F>(
 where
     F: Fn(usize, usize, usize, usize) + Sync,
 {
+    check_cancelled()?;
     if inputs.is_empty() {
         return Err("Не выбраны файлы или папки для архивации".into());
     }
+    // Используем тот же минимальный размер, что и кодек NS12.
+    let block_size = block_size.max(65_536);
 
     let out_key = canonical_compare_key(output_path);
-    let mut seen_rel: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_rel = PackPathSet::new();
 
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut files_count = 0usize;
     let mut dirs_count = 0usize;
 
     // Сортируем файлы по расширению и имени внутри папок — в solid-архиве это дополнительно улучшает сжатие!
-    let mut collected: Vec<(String, PathBuf, bool, u64, u64)> = Vec::new();
+    let mut collected: Vec<CollectedEntry> = Vec::new();
     for inp in inputs {
-        if !inp.exists() {
-            return Err(format!("Путь не найден: {}", inp.display()));
+        check_cancelled()?;
+        let meta = fs::symlink_metadata(win_long_path(inp))
+            .map_err(|e| format!("Не удалось прочитать метаданные {}: {}", inp.display(), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("Архивация ссылок не поддерживается: {}", inp.display()));
         }
-        if canonical_compare_key(inp) == out_key {
+        if canonical_paths_equal(&canonical_compare_key(inp), &out_key) {
             return Err(format!(
                 "Выходной архив совпадает с исходным путём: {}",
                 output_path.display()
@@ -346,40 +1911,32 @@ where
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".into());
 
-        if inp.is_file() {
-            let rel_key = if cfg!(windows) {
-                base_name.to_ascii_lowercase()
-            } else {
-                base_name.clone()
-            };
-            if !seen_rel.insert(rel_key) {
+        if meta.is_file() {
+            if !seen_rel.insert(&base_name) {
                 return Err(format!(
                     "Конфликт имён в архиве: '{}' встречается более одного раза",
                     base_name
                 ));
             }
-            let meta = fs::metadata(inp).map_err(|e| format!("Ошибка метаданных: {}", e))?;
             collected.push((base_name, inp.clone(), false, file_mtime(&meta), meta.len()));
-        } else if inp.is_dir() {
-            let dir_key = if cfg!(windows) {
-                base_name.to_ascii_lowercase()
-            } else {
-                base_name.clone()
-            };
-            if !seen_rel.insert(dir_key) {
+        } else if meta.is_dir() {
+            if !seen_rel.insert(&base_name) {
                 return Err(format!(
                     "Конфликт имён в архиве: папка '{}' встречается более одного раза",
                     base_name
                 ));
             }
             let inp_key = canonical_compare_key(inp);
-            let inp_prefix = format!("{}/", inp_key.trim_end_matches('/'));
-            let out_inside_inp = out_key.starts_with(&inp_prefix);
-            let meta = fs::metadata(inp).map_err(|e| format!("Ошибка метаданных: {}", e))?;
+            let out_inside_inp = canonical_path_inside_dir(&out_key, &inp_key);
             collected.push((base_name.clone(), inp.clone(), true, file_mtime(&meta), 0));
             for entry in WalkDir::new(inp).min_depth(1) {
+                check_cancelled()?;
                 let entry = entry.map_err(|e| format!("Ошибка обхода папки: {}", e))?;
-                if out_inside_inp && canonical_compare_key(entry.path()) == out_key {
+                let m = entry.metadata().map_err(|e| e.to_string())?;
+                if m.file_type().is_symlink() || !(m.is_dir() || m.is_file()) {
+                    return Err(format!("Неподдерживаемый тип исходного файла: {}", entry.path().display()));
+                }
+                if out_inside_inp && canonical_paths_equal(&canonical_compare_key(entry.path()), &out_key) {
                     return Err(format!(
                         "Выходной архив совпадает с исходным файлом внутри папки: {}",
                         output_path.display()
@@ -394,19 +1951,13 @@ where
                     base_name,
                     rel.to_string_lossy().replace('\\', "/")
                 );
-                let rel_key = if cfg!(windows) {
-                    rel_str.to_ascii_lowercase()
-                } else {
-                    rel_str.clone()
-                };
-                if !seen_rel.insert(rel_key) {
+                if !seen_rel.insert(&rel_str) {
                     return Err(format!(
                         "Конфликт имён в архиве: '{}' встречается более одного раза",
                         rel_str
                     ));
                 }
-                let m = entry.metadata().map_err(|e| e.to_string())?;
-                let is_d = entry.file_type().is_dir();
+                let is_d = m.is_dir();
                 collected.push((
                     rel_str,
                     entry.path().to_path_buf(),
@@ -415,6 +1966,8 @@ where
                     if is_d { 0 } else { m.len() },
                 ));
             }
+        } else {
+            return Err(format!("Неподдерживаемый тип исходного файла: {}", inp.display()));
         }
     }
 
@@ -508,10 +2061,57 @@ where
         })
     });
 
-    let total_input_bytes: u64 = collected.iter().filter(|x| !x.2).map(|x| x.4).sum();
+    let first_file = collected.partition_point(|entry| entry.2);
+    for group in collected[first_file..].chunk_by_mut(|a, b| {
+        let (ext_a, grp_a, _) = file_group_and_base(&a.0);
+        let (ext_b, grp_b, _) = file_group_and_base(&b.0);
+        ext_tier(&ext_a) == ext_tier(&ext_b) && grp_a == grp_b
+    }) {
+        let (ext, _, _) = file_group_and_base(&group[0].0);
+        if is_opaque_incompressible_ext(&ext) {
+            break;
+        }
+        // Keep the baseline layout for DLLs: even strong sketch matches increased the
+        // packed size on the System32 corpus with the production solid chunking.
+        if ext == "dll" || group.len() < 3 {
+            continue;
+        }
+        // Keep versions already grouped by their canonical base name together.
+        let protected_families: Vec<_> = group
+            .chunk_by(|a, b| {
+                let (_, _, base_a) = file_group_and_base(&a.0);
+                let (_, _, base_b) = file_group_and_base(&b.0);
+                !base_a.is_empty() && base_a == base_b
+            })
+            .scan(0, |offset, family| {
+                let start = *offset;
+                *offset += family.len();
+                Some(start..*offset)
+            })
+            .filter(|family| family.len() > 1)
+            .collect();
+        // A single matching bin can come from shared headers or padding in a build tree.
+        let min_score = if protected_families.is_empty() { 1 } else { 4 };
+        let mut start = 0;
+        for family in protected_families {
+            sort_solid_group(&mut group[start..family.start], min_score)?;
+            start = family.end;
+        }
+        sort_solid_group(&mut group[start..], min_score)?;
+    }
+
+    let total_input_bytes = collected.iter().try_fold(0u64, |total, entry| {
+        total.checked_add(entry.4).ok_or("Переполнение суммарного размера исходных файлов")
+    })?;
     let total_bytes_usize = total_input_bytes.min(usize::MAX as u64) as usize;
 
-    let pass = password.filter(|p| !p.is_empty());
+    let pass = match password {
+        Some("") => {
+            return Err("Пароль не может быть пустым (укажите непустой пароль или уберите флаг -p)".into());
+        }
+        Some(p) => Some(p),
+        None => None,
+    };
     let (cipher_opt, nonce_base, salt_opt) = if let Some(pwd) = pass {
         let mut salt = [0u8; 16];
         let mut nbase = [0u8; 12];
@@ -525,8 +2125,10 @@ where
     };
     let encrypted = cipher_opt.is_some();
 
-    let out_file = create_output_file(output_path)
-        .map_err(|e| format!("Не удалось создать архив {}: {}", output_path.display(), e))?;
+    // Пишем в эксклюзивно созданный атомарный временный файл рядом с output_path:
+    // при отмене или ошибке существующий архив output_path останется абсолютно нетронутым!
+    let (tmp_output_path, out_file) = create_exclusive_temp_sibling(output_path)
+        .map_err(|e| format!("Не удалось создать временный архив рядом с {}: {}", output_path.display(), e))?;
     let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, out_file);
 
     let flags = FLAG_CHUNKED | if encrypted { FLAG_ENCRYPTED } else { 0 };
@@ -566,8 +2168,9 @@ where
     let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
     let writer_handle = std::thread::spawn(move || -> Result<BufWriter<File>, String> {
         while let Ok(payload) = write_rx.recv() {
+            let len = u32::try_from(payload.len()).map_err(|_| "Чанк слишком велик для формата NSCA")?;
             writer
-                .write_all(&(payload.len() as u32).to_le_bytes())
+                .write_all(&len.to_le_bytes())
                 .map_err(|e| e.to_string())?;
             writer.write_all(&payload).map_err(|e| e.to_string())?;
         }
@@ -586,14 +2189,13 @@ where
         if buf.is_empty() {
             return Ok(());
         }
-        if codec::is_cancelled() {
-            return Err("Операция отменена пользователем".into());
-        }
+        check_cancelled()?;
+        let next_chunk_count = chunk_count.checked_add(1).ok_or("Слишком много чанков NSCA")?;
         let base_done = *processed_bytes;
         let chunk_len_uncomp = buf.len();
         let (comp, st) = if chunk_is_opaque {
             let raw_stream = codec::wrap_raw_stream(buf, block_size);
-            let blocks_cnt = (chunk_len_uncomp + block_size - 1) / block_size;
+            let blocks_cnt = chunk_len_uncomp.div_ceil(block_size);
             let cur = (base_done + chunk_len_uncomp).min(total_bytes_usize);
             on_progress(blocks_cnt, blocks_cnt, cur, total_bytes_usize.max(1));
             (raw_stream, BlockStats { raw: blocks_cnt, ..BlockStats::default() })
@@ -630,7 +2232,7 @@ where
         tx.send(payload)
             .map_err(|_| "Ошибка записи чанка в фоновый поток".to_string())?;
 
-        *chunk_count += 1;
+        *chunk_count = next_chunk_count;
         *processed_bytes = (base_done + chunk_len_uncomp).min(total_bytes_usize);
         buf.clear();
         Ok(())
@@ -653,6 +2255,7 @@ where
                     compressed_size: None,
                     mtime,
                     crc32: 0,
+                    uses_aes_mac: false,
                 });
             } else {
                 let (ext, grp, base) = file_group_and_base(&rel_path);
@@ -747,6 +2350,7 @@ where
                     compressed_size: None,
                     mtime,
                     crc32: hasher.finalize(),
+                    uses_aes_mac: false,
                 });
             }
         }
@@ -770,6 +2374,10 @@ where
         let toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
         let toc_raw = serialize_toc(&entries);
         let (toc_comp, _) = codec::compress_bytes_with_progress(&toc_raw, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        check_cancelled()?;
+        if toc_comp.is_empty() {
+            return Err("Не удалось сжать оглавление NSCA".into());
+        }
         let toc_payload = if let Some(ref cipher) = cipher_opt {
             let nonce_toc = derive_chunk_nonce(&nonce_base, u64::MAX);
             cipher
@@ -779,8 +2387,9 @@ where
             toc_comp
         };
 
+        let toc_len = u32::try_from(toc_payload.len()).map_err(|_| "Оглавление слишком велико для формата NSCA")?;
         writer
-            .write_all(&(toc_payload.len() as u32).to_le_bytes())
+            .write_all(&toc_len.to_le_bytes())
             .map_err(|e| e.to_string())?;
         writer.write_all(&toc_payload).map_err(|e| e.to_string())?;
         let archive_bytes = writer.stream_position().map_err(|e| e.to_string())?;
@@ -795,6 +2404,10 @@ where
             .write_all(&chunk_count.to_le_bytes())
             .map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
+        drop(writer);
+        check_cancelled()?;
+        replace_file_atomic(&tmp_output_path, output_path)
+            .map_err(|e| format!("Не удалось сохранить итоговый архив {}: {}", output_path.display(), e))?;
 
         on_progress(1, 1, total_bytes_usize, total_bytes_usize.max(1));
 
@@ -813,7 +2426,7 @@ where
         if let Some(h) = writer_handle_opt {
             let _ = h.join();
         }
-        let _ = fs::remove_file(win_long_path(output_path));
+        let _ = fs::remove_file(win_long_path(&tmp_output_path));
     }
     run_res
 }
@@ -825,7 +2438,7 @@ fn parse_nsca_parts<'a>(
     if raw.len() < 9 || &raw[0..4] != ARCHIVE_MAGIC {
         return Err("Некорректный формат архива NSCA".into());
     }
-    let flags = raw[4];
+    let flags = checked_nsca_flags(raw[4])?;
     let encrypted = (flags & FLAG_ENCRYPTED) != 0;
 
     if encrypted {
@@ -839,95 +2452,131 @@ fn parse_nsca_parts<'a>(
         let nonce_toc: [u8; 12] = raw[21..33].try_into().unwrap();
         let nonce_data: [u8; 12] = raw[33..45].try_into().unwrap();
         let enc_toc_len = u32::from_le_bytes(raw[45..49].try_into().unwrap()) as usize;
-        if 49 + enc_toc_len > raw.len() {
+        let enc_toc_end = 49usize
+            .checked_add(enc_toc_len)
+            .ok_or_else(|| "Повреждённое зашифрованное оглавление".to_string())?;
+        if enc_toc_end > raw.len() {
             return Err("Повреждённое зашифрованное оглавление".into());
         }
         let key = derive_key(pwd, &salt)?;
         let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
         let toc_comp = cipher
-            .decrypt(Nonce::from_slice(&nonce_toc), &raw[49..49 + enc_toc_len])
+            .decrypt(Nonce::from_slice(&nonce_toc), &raw[49..enc_toc_end])
             .map_err(|_| "Неверный пароль или повреждённый архив".to_string())?;
         let toc_raw = codec::decompress_bytes_with_progress(&toc_comp, |_, _, _, _| {})?;
         let entries = deserialize_toc(&toc_raw)?;
         let data_comp = cipher
-            .decrypt(Nonce::from_slice(&nonce_data), &raw[49 + enc_toc_len..])
+            .decrypt(Nonce::from_slice(&nonce_data), &raw[enc_toc_end..])
             .map_err(|_| "Неверный пароль или повреждённые данные архива".to_string())?;
         Ok((entries, data_comp, true))
     } else {
         let toc_len = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
-        if 9 + toc_len > raw.len() {
+        let toc_end = 9usize
+            .checked_add(toc_len)
+            .ok_or_else(|| "Повреждённое оглавление NSCA".to_string())?;
+        if toc_end > raw.len() {
             return Err("Повреждённое оглавление NSCA".into());
         }
-        let toc_raw = codec::decompress_bytes_with_progress(&raw[9..9 + toc_len], |_, _, _, _| {})?;
+        let toc_raw = codec::decompress_bytes_with_progress(&raw[9..toc_end], |_, _, _, _| {})?;
         let entries = deserialize_toc(&toc_raw)?;
-        Ok((entries, raw[9 + toc_len..].to_vec(), false))
+        Ok((entries, raw[toc_end..].to_vec(), false))
+    }
+}
+
+fn checked_nsca_flags(flags: u8) -> Result<u8, String> {
+    if flags & !(FLAG_ENCRYPTED | FLAG_CHUNKED) != 0 {
+        return Err(format!("Неизвестный флаг архива NSCA: {}", flags));
+    }
+    Ok(flags)
+}
+
+struct ChunkedNsca {
+    entries: Vec<ArchiveEntry>,
+    toc_offset: u64,
+    chunk_count: u32,
+    cipher: Option<ChaCha20Poly1305>,
+    nonce_base: [u8; 12],
+}
+
+impl ChunkedNsca {
+    fn read(file: &mut File, encrypted: bool, password: Option<&str>) -> Result<Self, String> {
+        let archive_size = file.metadata().map_err(|e| e.to_string())?.len();
+        file.seek(SeekFrom::Start(5)).map_err(|e| e.to_string())?;
+        let mut nonce_base = [0u8; 12];
+        let cipher = if encrypted {
+            let pwd = password.filter(|p| !p.is_empty()).ok_or("PASSWORD_REQUIRED")?;
+            let mut salt = [0u8; 16];
+            file.read_exact(&mut salt)
+                .and_then(|_| file.read_exact(&mut nonce_base))
+                .map_err(|_| "Повреждённый зашифрованный заголовок NSCA")?;
+            let key = derive_key(pwd, &salt)?;
+            Some(ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+
+        let mut meta = [0u8; 12];
+        file.read_exact(&mut meta).map_err(|_| "Повреждённый заголовок NSCA Chunked")?;
+        let toc_offset = u64::from_le_bytes(meta[..8].try_into().unwrap());
+        let chunk_count = u32::from_le_bytes(meta[8..].try_into().unwrap());
+        let chunks_start = file.stream_position().map_err(|e| e.to_string())?;
+        let chunks_len = toc_offset.checked_sub(chunks_start)
+            .ok_or("Некорректное смещение оглавления NSCA")?;
+        let toc_start = toc_offset.checked_add(4).filter(|&end| end <= archive_size)
+            .ok_or("Некорректное смещение оглавления NSCA")?;
+        if u64::from(chunk_count) * 4 > chunks_len || (chunk_count == 0 && chunks_len != 0) {
+            return Err("Некорректное число чанков NSCA".into());
+        }
+        file.seek(SeekFrom::Start(toc_offset)).map_err(|e| e.to_string())?;
+        let mut len = [0u8; 4];
+        file.read_exact(&mut len).map_err(|_| "Не удалось прочитать размер оглавления NSCA")?;
+        let toc_len = u32::from_le_bytes(len);
+        if u64::from(toc_len) != archive_size - toc_start {
+            return Err("Некорректный размер оглавления NSCA".into());
+        }
+        let toc = read_nsca_bytes(file, toc_len as usize)?;
+        let comp = if let Some(ref cipher) = cipher {
+            let nonce = derive_chunk_nonce(&nonce_base, u64::MAX);
+            cipher.decrypt(Nonce::from_slice(&nonce), toc.as_ref())
+                .map_err(|_| "Неверный пароль или повреждённый архив")?
+        } else {
+            toc
+        };
+        let toc = codec::decompress_bytes_with_progress(&comp, |_, _, _, _| {})?;
+        let entries = deserialize_toc(&toc)?;
+        file.seek(SeekFrom::Start(chunks_start)).map_err(|e| e.to_string())?;
+        Ok(Self { entries, toc_offset, chunk_count, cipher, nonce_base })
+    }
+
+    fn decode_chunk(&self, chunk: Vec<u8>, index: u32) -> Result<Vec<u8>, String> {
+        if let Some(ref cipher) = self.cipher {
+            let nonce = derive_chunk_nonce(&self.nonce_base, u64::from(index));
+            cipher.decrypt(Nonce::from_slice(&nonce), chunk.as_ref())
+                .map_err(|_| format!("Неверный пароль или повреждённый чанк #{}", index))
+        } else {
+            Ok(chunk)
+        }
     }
 }
 
 /// Читает оглавление любого поддерживаемого архива (`.nsc` NSCA/NS11, `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`).
 pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveInfo, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("Файл не найден: {}", e))?;
+    check_cancelled()?;
+    let mut f = open_input_file(path).map_err(|e| format!("Ошибка открытия файла: {}", e))?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
     let archive_size = meta.len();
 
     let mut head = [0u8; 8];
-    let mut f = File::open(path).map_err(|e| format!("Ошибка открытия файла: {}", e))?;
     let nread = f.read(&mut head).map_err(|e| e.to_string())?;
 
     // 1. Наш контейнер NSCA (читаем ТОЛЬКО заголовок + оглавление без загрузки всего архива в RAM!)
     if nread >= 5 && &head[0..4] == ARCHIVE_MAGIC {
-        let flags = head[4];
+        let flags = checked_nsca_flags(head[4])?;
         let encrypted = (flags & FLAG_ENCRYPTED) != 0;
         let chunked = (flags & FLAG_CHUNKED) != 0;
-        let mut f = File::open(path).map_err(|e| e.to_string())?;
-        let mut hdr5 = [0u8; 5];
-        f.read_exact(&mut hdr5).map_err(|e| e.to_string())?;
-
         if chunked {
-            let (cipher_opt, nonce_base) = if encrypted {
-                let pwd = password
-                    .filter(|p| !p.is_empty())
-                    .ok_or_else(|| "PASSWORD_REQUIRED".to_string())?;
-                let mut salt = [0u8; 16];
-                let mut nbase = [0u8; 12];
-                f.read_exact(&mut salt)
-                    .map_err(|_| "Повреждённый зашифрованный заголовок NSCA".to_string())?;
-                f.read_exact(&mut nbase)
-                    .map_err(|_| "Повреждённый зашифрованный заголовок NSCA".to_string())?;
-                let key = derive_key(pwd, &salt)?;
-                let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
-                (Some(cipher), nbase)
-            } else {
-                (None, [0u8; 12])
-            };
-
-            let mut meta12 = [0u8; 12]; // toc_offset(8) + chunk_count(4)
-            f.read_exact(&mut meta12)
-                .map_err(|_| "Повреждённый заголовок NSCA Chunked".to_string())?;
-            let toc_offset = u64::from_le_bytes(meta12[0..8].try_into().unwrap());
-            if toc_offset + 4 > archive_size {
-                return Err("Некорректное смещение оглавления NSCA".into());
-            }
-            f.seek(SeekFrom::Start(toc_offset)).map_err(|e| e.to_string())?;
-            let mut len_buf = [0u8; 4];
-            f.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
-            let toc_len = u32::from_le_bytes(len_buf) as usize;
-            if toc_offset + 4 + (toc_len as u64) > archive_size {
-                return Err("Повреждённое оглавление NSCA".into());
-            }
-            let mut toc_buf = vec![0u8; toc_len];
-            f.read_exact(&mut toc_buf).map_err(|e| e.to_string())?;
-
-            let toc_comp = if let Some(ref cipher) = cipher_opt {
-                let nonce_toc = derive_chunk_nonce(&nonce_base, u64::MAX);
-                cipher
-                    .decrypt(Nonce::from_slice(&nonce_toc), toc_buf.as_ref())
-                    .map_err(|_| "Неверный пароль или повреждённый архив".to_string())?
-            } else {
-                toc_buf
-            };
-            let toc_raw = codec::decompress_bytes_with_progress(&toc_comp, |_, _, _, _| {})?;
-            let entries = deserialize_toc(&toc_raw)?;
-            let total_uncompressed = entries.iter().map(|e| e.size).sum();
+            let entries = ChunkedNsca::read(&mut f, encrypted, password)?.entries;
+            let total_uncompressed = checked_entries_total_size(&entries)?;
             return Ok(ArchiveInfo {
                 format: if encrypted {
                     "NSC (NSCA Stream + ChaCha20)".into()
@@ -941,6 +2590,7 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
             });
         }
 
+        f.seek(SeekFrom::Start(5)).map_err(|e| e.to_string())?;
         if encrypted {
             let pwd = password
                 .filter(|p| !p.is_empty())
@@ -954,8 +2604,7 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
             if 49u64 + (enc_toc_len as u64) > archive_size {
                 return Err("Повреждённое оглавление".into());
             }
-            let mut enc_toc = vec![0u8; enc_toc_len];
-            f.read_exact(&mut enc_toc).map_err(|e| e.to_string())?;
+            let enc_toc = read_nsca_bytes(&mut f, enc_toc_len)?;
 
             let key = derive_key(pwd, &salt)?;
             let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
@@ -964,7 +2613,7 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
                 .map_err(|_| "Неверный пароль или повреждённый архив".to_string())?;
             let toc_raw = codec::decompress_bytes_with_progress(&toc_comp, |_, _, _, _| {})?;
             let entries = deserialize_toc(&toc_raw)?;
-            let total_uncompressed = entries.iter().map(|e| e.size).sum();
+            let total_uncompressed = checked_entries_total_size(&entries)?;
             return Ok(ArchiveInfo {
                 format: "NSC (NSCA + ChaCha20)".into(),
                 encrypted: true,
@@ -980,11 +2629,10 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
             if 9u64 + (toc_len as u64) > archive_size {
                 return Err("Повреждённое оглавление NSCA".into());
             }
-            let mut toc_comp = vec![0u8; toc_len];
-            f.read_exact(&mut toc_comp).map_err(|e| e.to_string())?;
+            let toc_comp = read_nsca_bytes(&mut f, toc_len)?;
             let toc_raw = codec::decompress_bytes_with_progress(&toc_comp, |_, _, _, _| {})?;
             let entries = deserialize_toc(&toc_raw)?;
-            let total_uncompressed = entries.iter().map(|e| e.size).sum();
+            let total_uncompressed = checked_entries_total_size(&entries)?;
             return Ok(ArchiveInfo {
                 format: "NSC (NSCA Solid)".into(),
                 encrypted: false,
@@ -995,21 +2643,15 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
         }
     }
 
-    // 2. Однофайловый NS12 / NS11 (читаем только 12 байт заголовка!)
+    // 2. Однофайловый NS12 / NS11
     if nread >= 4 && (&head[0..4] == codec::MAGIC || &head[0..4] == codec::MAGIC_V11) {
         let ver_str = if &head[0..4] == codec::MAGIC { "NS12" } else { "NS11" };
-        let mut f = File::open(path).map_err(|e| e.to_string())?;
-        let mut hdr12 = [0u8; 12];
-        let orig_len = if f.read_exact(&mut hdr12).is_ok() {
-            u64::from_le_bytes(hdr12[4..12].try_into().unwrap())
-        } else {
-            0
-        };
-        let fname = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".into());
-        let inner_name = fname.strip_suffix(".nsc").unwrap_or(&fname).to_string();
+        f.rewind().map_err(|e| e.to_string())?;
+        let mut header = [0u8; codec::STREAM_HEADER_LEN];
+        f.read_exact(&mut header).map_err(|_| "Обрезанный заголовок NS12/NS11")?;
+        let (orig_len, _) = codec::read_stream_header(&header)?;
+        let orig_len = orig_len as u64;
+        let inner_name = ns12_output_name(path);
         return Ok(ArchiveInfo {
             format: format!("NSC ({} Single)", ver_str),
             encrypted: false,
@@ -1022,62 +2664,65 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
                 compressed_size: Some(archive_size),
                 mtime: file_mtime(&meta),
                 crc32: 0,
+                uses_aes_mac: false,
             }],
         });
     }
 
     // 3. ZIP
-    if nread >= 4 && &head[0..2] == b"PK" {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Ошибка чтения ZIP: {}", e))?;
+    if is_zip_magic(&head, nread) {
+        f.rewind().map_err(|e| e.to_string())?;
+        let mut zip = zip::ZipArchive::new(CancelReader(f)).map_err(|e| format!("Ошибка чтения ZIP: {}", e))?;
         let mut entries = Vec::with_capacity(zip.len());
-        let mut total_uncompressed = 0u64;
         let mut encrypted = false;
         for i in 0..zip.len() {
+            check_cancelled()?;
             let zf = zip.by_index_raw(i).map_err(|e| e.to_string())?;
-            if zf.encrypted() {
+            let is_enc = zf.encrypted();
+            if is_enc {
                 encrypted = true;
             }
             let sz = zf.size();
-            total_uncompressed += sz;
+            let crc = zf.crc32();
+            // В WinZip AES AE-2 (extra field 0x9901, version == 2) поле CRC32 обнулено,
+            // а целостность проверяется по коду аутентификации AES HMAC-SHA1.
+            let uses_aes_mac = is_enc && zip_extra_has_aes_ae2(zf.extra_data().as_deref());
             entries.push(ArchiveEntry {
-                path: zf.name().to_string(),
+                path: zf.name().map_err(|e| format!("Ошибка имени записи ZIP: {}", e))?.into_owned(),
                 is_dir: zf.is_dir(),
                 size: sz,
                 compressed_size: Some(zf.compressed_size()),
                 mtime: 0,
-                crc32: zf.crc32(),
+                crc32: crc,
+                uses_aes_mac,
             });
         }
         return Ok(ArchiveInfo {
             format: "ZIP".into(),
             encrypted,
             archive_size,
-            total_uncompressed,
+            total_uncompressed: checked_entries_total_size(&entries)?,
             entries,
         });
     }
 
     // 4. 7Z
     if nread >= 6 && &head[0..6] == b"7z\xBC\xAF\x27\x1C" {
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        f.rewind().map_err(|e| e.to_string())?;
+        let mut file = CancelReader(f);
         let pass_obj = match password.filter(|p| !p.is_empty()) {
-            Some(p) => sevenz_rust::Password::from(p),
-            None => sevenz_rust::Password::empty(),
+            Some(p) => sevenz_rust2::Password::from(p),
+            None => sevenz_rust2::Password::empty(),
         };
-        let sz_arch = sevenz_rust::Archive::read(&mut file, archive_size, pass_obj.as_slice())
-            .map_err(|e| {
-                let s = e.to_string();
-                if s.to_lowercase().contains("password") || s.to_lowercase().contains("decrypt") {
-                    "PASSWORD_REQUIRED".into()
-                } else {
-                    format!("Ошибка чтения 7Z: {}", s)
-                }
-            })?;
-        let mut entries = Vec::new();
-        let mut total_uncompressed = 0u64;
+        let parsed = sevenz_rust2::Archive::read(&mut file, &pass_obj);
+        check_cancelled()?;
+        let sz_arch = parsed.map_err(|e| map_sevenz_error("Ошибка чтения 7Z", e))?;
+        let mut entries = Vec::with_capacity(sz_arch.files.len());
         for f in &sz_arch.files {
-            total_uncompressed += f.size;
+            check_cancelled()?;
+            if f.is_anti_item {
+                continue;
+            }
             entries.push(ArchiveEntry {
                 path: f.name.clone(),
                 is_dir: f.is_directory,
@@ -1085,75 +2730,67 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
                 compressed_size: None,
                 mtime: 0,
                 crc32: f.crc as u32,
+                uses_aes_mac: false,
             });
         }
+        let has_aes_data = sz_arch.blocks.iter().any(|block| {
+            block
+                .coders
+                .iter()
+                .any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256)
+        });
+        let encrypted = if has_aes_data {
+            true
+        } else if password.filter(|p| !p.is_empty()).is_some() {
+            // Если пароль был передан, а AES-потоков данных нет (например, архив только с пустыми
+            // файлами/папками или незашифрованный архив с лишним -p), проверяем зашифрованность заголовка.
+            file.rewind().map_err(|e| e.to_string())?;
+            let probe = sevenz_rust2::Archive::read(&mut file, &sevenz_rust2::Password::empty());
+            check_cancelled()?;
+            probe.is_err()
+        } else {
+            false
+        };
         return Ok(ArchiveInfo {
             format: "7-Zip (.7z)".into(),
-            encrypted: password.filter(|p| !p.is_empty()).is_some(),
+            encrypted,
             archive_size,
-            total_uncompressed,
+            total_uncompressed: checked_entries_total_size(&entries)?,
             entries,
         });
     }
 
-    // 5. TAR.GZ / TGZ
+    // 5. TAR.GZ / TGZ или одиночный GZ (поддержка multi-member GZIP!)
     let lower = path.to_string_lossy().to_lowercase();
     if (nread >= 2 && head[0] == 0x1F && head[1] == 0x8B) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let gz = GzDecoder::new(file);
-        let mut tar = tar::Archive::new(gz);
-        let mut entries = Vec::new();
-        let mut total_uncompressed = 0u64;
-        for entry in tar.entries().map_err(|e| format!("Ошибка чтения TAR.GZ: {}", e))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let p = entry.path().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-            let sz = entry.size();
-            total_uncompressed += sz;
-            entries.push(ArchiveEntry {
-                path: p,
-                is_dir: entry.header().entry_type().is_dir(),
-                size: sz,
-                compressed_size: None,
-                mtime: entry.header().mtime().unwrap_or(0),
-                crc32: 0,
+        let is_tar_gz = is_tar_gz_file(path);
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
+        let mut gz = MultiGzDecoder::new(CancelReader(file));
+        if !is_tar_gz {
+            let uncomp = copy_with_cancel(&mut gz, &mut io::sink())?;
+            return Ok(ArchiveInfo {
+                format: "GZIP".into(),
+                encrypted: false,
+                archive_size,
+                total_uncompressed: uncomp,
+                entries: vec![ArchiveEntry {
+                    path: plain_gz_output_name(path),
+                    is_dir: false,
+                    size: uncomp,
+                    compressed_size: Some(archive_size),
+                    mtime: 0,
+                    crc32: 0,
+                    uses_aes_mac: false,
+                }],
             });
         }
-        return Ok(ArchiveInfo {
-            format: "TAR.GZ".into(),
-            encrypted: false,
-            archive_size,
-            total_uncompressed,
-            entries,
-        });
+        return list_tar(gz, "TAR.GZ", archive_size);
     }
 
     // 6. TAR
     if lower.ends_with(".tar") {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let mut tar = tar::Archive::new(file);
-        let mut entries = Vec::new();
-        let mut total_uncompressed = 0u64;
-        for entry in tar.entries().map_err(|e| format!("Ошибка чтения TAR: {}", e))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let p = entry.path().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-            let sz = entry.size();
-            total_uncompressed += sz;
-            entries.push(ArchiveEntry {
-                path: p,
-                is_dir: entry.header().entry_type().is_dir(),
-                size: sz,
-                compressed_size: None,
-                mtime: entry.header().mtime().unwrap_or(0),
-                crc32: 0,
-            });
-        }
-        return Ok(ArchiveInfo {
-            format: "TAR".into(),
-            encrypted: false,
-            archive_size,
-            total_uncompressed,
-            entries,
-        });
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
+        return list_tar(file, "TAR", archive_size);
     }
 
     Err("Неподдерживаемый формат архива (поддерживаются .nsc, .zip, .7z, .tar, .tar.gz)".into())
@@ -1161,6 +2798,156 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
 
 /// Извлекает архив (`.nsc` NSCA/NS11, `.zip`, `.7z`, `.tar`, `.tar.gz`) в `dest_dir`.
 /// Проверяет CRC32 каждого файла в NSCA и защищает от path-traversal (`..`).
+fn list_tar(reader: impl Read, format: &str, archive_size: u64) -> Result<ArchiveInfo, String> {
+    let mut tar = tar::Archive::new(CancelReader(reader));
+    let mut entries = Vec::new();
+    let mut total_uncompressed = 0u64;
+    for entry in tar.entries().map_err(|e| format!("Ошибка чтения {}: {}", format, e))? {
+        check_cancelled()?;
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+        let size = entry.size();
+        total_uncompressed = total_uncompressed
+            .checked_add(size).ok_or("Переполнение суммарного размера файлов в TAR")?;
+        entries.push(ArchiveEntry {
+            path,
+            is_dir: entry.header().entry_type().is_dir(),
+            size,
+            compressed_size: None,
+            mtime: entry.header().mtime().unwrap_or(0),
+            crc32: 0,
+            uses_aes_mac: false,
+        });
+    }
+    Ok(ArchiveInfo {
+        format: format.into(),
+        encrypted: false,
+        archive_size,
+        total_uncompressed,
+        entries,
+    })
+}
+
+struct NscaFile<'a> {
+    // Закрываем дескриптор до очистки временного пути при ошибке.
+    writer: BufWriter<File>,
+    staged: StagedExtraction,
+    entry: &'a ArchiveEntry,
+    hasher: Crc32,
+    remaining: u64,
+}
+
+impl<'a> NscaFile<'a> {
+    fn new(entry: &'a ArchiveEntry, extraction: &Extraction<'_>) -> Result<Self, String> {
+        let (file, staged) = extraction.begin_file(&entry.path)?;
+        Ok(Self {
+            writer: BufWriter::with_capacity(STREAM_BUF_SIZE, file),
+            staged,
+            entry,
+            hasher: Crc32::new(),
+            remaining: entry.size,
+        })
+    }
+
+    fn append(&mut self, mut data: &[u8]) -> Result<(), String> {
+        self.remaining = self.remaining.checked_sub(data.len() as u64)
+            .ok_or_else(|| format!("Лишние данные для файла {}", self.entry.path))?;
+        copy_with_cancel(&mut data, self)
+            .map_err(|e| format!("Ошибка записи {}: {}", self.entry.path, e))?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<StagedExtraction, String> {
+        if self.remaining != 0 {
+            return Err(format!("Неожиданный конец данных для файла {}", self.entry.path));
+        }
+        // Сохраняем порядок Drop writer, staged, в том числе при ошибке CRC или flush.
+        check_nsca_crc(self.entry, self.hasher.finalize())?;
+        self.writer.flush().map_err(|e| e.to_string())?;
+        apply_mtime(self.writer.get_ref(), self.entry.mtime);
+        drop(self.writer);
+        Ok(self.staged)
+    }
+}
+
+impl Write for NscaFile<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.writer.write(bytes)?;
+        self.hasher.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+fn extract_legacy_nsca(
+    path: &Path,
+    password: Option<&str>,
+    extraction: &mut Extraction<'_>,
+    filters: &[String],
+    on_progress: impl Fn(usize, usize, usize, usize) + Sync,
+) -> Result<(usize, u64), String> {
+    let raw = read_archive_to_end(path)?;
+    let (entries, data_comp, _) = parse_nsca_parts(&raw, password)?;
+    let mut selection = ExtractionSelection::new(filters);
+    let wanted: Vec<_> = entries.iter().map(|e| selection.includes(&e.path)).collect();
+    selection.finish("NSCA")?;
+    let solid = codec::decompress_bytes_with_progress(&data_comp, on_progress)?;
+    let mut remaining = solid.as_slice();
+    let mut files = 0;
+    let mut bytes = 0;
+    let mut staged_dirs: Vec<String> = Vec::new();
+    let mut staged_files: Vec<StagedExtraction> = Vec::new();
+
+    for (entry, want) in entries.iter().zip(wanted) {
+        check_cancelled()?;
+        if entry.is_dir {
+            if want {
+                staged_dirs.push(entry.path.clone());
+            }
+            continue;
+        }
+
+        let size = usize::try_from(entry.size)
+            .map_err(|_| "Некорректный размер записи в архиве NSCA".to_string())?;
+        if size > remaining.len() {
+            return Err("Неожиданный конец solid-потока при извлечении".into());
+        }
+        let (mut file, rest) = remaining.split_at(size);
+        remaining = rest;
+        if want {
+            check_nsca_crc(entry, crc32fast::hash(file))?;
+            let (staged, copied) = extraction.stage_reader(&entry.path, &mut file, Some(entry.mtime))?;
+            staged_files.push(staged);
+            bytes += copied;
+            files += 1;
+        }
+    }
+    if !remaining.is_empty() {
+        return Err("Лишние байты в потоке данных NSCA".into());
+    }
+    extraction.commit_batch(staged_dirs, staged_files)?;
+    Ok((files, bytes))
+}
+
+fn run_extraction_with_cleanup<T>(
+    archive_path: &Path,
+    dest_dir: &Path,
+    op: impl FnOnce(&mut Extraction<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    check_cancelled()?;
+    let mut extraction = Extraction::new(archive_path, dest_dir)?;
+    match op(&mut extraction) {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            let cleanup_errs = extraction.cleanup_created_dest_dirs();
+            Err(append_rollback_errors(err, cleanup_errs))
+        }
+    }
+}
+
 pub fn extract_any_archive<F>(
     path: &Path,
     dest_dir: &Path,
@@ -1170,482 +2957,407 @@ pub fn extract_any_archive<F>(
 where
     F: Fn(usize, usize, usize, usize) + Sync,
 {
-    fs::create_dir_all(dest_dir).map_err(|e| format!("Не удалось создать папку: {}", e))?;
-
+    run_extraction_with_cleanup(path, dest_dir, |extraction| {
     let mut head = [0u8; 8];
-    let mut f = File::open(path).map_err(|e| format!("Ошибка открытия архива: {}", e))?;
+    let mut f = open_input_file(path).map_err(|e| format!("Ошибка открытия архива: {}", e))?;
     let nread = f.read(&mut head).map_err(|e| e.to_string())?;
 
     // 1. NSCA (наш многофайловый контейнер — потоковый Chunked или классический)
     if nread >= 5 && &head[0..4] == ARCHIVE_MAGIC {
-        let flags = head[4];
+        let flags = checked_nsca_flags(head[4])?;
         let encrypted = (flags & FLAG_ENCRYPTED) != 0;
         let chunked = (flags & FLAG_CHUNKED) != 0;
 
         if chunked {
-            let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-            let archive_size = meta.len();
-            let mut f = File::open(path).map_err(|e| e.to_string())?;
-            let mut hdr5 = [0u8; 5];
-            f.read_exact(&mut hdr5).map_err(|e| e.to_string())?;
-
-            let (cipher_opt, nonce_base) = if encrypted {
-                let pwd = password
-                    .filter(|p| !p.is_empty())
-                    .ok_or_else(|| "PASSWORD_REQUIRED".to_string())?;
-                let mut salt = [0u8; 16];
-                let mut nbase = [0u8; 12];
-                f.read_exact(&mut salt)
-                    .map_err(|_| "Повреждённый зашифрованный заголовок NSCA".to_string())?;
-                f.read_exact(&mut nbase)
-                    .map_err(|_| "Повреждённый зашифрованный заголовок NSCA".to_string())?;
-                let key = derive_key(pwd, &salt)?;
-                let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
-                (Some(cipher), nbase)
-            } else {
-                (None, [0u8; 12])
-            };
-
-            let mut meta12 = [0u8; 12];
-            f.read_exact(&mut meta12)
-                .map_err(|_| "Повреждённый заголовок NSCA Chunked".to_string())?;
-            let toc_offset = u64::from_le_bytes(meta12[0..8].try_into().unwrap());
-            let chunk_count = u32::from_le_bytes(meta12[8..12].try_into().unwrap());
-            let chunks_start = f.stream_position().map_err(|e| e.to_string())?;
-
-            if toc_offset + 4 > archive_size {
-                return Err("Некорректное смещение оглавления NSCA".into());
-            }
-            f.seek(SeekFrom::Start(toc_offset)).map_err(|e| e.to_string())?;
-            let mut len_buf = [0u8; 4];
-            f.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
-            let toc_len = u32::from_le_bytes(len_buf) as usize;
-            if toc_offset + 4 + (toc_len as u64) > archive_size {
-                return Err("Повреждённое оглавление NSCA".into());
-            }
-            let mut toc_buf = vec![0u8; toc_len];
-            f.read_exact(&mut toc_buf).map_err(|e| e.to_string())?;
-
-            let toc_comp = if let Some(ref cipher) = cipher_opt {
-                let nonce_toc = derive_chunk_nonce(&nonce_base, u64::MAX);
-                cipher
-                    .decrypt(Nonce::from_slice(&nonce_toc), toc_buf.as_ref())
-                    .map_err(|_| "Неверный пароль или повреждённый архив".to_string())?
-            } else {
-                toc_buf
-            };
-            let toc_raw = codec::decompress_bytes_with_progress(&toc_comp, |_, _, _, _| {})?;
-            let entries = deserialize_toc(&toc_raw)?;
-            let total_uncomp: usize = entries
-                .iter()
-                .map(|e| e.size)
-                .sum::<u64>()
-                .min(usize::MAX as u64) as usize;
-
-            f.seek(SeekFrom::Start(chunks_start)).map_err(|e| e.to_string())?;
+            let archive = ChunkedNsca::read(&mut f, encrypted, password)?;
+            let entries = &archive.entries;
+            let total_uncomp = checked_entries_total_size(entries)?.min(usize::MAX as u64) as usize;
             let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
 
             let mut entry_idx = 0usize;
             let mut extracted_files = 0usize;
             let mut extracted_bytes = 0u64;
-            let mut cur_file: Option<(BufWriter<File>, Crc32, u64, u32, u64, String)> = None;
-
+            let mut cur_file: Option<NscaFile<'_>> = None;
+            let mut staged_dirs: Vec<String> = Vec::new();
+            let mut staged_files: Vec<StagedExtraction> = Vec::new();
             let advance_trivial = |entry_idx: &mut usize,
-                                   extracted_files: &mut usize|
+                                   extracted_files: &mut usize,
+                                   staged_dirs: &mut Vec<String>,
+                                   staged_files: &mut Vec<StagedExtraction>,
+                                   extraction: &Extraction<'_>|
              -> Result<(), String> {
-                while *entry_idx < entries.len() {
-                    let e = &entries[*entry_idx];
-                    let rel = sanitize_rel_path(&e.path)?;
-                    let target = dest_dir.join(rel);
-                    if e.is_dir {
-                        fs::create_dir_all(win_long_path(&target))
-                            .map_err(|err| format!("Ошибка создания папки: {}", err))?;
-                        *entry_idx += 1;
-                    } else if e.size == 0 {
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
-                        }
-                        let out_f = create_output_file(&target)
-                            .map_err(|err| format!("Ошибка создания {}: {}", target.display(), err))?;
-                        apply_mtime(&out_f, e.mtime);
-                        if e.crc32 != 0 {
-                            return Err(format!("Ошибка CRC32 для пустого файла {}", e.path));
-                        }
+                while let Some(entry) = entries.get(*entry_idx) {
+                    if entry.is_dir {
+                        staged_dirs.push(entry.path.clone());
+                    } else if entry.size == 0 {
+                        check_nsca_crc(entry, 0)?;
+                        let (staged, _) =
+                            extraction.stage_reader(&entry.path, &mut io::empty(), Some(entry.mtime))?;
+                        staged_files.push(staged);
                         *extracted_files += 1;
-                        *entry_idx += 1;
                     } else {
                         break;
                     }
+                    *entry_idx += 1;
                 }
                 Ok(())
             };
 
             let mut done_bytes = 0usize;
-            for c_idx in 0..chunk_count {
+            for c_idx in 0..archive.chunk_count {
                 if codec::is_cancelled() {
+                    drop(cur_file.take());
                     return Err("Операция отменена пользователем".into());
                 }
-                let mut clen_buf = [0u8; 4];
-                reader
-                    .read_exact(&mut clen_buf)
-                    .map_err(|_| "Неожиданный конец чанка NSCA".to_string())?;
-                let clen = u32::from_le_bytes(clen_buf) as usize;
-                if (clen as u64) > archive_size {
-                    return Err("Некорректный размер чанка NSCA (повреждённый архив)".into());
-                }
-                let mut cbuf = vec![0u8; clen];
-                reader
-                    .read_exact(&mut cbuf)
-                    .map_err(|_| "Неожиданный конец данных чанка NSCA".to_string())?;
-
-                let comp = if let Some(ref cipher) = cipher_opt {
-                    let nonce = derive_chunk_nonce(&nonce_base, c_idx as u64);
-                    cipher
-                        .decrypt(Nonce::from_slice(&nonce), cbuf.as_ref())
-                        .map_err(|_| "Неверный пароль или повреждённый чанк данных".to_string())?
-                } else {
-                    cbuf
-                };
+                let cbuf = read_bounded_chunk(&mut reader, archive.toc_offset, c_idx)?;
+                let comp = archive.decode_chunk(cbuf, c_idx)?;
 
                 let base_done = done_bytes;
                 let solid = codec::decompress_bytes_with_progress(&comp, |db, tb, dbytes, _| {
-                    let cur = (base_done + dbytes).min(total_uncomp);
+                    let cur = base_done.saturating_add(dbytes).min(total_uncomp);
                     on_progress(db, tb, cur, total_uncomp.max(1));
                 })?;
-                done_bytes = (base_done + solid.len()).min(total_uncomp);
+                done_bytes = base_done.saturating_add(solid.len()).min(total_uncomp);
 
                 let mut off = 0usize;
                 while off < solid.len() {
-                    if cur_file.is_none() {
-                        advance_trivial(&mut entry_idx, &mut extracted_files)?;
-                        if entry_idx >= entries.len() {
-                            return Err("Лишние данные в solid-потоке NSCA".into());
+                    let mut file = match cur_file.take() {
+                        Some(file) => file,
+                        None => {
+                            advance_trivial(
+                                &mut entry_idx,
+                                &mut extracted_files,
+                                &mut staged_dirs,
+                                &mut staged_files,
+                                &extraction,
+                            )?;
+                            let entry = entries.get(entry_idx)
+                                .ok_or_else(|| "Лишние данные в solid-потоке NSCA".to_string())?;
+                            entry_idx += 1;
+                            NscaFile::new(entry, &extraction)?
                         }
-                        let e = &entries[entry_idx];
-                        let rel = sanitize_rel_path(&e.path)?;
-                        let target = dest_dir.join(rel);
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
-                        }
-                        let out_f = create_output_file(&target)
-                            .map_err(|err| format!("Ошибка создания {}: {}", target.display(), err))?;
-                        cur_file = Some((
-                            BufWriter::with_capacity(STREAM_BUF_SIZE, out_f),
-                            Crc32::new(),
-                            e.size,
-                            e.crc32,
-                            e.mtime,
-                            e.path.clone(),
-                        ));
-                        entry_idx += 1;
-                    }
-
-                    let finished = if let Some((ref mut w, ref mut hasher, ref mut rem, expected_crc, mtime, ref epath)) = cur_file {
-                        let avail = solid.len() - off;
-                        let take = (*rem).min(avail as u64) as usize;
-                        let slice = &solid[off..off + take];
-                        w.write_all(slice)
-                            .map_err(|err| format!("Ошибка записи {}: {}", epath, err))?;
-                        hasher.update(slice);
-                        off += take;
-                        *rem -= take as u64;
-                        extracted_bytes += take as u64;
-                        if *rem == 0 {
-                            w.flush().map_err(|err| err.to_string())?;
-                            apply_mtime(w.get_ref(), mtime);
-                            let actual_crc = hasher.clone().finalize();
-                            if actual_crc != expected_crc {
-                                return Err(format!(
-                                    "Ошибка контрольной суммы CRC32 для файла {} (ожидалось {:08X}, получено {:08X})",
-                                    epath, expected_crc, actual_crc
-                                ));
-                            }
-                            extracted_files += 1;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
                     };
-                    if finished {
-                        cur_file = None;
+                    let take = file.remaining.min((solid.len() - off) as u64) as usize;
+                    file.append(&solid[off..off + take])?;
+                    off += take;
+                    extracted_bytes += take as u64;
+                    if file.remaining == 0 {
+                        staged_files.push(file.finish()?);
+                        extracted_files += 1;
+                    } else {
+                        cur_file = Some(file);
                     }
                 }
             }
 
-            if cur_file.is_some() {
+            ensure_chunks_end(&mut reader, archive.toc_offset)?;
+            if cur_file.take().is_some() {
                 return Err("Неожиданный конец solid-потока при извлечении".into());
             }
-            advance_trivial(&mut entry_idx, &mut extracted_files)?;
+            advance_trivial(
+                &mut entry_idx,
+                &mut extracted_files,
+                &mut staged_dirs,
+                &mut staged_files,
+                &extraction,
+            )?;
             if entry_idx < entries.len() {
                 return Err("Неожиданный конец solid-потока при извлечении".into());
             }
+            extraction.commit_batch(staged_dirs, staged_files)?;
 
             on_progress(1, 1, total_uncomp, total_uncomp.max(1));
             return Ok((extracted_files, extracted_bytes));
         }
 
-        let raw = fs::read(path).map_err(|e| e.to_string())?;
-        let (entries, data_comp, _) = parse_nsca_parts(&raw, password)?;
-        let solid = codec::decompress_bytes_with_progress(&data_comp, on_progress)?;
-
-        let mut offset = 0usize;
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-
-        for e in &entries {
-            let rel = sanitize_rel_path(&e.path)?;
-            let target = dest_dir.join(rel);
-            if e.is_dir {
-                fs::create_dir_all(&target).map_err(|err| format!("Ошибка создания папки: {}", err))?;
-            } else {
-                let sz = e.size as usize;
-                if offset + sz > solid.len() {
-                    return Err("Неожиданный конец solid-потока при извлечении".into());
-                }
-                let slice = &solid[offset..offset + sz];
-                offset += sz;
-
-                // Проверка CRC32 каждого файла!
-                let mut hasher = Crc32::new();
-                hasher.update(slice);
-                let actual_crc = hasher.finalize();
-                if actual_crc != e.crc32 {
-                    return Err(format!(
-                        "Ошибка контрольной суммы CRC32 для файла {} (ожидалось {:08X}, получено {:08X})",
-                        e.path, e.crc32, actual_crc
-                    ));
-                }
-
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
-                }
-                let mut out_f = create_output_file(&target)
-                    .map_err(|err| format!("Ошибка записи {}: {}", target.display(), err))?;
-                out_f
-                    .write_all(slice)
-                    .map_err(|err| format!("Ошибка записи {}: {}", target.display(), err))?;
-                apply_mtime(&out_f, e.mtime);
-                extracted_files += 1;
-                extracted_bytes += e.size;
-            }
-        }
-        return Ok((extracted_files, extracted_bytes));
+        return extract_legacy_nsca(path, password, extraction, &[], on_progress);
     }
 
-    // 2. Однофайловый NS12 / NS11
-    if nread >= 4 && (&head[0..4] == codec::MAGIC || &head[0..4] == codec::MAGIC_V11) {
-        let raw = fs::read(path).map_err(|e| e.to_string())?;
-        let dec = codec::decompress_bytes_with_progress(&raw, on_progress)?;
-        let fname = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "restored.bin".into());
-        let out_name = fname.strip_suffix(".nsc").unwrap_or(&fname);
-        let target = dest_dir.join(out_name);
-        fs::write(&target, &dec).map_err(|e| e.to_string())?;
-        return Ok((1, dec.len() as u64));
-    }
-
-    // 3. ZIP
-    if nread >= 4 && &head[0..2] == b"PK" {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Ошибка ZIP: {}", e))?;
-        let total = zip.len();
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        for i in 0..total {
-            let mut zf = match password.filter(|p| !p.is_empty()) {
-                Some(pwd) => zip.by_index_decrypt(i, pwd.as_bytes()).map_err(|e| format!("Ошибка пароля ZIP: {}", e))?,
-                None => zip.by_index(i).map_err(|e| {
-                    let s = e.to_string();
-                    if s.to_lowercase().contains("password") { "PASSWORD_REQUIRED".into() } else { format!("Ошибка ZIP: {}", s) }
-                })?,
-            };
-            let rel = sanitize_rel_path(zf.name())?;
-            let target = dest_dir.join(rel);
-            if zf.is_dir() {
-                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            } else {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(p).map_err(|e| e.to_string())?;
-                }
-                let mut out_f = File::create(&target).map_err(|e| e.to_string())?;
-                let copied = io::copy(&mut zf, &mut out_f).map_err(|e| e.to_string())?;
-                extracted_files += 1;
-                extracted_bytes += copied;
-            }
-            on_progress(i + 1, total, i + 1, total);
-        }
-        return Ok((extracted_files, extracted_bytes));
-    }
-
-    // 4. 7Z (потоково: sanitize_rel_path + win_long_path + is_cancelled, без двойного чтения!)
-    if nread >= 6 && &head[0..6] == b"7z\xBC\xAF\x27\x1C" {
-        let pass_obj = match password.filter(|p| !p.is_empty()) {
-            Some(p) => sevenz_rust::Password::from(p),
-            None => sevenz_rust::Password::empty(),
-        };
-        let mut sz = sevenz_rust::SevenZReader::open(path, pass_obj).map_err(|e| {
-            let s = e.to_string();
-            if s.to_lowercase().contains("password") || s.to_lowercase().contains("decrypt") {
-                "PASSWORD_REQUIRED".into()
-            } else {
-                format!("Ошибка открытия 7Z: {}", s)
-            }
-        })?;
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        on_progress(0, 1, 0, 1);
-        sz.for_each_entries(|entry, reader| {
-            if codec::is_cancelled() {
-                return Err(sevenz_rust::Error::Other("Операция отменена пользователем".into()));
-            }
-            let rel = sanitize_rel_path(entry.name())
-                .map_err(|e| sevenz_rust::Error::Other(e.into()))?;
-            let target = dest_dir.join(rel);
-            if entry.is_directory() {
-                fs::create_dir_all(win_long_path(&target))?;
-            } else {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(win_long_path(p))?;
-                }
-                let mut out_f = create_output_file(&target)?;
-                let copied = io::copy(reader, &mut out_f)?;
-                extracted_files += 1;
-                extracted_bytes += copied;
-            }
-            Ok(true)
-        })
-        .map_err(|e| format!("Ошибка распаковки 7Z: {}", e))?;
-        on_progress(1, 1, 1, 1);
-        return Ok((extracted_files, extracted_bytes));
-    }
-
-    // 5. TAR.GZ / TGZ или одиночный GZ
-    let lower = path.to_string_lossy().to_lowercase();
-    if (nread >= 2 && head[0] == 0x1F && head[1] == 0x8B) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let is_tar_gz = lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || {
-            // Проверяем наличие TAR-сигнатуры "ustar" по смещению 257 в распакованном потоке
-            let probe_f = open_input_file(path).map_err(|e| e.to_string())?;
-            let mut gz_probe = GzDecoder::new(probe_f);
-            let mut hdr512 = [0u8; 512];
-            let mut got = 0usize;
-            while got < 512 {
-                match gz_probe.read(&mut hdr512[got..]) {
-                    Ok(0) => break,
-                    Ok(k) => got += k,
-                    Err(_) => break,
-                }
-            }
-            got >= 263 && &hdr512[257..262] == b"ustar"
-        };
-
-        let file = open_input_file(path).map_err(|e| e.to_string())?;
-        let mut gz = GzDecoder::new(file);
-        if !is_tar_gz {
-            // Одиночный .gz файл (например, dump.sql.gz -> dump.sql)
-            let raw_stem = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("output")
-                .strip_suffix(".gz")
-                .or_else(|| path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".GZ")))
-                .unwrap_or("output.bin");
-            let rel = sanitize_rel_path(raw_stem)?;
-            let target = dest_dir.join(rel);
-            if let Some(p) = target.parent() {
-                fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
-            }
-            let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
-            let copied = io::copy(&mut gz, &mut out_f).map_err(|e| format!("Ошибка GZ: {}", e))?;
-            on_progress(1, 1, 1, 1);
-            return Ok((1, copied));
-        }
-
-        let mut tar = tar::Archive::new(gz);
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        for entry in tar.entries().map_err(|e| format!("Ошибка TAR.GZ: {}", e))? {
-            if codec::is_cancelled() {
-                return Err("Операция отменена пользователем".into());
-            }
-            let mut entry = entry.map_err(|e| e.to_string())?;
-            let etype = entry.header().entry_type();
-            if etype.is_symlink() || etype.is_hard_link() {
-                return Err("Небезопасная ссылка (symlink/hardlink) в TAR.GZ архиве".into());
-            }
-            let rel = sanitize_rel_path(&entry.path().map_err(|e| e.to_string())?.to_string_lossy())?;
-            let target = dest_dir.join(rel);
-            if etype.is_dir() {
-                fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
-            } else if etype.is_file() {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
-                }
-                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
-                let copied = io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
-                extracted_files += 1;
-                extracted_bytes += copied;
-            }
-        }
-        on_progress(1, 1, 1, 1);
-        return Ok((extracted_files, extracted_bytes));
-    }
-
-    // 6. TAR
-    if lower.ends_with(".tar") {
-        let file = open_input_file(path).map_err(|e| e.to_string())?;
-        let mut tar = tar::Archive::new(file);
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        for entry in tar.entries().map_err(|e| format!("Ошибка TAR: {}", e))? {
-            if codec::is_cancelled() {
-                return Err("Операция отменена пользователем".into());
-            }
-            let mut entry = entry.map_err(|e| e.to_string())?;
-            let etype = entry.header().entry_type();
-            if etype.is_symlink() || etype.is_hard_link() {
-                return Err("Небезопасная ссылка (symlink/hardlink) в TAR архиве".into());
-            }
-            let rel = sanitize_rel_path(&entry.path().map_err(|e| e.to_string())?.to_string_lossy())?;
-            let target = dest_dir.join(rel);
-            if etype.is_dir() {
-                fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
-            } else if etype.is_file() {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
-                }
-                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
-                let copied = io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
-                extracted_files += 1;
-                extracted_bytes += copied;
-            }
-        }
-        on_progress(1, 1, 1, 1);
-        return Ok((extracted_files, extracted_bytes));
-    }
-
-    Err("Неподдерживаемый формат архива".into())
+    extract_standard_archive(path, &head[..nread], password, extraction, &[], on_progress)
+    })
 }
 
 fn normalize_filter_path(s: &str) -> String {
-    s.replace('\\', "/").trim_matches('/').to_string()
+    let mut p = s.replace('\\', "/");
+    p = p.trim_matches('/').to_string();
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest.trim_start_matches('/').to_string();
+    }
+    p
 }
 
-fn matches_any_filter(entry_path: &str, filters: &[String]) -> bool {
+fn entry_matches_filter(ep: &str, f: &str) -> bool {
+    f == "."
+        || ep == f
+        || (ep.len() > f.len() && ep.starts_with(f) && ep.as_bytes()[f.len()] == b'/')
+}
+
+fn mark_matching_filters(entry_path: &str, filters: &[String], matched: &mut [bool]) -> bool {
     if filters.is_empty() {
         return true;
     }
     let ep = normalize_filter_path(entry_path);
-    filters.iter().any(|f| {
-        ep == *f || (ep.len() > f.len() && ep.starts_with(f.as_str()) && ep.as_bytes()[f.len()] == b'/')
+    let mut hit = false;
+    for (i, f) in filters.iter().enumerate() {
+        if entry_matches_filter(&ep, f) {
+            matched[i] = true;
+            hit = true;
+        }
+    }
+    hit
+}
+
+fn ensure_all_filters_matched(filters: &[String], matched: &[bool], archive_label: &str) -> Result<(), String> {
+    if let Some(miss_idx) = matched.iter().position(|&m| !m) {
+        return Err(format!(
+            "Указанный путь '{}' не найден в архиве {}",
+            filters[miss_idx], archive_label
+        ));
+    }
+    Ok(())
+}
+
+struct ExtractionSelection<'a> {
+    filters: &'a [String],
+    matched: Vec<bool>,
+}
+
+impl<'a> ExtractionSelection<'a> {
+    fn new(filters: &'a [String]) -> Self {
+        Self { filters, matched: vec![false; filters.len()] }
+    }
+
+    fn includes(&mut self, name: &str) -> bool {
+        self.filters.is_empty() || mark_matching_filters(name, self.filters, &mut self.matched)
+    }
+
+    fn finish(&self, format: &str) -> Result<(), String> {
+        ensure_all_filters_matched(self.filters, &self.matched, format)
+    }
+}
+
+fn map_sevenz_error(ctx: &str, err: sevenz_rust2::Error) -> String {
+    match err {
+        sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => {
+            "PASSWORD_REQUIRED".into()
+        }
+        sevenz_rust2::Error::Other(msg) => msg.to_string(),
+        other => {
+            let message = other.to_string();
+            let lower = message.to_lowercase();
+            if lower.contains("passwordrequired") || lower.contains("wrong password") {
+                "PASSWORD_REQUIRED".into()
+            } else {
+                format!("{}: {}", ctx, message)
+            }
+        }
+    }
+}
+
+fn open_zip_entry<'a>(
+    zip: &'a mut zip::ZipArchive<File>,
+    index: usize,
+    password: Option<&str>,
+) -> Result<zip::read::ZipFile<'a, File>, String> {
+    use zip::result::ZipError;
+
+    if let Some(password) = password.filter(|p| !p.is_empty()) {
+        return zip.by_index_decrypt(index, password.as_bytes())
+            .map_err(|e| format!("Ошибка пароля ZIP: {}", e));
+    }
+    zip.by_index(index).map_err(|e| match e {
+        ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) => "PASSWORD_REQUIRED".into(),
+        _ => format!("Ошибка ZIP: {}", e),
     })
 }
 
+fn open_sevenz(path: &Path, password: Option<&str>) -> Result<sevenz_rust2::ArchiveReader<CancelReader<File>>, String> {
+    let password = match password.filter(|p| !p.is_empty()) {
+        Some(p) => sevenz_rust2::Password::from(p),
+        None => sevenz_rust2::Password::empty(),
+    };
+    let file = open_input_file(path).map_err(|e| e.to_string())?;
+    let reader = sevenz_rust2::ArchiveReader::new(CancelReader(file), password);
+    check_cancelled()?;
+    reader.map_err(|e| map_sevenz_error("Ошибка открытия 7Z", e))
+}
+
+fn is_tar_regular_file(kind: tar::EntryType) -> bool {
+    kind.is_file() || kind == tar::EntryType::GNUSparse
+}
+
+fn extract_tar<R: Read>(
+    reader: R,
+    compressed: bool,
+    extraction: &mut Extraction<'_>,
+    selection: &mut ExtractionSelection<'_>,
+) -> Result<(usize, u64), String> {
+    let format = if compressed { "TAR.GZ" } else { "TAR" };
+    let mut tar = tar::Archive::new(CancelReader(reader));
+    let mut staged_dirs = Vec::new();
+    let mut staged_files = Vec::new();
+    let mut files = 0;
+    let mut bytes = 0;
+    for entry in tar.entries().map_err(|e| format!("Ошибка {}: {}", format, e))? {
+        check_cancelled()?;
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.path().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+        if !selection.includes(&name) {
+            copy_with_cancel(&mut entry, &mut io::sink())?;
+            continue;
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() {
+            return Err(format!("Небезопасная ссылка (symlink/hardlink) в {} архиве", format));
+        }
+        if kind.is_dir() {
+            if !is_curdir_only(&name) {
+                staged_dirs.push(name);
+            }
+        } else if is_tar_regular_file(kind) {
+            let (staged, copied) = extraction.stage_reader(&name, &mut entry, None)?;
+            staged_files.push(staged);
+            bytes += copied;
+            files += 1;
+        } else {
+            return Err(format!(
+                "Неподдерживаемый тип записи в {} ({:?}): {}",
+                format, kind, name
+            ));
+        }
+    }
+
+    selection.finish(format)?;
+    if compressed {
+        verify_gzip_tail(&mut tar.into_inner())?;
+    }
+    extraction.commit_batch(staged_dirs, staged_files)?;
+    Ok((files, bytes))
+}
+
+fn extract_standard_archive(
+    path: &Path,
+    head: &[u8],
+    password: Option<&str>,
+    extraction: &mut Extraction<'_>,
+    filters: &[String],
+    on_progress: impl Fn(usize, usize, usize, usize) + Sync,
+) -> Result<(usize, u64), String> {
+    let mut selection = ExtractionSelection::new(filters);
+
+    if head.starts_with(codec::MAGIC) || head.starts_with(codec::MAGIC_V11) {
+        let name = ns12_output_name(path);
+        selection.includes(&name);
+        selection.finish("NS12")?;
+        let raw = read_archive_to_end(path)?;
+        let decoded = codec::decompress_bytes_with_progress(&raw, on_progress)?;
+        return Ok((1, extraction.write_file(&name, &mut decoded.as_slice(), None)?));
+    }
+
+    if is_zip_magic(head, head.len()) {
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Ошибка ZIP: {}", e))?;
+        let total = zip.len();
+        let wanted_indices: Option<Vec<usize>> = if !filters.is_empty() {
+            let mut wanted = Vec::new();
+            for i in 0..total {
+                check_cancelled()?;
+                let name = zip.name_for_index(i)
+                    .ok_or_else(|| format!("Запись ZIP {} отсутствует", i))?
+                    .map_err(|e| format!("Ошибка имени записи ZIP: {}", e))?;
+                if selection.includes(&name) {
+                    wanted.push(i);
+                }
+            }
+            // Проверяем все запрошенные фильтры ДО записи каких-либо файлов на диск!
+            selection.finish("ZIP")?;
+            Some(wanted)
+        } else {
+            None
+        };
+        let mut staged_dirs = Vec::new();
+        let mut staged_files = Vec::new();
+        let mut files = 0;
+        let mut bytes = 0;
+        let iter_indices: Vec<usize> = wanted_indices.unwrap_or_else(|| (0..total).collect());
+        let iter_total = iter_indices.len().max(1);
+        for (step, i) in iter_indices.into_iter().enumerate() {
+            check_cancelled()?;
+            let mut entry = open_zip_entry(&mut zip, i, password)?;
+            let name = entry.name().map_err(|e| format!("Ошибка имени записи ZIP: {}", e))?.into_owned();
+            if entry.is_dir() {
+                staged_dirs.push(name);
+            } else {
+                let (staged, copied) = extraction.stage_reader(&name, &mut entry, None)?;
+                staged_files.push(staged);
+                bytes += copied;
+                files += 1;
+            }
+            on_progress(step + 1, iter_total, step + 1, iter_total);
+        }
+        extraction.commit_batch(staged_dirs, staged_files)?;
+        return Ok((files, bytes));
+    }
+
+    if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        let mut archive = open_sevenz(path, password)?;
+        let mut staged_dirs = Vec::new();
+        let mut staged_files = Vec::new();
+        let mut files = 0;
+        let mut bytes = 0;
+        on_progress(0, 1, 0, 1);
+        archive.for_each_entries(|entry, reader| {
+            check_cancelled().map_err(|e| sevenz_rust2::Error::Other(e.into()))?;
+            if entry.is_anti_item {
+                return Ok(true);
+            }
+            let result = if !selection.includes(entry.name()) {
+                // Пропущенную запись solid-архива нужно дочитать до следующей.
+                copy_with_cancel(reader, &mut io::sink()).map(|_| ())
+            } else if entry.is_directory() {
+                staged_dirs.push(entry.name().to_string());
+                Ok(())
+            } else {
+                extraction.stage_reader(entry.name(), reader, None).map(|(staged, copied)| {
+                    staged_files.push(staged);
+                    files += 1;
+                    bytes += copied;
+                })
+            };
+            result.map_err(|e| sevenz_rust2::Error::Other(e.into()))?;
+            Ok(true)
+        })
+        .map_err(|e| map_sevenz_error("Ошибка распаковки 7Z", e))?;
+        selection.finish("7Z")?;
+        extraction.commit_batch(staged_dirs, staged_files)?;
+        on_progress(1, 1, 1, 1);
+        return Ok((files, bytes));
+    }
+
+    let lower = path.to_string_lossy().to_lowercase();
+    let result = if head.starts_with(&[0x1F, 0x8B]) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
+        let mut gzip = MultiGzDecoder::new(CancelReader(file));
+        if is_tar_gz_file(path) {
+            extract_tar(gzip, true, extraction, &mut selection)?
+        } else {
+            let name = plain_gz_output_name(path);
+            selection.includes(&name);
+            selection.finish("GZIP")?;
+            (1, extraction.write_file(&name, &mut gzip, None)?)
+        }
+    } else if lower.ends_with(".tar") {
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
+        extract_tar(file, false, extraction, &mut selection)?
+    } else {
+        return Err("Неподдерживаемый формат архива".into());
+    };
+    on_progress(1, 1, 1, 1);
+    Ok(result)
+}
+
 /// Выборочное извлечение конкретных файлов/папок из архива.
-/// Для незашифрованного NSCA Chunked пропускает ненужные 1.5–2.25 ГиБ чанки за < 1 мс через seek по 12-байтному заголовку NS12!
+/// Для незашифрованного NSCA Chunked пропускает ненужные чанки через seek по заголовку NS12.
 pub fn extract_selected_from_archive<F>(
     path: &Path,
     dest_dir: &Path,
@@ -1656,128 +3368,79 @@ pub fn extract_selected_from_archive<F>(
 where
     F: Fn(usize, usize, usize, usize) + Sync,
 {
-    let filters: Vec<String> = selected_paths
-        .iter()
-        .map(|s| normalize_filter_path(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if filters.is_empty() {
+    if selected_paths.is_empty() {
         return extract_any_archive(path, dest_dir, password, on_progress);
     }
+    let mut filters: Vec<String> = Vec::with_capacity(selected_paths.len());
+    for raw in selected_paths {
+        let norm = normalize_filter_path(raw);
+        if norm.is_empty() {
+            return Err("Пустой путь в фильтре выборочного извлечения".into());
+        }
+        filters.push(norm);
+    }
 
-    fs::create_dir_all(win_long_path(dest_dir))
-        .map_err(|e| format!("Не удалось создать папку {}: {}", dest_dir.display(), e))?;
-
+    run_extraction_with_cleanup(path, dest_dir, |extraction| {
     let mut head = [0u8; 8];
-    let nread = {
-        let mut f = open_input_file(path)
-            .map_err(|e| format!("Не удалось открыть {}: {}", path.display(), e))?;
-        f.read(&mut head).unwrap_or(0)
-    };
+    let mut f = open_input_file(path)
+        .map_err(|e| format!("Не удалось открыть {}: {}", path.display(), e))?;
+    let nread = f.read(&mut head).map_err(|e| e.to_string())?;
 
     // 1. NSCA (Chunked с быстрым seek по чанкам + legacy)
     if nread >= 5 && &head[0..4] == ARCHIVE_MAGIC {
-        let flags = head[4];
+        let flags = checked_nsca_flags(head[4])?;
         if (flags & FLAG_CHUNKED) != 0 {
-            let mut f = open_input_file(path).map_err(|e| e.to_string())?;
-            let archive_size = f.metadata().map(|m| m.len()).unwrap_or(0);
             let encrypted = (flags & FLAG_ENCRYPTED) != 0;
-            f.seek(SeekFrom::Start(5)).map_err(|e| e.to_string())?;
-
-            let (cipher_opt, nonce_base) = if encrypted {
-                let mut salt = [0u8; 16];
-                let mut nbase = [0u8; 12];
-                f.read_exact(&mut salt)
-                    .map_err(|_| "Повреждённый заголовок шифрования NSCA".to_string())?;
-                f.read_exact(&mut nbase)
-                    .map_err(|_| "Повреждённый заголовок шифрования NSCA".to_string())?;
-                let pwd = password.filter(|p| !p.is_empty()).ok_or("PASSWORD_REQUIRED")?;
-                let key = derive_key(pwd, &salt)?;
-                let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
-                (Some(cipher), nbase)
-            } else {
-                (None, [0u8; 12])
-            };
-
-            let mut meta12 = [0u8; 12];
-            f.read_exact(&mut meta12)
-                .map_err(|_| "Повреждённый заголовок чанков NSCA".to_string())?;
-            let toc_offset = u64::from_le_bytes(meta12[0..8].try_into().unwrap());
-            let chunk_count = u32::from_le_bytes(meta12[8..12].try_into().unwrap());
-            let chunks_start = f.stream_position().map_err(|e| e.to_string())?;
-
-            f.seek(SeekFrom::Start(toc_offset))
-                .map_err(|_| "Повреждённое смещение оглавления NSCA".to_string())?;
-            let mut tlen_buf = [0u8; 4];
-            f.read_exact(&mut tlen_buf)
-                .map_err(|_| "Повреждённый размер оглавления NSCA".to_string())?;
-            let toc_len = u32::from_le_bytes(tlen_buf) as usize;
-            if toc_offset
-                .checked_add(4 + toc_len as u64)
-                .map(|end| end > archive_size)
-                .unwrap_or(true)
-            {
-                return Err("Некорректный размер оглавления NSCA".into());
-            }
-            let mut toc_buf = vec![0u8; toc_len];
-            f.read_exact(&mut toc_buf)
-                .map_err(|_| "Неожиданный конец оглавления NSCA".to_string())?;
-            let toc_comp = if let Some(ref cipher) = cipher_opt {
-                let nonce_toc = derive_chunk_nonce(&nonce_base, u64::MAX);
-                cipher
-                    .decrypt(Nonce::from_slice(&nonce_toc), toc_buf.as_ref())
-                    .map_err(|_| "Неверный пароль или повреждённый архив".to_string())?
-            } else {
-                toc_buf
-            };
-            let toc_raw = codec::decompress_bytes_with_progress(&toc_comp, |_, _, _, _| {})?;
-            let entries = deserialize_toc(&toc_raw)?;
+            let archive = ChunkedNsca::read(&mut f, encrypted, password)?;
+            let entries = &archive.entries;
 
             let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(entries.len());
             let mut wanted_indices: Vec<usize> = Vec::new();
             let mut solid_cursor = 0u64;
             let mut extracted_files = 0usize;
             let mut extracted_bytes = 0u64;
-            let mut matched_any = false;
+            let mut matched_filters = vec![false; filters.len()];
             let mut max_wanted_end = 0u64;
             let mut wanted_total_bytes = 0u64;
 
+            // Сначала сверяем все запрошенные пути с оглавлением, чтобы не было частичного извлечения
+            let mut wanted_flags = vec![false; entries.len()];
             for (idx, e) in entries.iter().enumerate() {
-                let want = matches_any_filter(&e.path, &filters);
-                if want {
-                    matched_any = true;
+                if mark_matching_filters(&e.path, &filters, &mut matched_filters) {
+                    wanted_flags[idx] = true;
                 }
+            }
+            ensure_all_filters_matched(&filters, &matched_filters, "NSCA")?;
+
+            let mut staged_dirs: Vec<String> = Vec::new();
+            let mut staged_files: Vec<StagedExtraction> = Vec::new();
+            for (idx, e) in entries.iter().enumerate() {
+                let want = wanted_flags[idx];
                 if e.is_dir {
                     ranges.push((solid_cursor, solid_cursor));
                     if want {
-                        let rel = sanitize_rel_path(&e.path)?;
-                        fs::create_dir_all(win_long_path(&dest_dir.join(rel)))
-                            .map_err(|err| format!("Ошибка создания папки: {}", err))?;
+                        staged_dirs.push(e.path.clone());
                     }
                 } else if e.size == 0 {
                     ranges.push((solid_cursor, solid_cursor));
                     if want {
-                        let rel = sanitize_rel_path(&e.path)?;
-                        let target = dest_dir.join(rel);
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
-                        }
-                        let out_f = create_output_file(&target)
-                            .map_err(|err| format!("Ошибка создания {}: {}", target.display(), err))?;
-                        apply_mtime(&out_f, e.mtime);
-                        if e.crc32 != 0 {
-                            return Err(format!("Ошибка CRC32 для пустого файла {}", e.path));
-                        }
+                        check_nsca_crc(e, 0)?;
+                        let (staged, _) = extraction.stage_reader(&e.path, &mut io::empty(), Some(e.mtime))?;
+                        staged_files.push(staged);
                         extracted_files += 1;
                     }
                 } else {
                     let start = solid_cursor;
-                    let end = solid_cursor + e.size;
+                    let end = solid_cursor
+                        .checked_add(e.size)
+                        .ok_or_else(|| "Переполнение смещения в оглавлении NSCA".to_string())?;
                     ranges.push((start, end));
                     solid_cursor = end;
                     if want {
                         wanted_indices.push(idx);
-                        wanted_total_bytes += e.size;
+                        wanted_total_bytes = wanted_total_bytes
+                            .checked_add(e.size)
+                            .ok_or_else(|| "Переполнение размера выборки NSCA".to_string())?;
                         if end > max_wanted_end {
                             max_wanted_end = end;
                         }
@@ -1786,81 +3449,60 @@ where
             }
 
             if wanted_indices.is_empty() {
-                if !matched_any {
-                    return Err("Указанный путь не найден в архиве".into());
-                }
+                extraction.commit_batch(staged_dirs, staged_files)?;
                 on_progress(1, 1, 1, 1);
                 return Ok((extracted_files, 0));
             }
 
-            f.seek(SeekFrom::Start(chunks_start)).map_err(|e| e.to_string())?;
             let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
             let mut chunk_solid_off = 0u64;
-            let mut active_file: Option<(usize, BufWriter<File>, Crc32)> = None;
+            let mut chunks_read = 0;
+            let mut active_file: Option<(usize, NscaFile<'_>)> = None;
+            let expected_nonempty_files = wanted_indices.len();
+            let mut extracted_nonempty_files = 0usize;
             let total_prog = wanted_total_bytes.min(usize::MAX as u64).max(1) as usize;
 
-            for c_idx in 0..chunk_count {
+            for c_idx in 0..archive.chunk_count {
                 if chunk_solid_off >= max_wanted_end {
                     break;
                 }
                 if codec::is_cancelled() {
+                    drop(active_file.take());
                     return Err("Операция отменена пользователем".into());
                 }
-                let mut clen_buf = [0u8; 4];
-                reader
-                    .read_exact(&mut clen_buf)
-                    .map_err(|_| "Неожиданный конец чанка NSCA".to_string())?;
-                let clen = u32::from_le_bytes(clen_buf) as usize;
-                if (clen as u64) > archive_size {
-                    return Err("Некорректный размер чанка NSCA (повреждённый архив)".into());
-                }
+                let clen = read_chunk_len(&mut reader, archive.toc_offset, c_idx)?;
+                chunks_read += 1;
 
-                // Быстрый пропуск ненужного чанка через 12-байтный заголовок NS12 (0 мс распаковки!)
-                let comp = if cipher_opt.is_none() && clen >= 12 {
-                    let mut hdr = [0u8; 12];
-                    reader
-                        .read_exact(&mut hdr)
-                        .map_err(|_| "Неожиданный конец заголовка чанка NSCA".to_string())?;
-                    if &hdr[0..4] == codec::MAGIC || &hdr[0..4] == codec::MAGIC_V11 {
-                        let chunk_orig = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
-                        let chunk_end = chunk_solid_off + chunk_orig;
-                        let needed = wanted_indices
-                            .iter()
-                            .any(|&idx| ranges[idx].0 < chunk_end && ranges[idx].1 > chunk_solid_off);
-                        if !needed {
-                            reader
-                                .seek_relative((clen - 12) as i64)
-                                .map_err(|e| format!("Ошибка seek по чанку NSCA: {}", e))?;
-                            chunk_solid_off = chunk_end;
-                            continue;
-                        }
+                // Для незашифрованного чанка можно пропустить декодирование по заголовку NS12.
+                if !encrypted && clen >= codec::STREAM_HEADER_LEN {
+                    let mut hdr = [0u8; codec::STREAM_HEADER_LEN];
+                    reader.read_exact(&mut hdr)
+                        .map_err(|_| "Неожиданный конец заголовка чанка NSCA")?;
+                    let (chunk_orig, _) = codec::read_stream_header(&hdr)?;
+                    let chunk_end = chunk_solid_off.checked_add(chunk_orig as u64)
+                        .filter(|&end| end <= solid_cursor)
+                        .ok_or("Некорректный распакованный размер чанка NSCA")?;
+                    let needed = wanted_indices
+                        .iter()
+                        .any(|&idx| ranges[idx].0 < chunk_end && ranges[idx].1 > chunk_solid_off);
+                    if !needed {
+                        reader.seek_relative((clen - hdr.len()) as i64)
+                            .map_err(|e| format!("Ошибка seek по чанку NSCA: {}", e))?;
+                        chunk_solid_off = chunk_end;
+                        continue;
                     }
-                    let mut cbuf = vec![0u8; clen];
-                    cbuf[0..12].copy_from_slice(&hdr);
-                    reader
-                        .read_exact(&mut cbuf[12..])
-                        .map_err(|_| "Неожиданный конец данных чанка NSCA".to_string())?;
-                    cbuf
-                } else {
-                    let mut cbuf = vec![0u8; clen];
-                    reader
-                        .read_exact(&mut cbuf)
-                        .map_err(|_| "Неожиданный конец данных чанка NSCA".to_string())?;
-                    if let Some(ref cipher) = cipher_opt {
-                        let nonce = derive_chunk_nonce(&nonce_base, c_idx as u64);
-                        cipher
-                            .decrypt(Nonce::from_slice(&nonce), cbuf.as_ref())
-                            .map_err(|_| "Неверный пароль или повреждённый чанк данных".to_string())?
-                    } else {
-                        cbuf
-                    }
-                };
+                    reader.seek_relative(-(hdr.len() as i64)).map_err(|e| e.to_string())?;
+                }
+                let comp = archive.decode_chunk(read_nsca_bytes(&mut reader, clen)?, c_idx)?;
 
                 let solid = codec::decompress_bytes_with_progress(&comp, |db, tb, _, _| {
                     let cur = (extracted_bytes as usize).min(total_prog);
                     on_progress(db, tb, cur, total_prog);
                 })?;
-                let chunk_end = chunk_solid_off + solid.len() as u64;
+                let chunk_end = chunk_solid_off
+                    .checked_add(solid.len() as u64)
+                    .filter(|&end| end <= solid_cursor)
+                    .ok_or("Некорректный распакованный размер чанка NSCA")?;
 
                 for &idx in &wanted_indices {
                     let (f_start, f_end) = ranges[idx];
@@ -1872,41 +3514,19 @@ where
                     let slice = &solid[s_from..s_to];
                     let e = &entries[idx];
 
-                    let is_same_active = active_file.as_ref().map(|a| a.0 == idx).unwrap_or(false);
-                    if !is_same_active {
-                        if active_file.is_some() {
-                            return Err("Внутренняя ошибка порядка файлов при выборочном извлечении".into());
-                        }
-                        let rel = sanitize_rel_path(&e.path)?;
-                        let target = dest_dir.join(rel);
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
-                        }
-                        let out_f = create_output_file(&target)
-                            .map_err(|err| format!("Ошибка создания {}: {}", target.display(), err))?;
-                        active_file = Some((idx, BufWriter::with_capacity(STREAM_BUF_SIZE, out_f), Crc32::new()));
-                    }
-
-                    if let Some((_, ref mut w, ref mut hasher)) = active_file {
-                        w.write_all(slice)
-                            .map_err(|err| format!("Ошибка записи {}: {}", e.path, err))?;
-                        hasher.update(slice);
-                        extracted_bytes += slice.len() as u64;
-                    }
-
+                    let mut file = match active_file.take() {
+                        Some((active_idx, file)) if active_idx == idx => file,
+                        Some(_) => return Err("Внутренняя ошибка порядка файлов при выборочном извлечении".into()),
+                        None => NscaFile::new(e, &extraction)?,
+                    };
+                    file.append(slice)?;
+                    extracted_bytes += slice.len() as u64;
                     if f_end <= chunk_end {
-                        if let Some((_, mut w, hasher)) = active_file.take() {
-                            w.flush().map_err(|err| err.to_string())?;
-                            apply_mtime(w.get_ref(), e.mtime);
-                            let actual_crc = hasher.finalize();
-                            if actual_crc != e.crc32 {
-                                return Err(format!(
-                                    "Ошибка контрольной суммы CRC32 для файла {} (ожидалось {:08X}, получено {:08X})",
-                                    e.path, e.crc32, actual_crc
-                                ));
-                            }
-                            extracted_files += 1;
-                        }
+                        staged_files.push(file.finish()?);
+                        extracted_files += 1;
+                        extracted_nonempty_files += 1;
+                    } else {
+                        active_file = Some((idx, file));
                     }
                 }
 
@@ -1914,234 +3534,31 @@ where
                 on_progress(1, 1, (extracted_bytes as usize).min(total_prog), total_prog);
             }
 
-            if active_file.is_some() {
+            if chunks_read == archive.chunk_count {
+                ensure_chunks_end(&mut reader, archive.toc_offset)?;
+                if chunk_solid_off != solid_cursor {
+                    return Err("Неожиданный конец solid-потока при выборочном извлечении".into());
+                }
+            }
+            if active_file.take().is_some() {
                 return Err("Неожиданный конец solid-потока при выборочном извлечении".into());
             }
+            if extracted_nonempty_files != expected_nonempty_files {
+                return Err(format!(
+                    "Неполные данные в архиве NSCA при выборочном извлечении: получено {} из {} файлов",
+                    extracted_nonempty_files, expected_nonempty_files
+                ));
+            }
+            extraction.commit_batch(staged_dirs, staged_files)?;
             on_progress(1, 1, total_prog, total_prog);
             return Ok((extracted_files, extracted_bytes));
         }
 
-        // Legacy single-chunk NSCA
-        let raw = fs::read(path).map_err(|e| e.to_string())?;
-        let (entries, data_comp, _) = parse_nsca_parts(&raw, password)?;
-        let solid = codec::decompress_bytes_with_progress(&data_comp, on_progress)?;
-        let mut offset = 0usize;
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        for e in &entries {
-            let want = matches_any_filter(&e.path, &filters);
-            if e.is_dir {
-                if want {
-                    let rel = sanitize_rel_path(&e.path)?;
-                    fs::create_dir_all(win_long_path(&dest_dir.join(rel)))
-                        .map_err(|err| format!("Ошибка создания папки: {}", err))?;
-                }
-            } else {
-                let sz = e.size as usize;
-                if offset + sz > solid.len() {
-                    return Err("Неожиданный конец solid-потока при извлечении".into());
-                }
-                let slice = &solid[offset..offset + sz];
-                offset += sz;
-                if !want {
-                    continue;
-                }
-                let mut hasher = Crc32::new();
-                hasher.update(slice);
-                let actual_crc = hasher.finalize();
-                if actual_crc != e.crc32 {
-                    return Err(format!(
-                        "Ошибка контрольной суммы CRC32 для файла {} (ожидалось {:08X}, получено {:08X})",
-                        e.path, e.crc32, actual_crc
-                    ));
-                }
-                let rel = sanitize_rel_path(&e.path)?;
-                let target = dest_dir.join(rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(win_long_path(parent)).map_err(|err| err.to_string())?;
-                }
-                let mut out_f = create_output_file(&target)
-                    .map_err(|err| format!("Ошибка записи {}: {}", target.display(), err))?;
-                out_f
-                    .write_all(slice)
-                    .map_err(|err| format!("Ошибка записи {}: {}", target.display(), err))?;
-                apply_mtime(&out_f, e.mtime);
-                extracted_files += 1;
-                extracted_bytes += e.size;
-            }
-        }
-        return Ok((extracted_files, extracted_bytes));
+        return extract_legacy_nsca(path, password, extraction, &filters, on_progress);
     }
 
-    // 2. ZIP selective
-    if nread >= 4 && &head[0..2] == b"PK" {
-        let file = open_input_file(path).map_err(|e| e.to_string())?;
-        let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Ошибка ZIP: {}", e))?;
-        let total = zip.len();
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        for i in 0..total {
-            if codec::is_cancelled() {
-                return Err("Операция отменена пользователем".into());
-            }
-            let mut zf = match password.filter(|p| !p.is_empty()) {
-                Some(pwd) => zip.by_index_decrypt(i, pwd.as_bytes()).map_err(|e| format!("Ошибка пароля ZIP: {}", e))?,
-                None => zip.by_index(i).map_err(|e| {
-                    let s = e.to_string();
-                    if s.to_lowercase().contains("password") { "PASSWORD_REQUIRED".into() } else { format!("Ошибка ZIP: {}", s) }
-                })?,
-            };
-            if !matches_any_filter(zf.name(), &filters) {
-                continue;
-            }
-            let rel = sanitize_rel_path(zf.name())?;
-            let target = dest_dir.join(rel);
-            if zf.is_dir() {
-                fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
-            } else {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
-                }
-                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
-                let copied = io::copy(&mut zf, &mut out_f).map_err(|e| e.to_string())?;
-                extracted_files += 1;
-                extracted_bytes += copied;
-            }
-            on_progress(i + 1, total, i + 1, total);
-        }
-        return Ok((extracted_files, extracted_bytes));
-    }
-
-    // 3. TAR.GZ / TGZ / TAR selective (с защитой от TarSlip и поддержкой отмены)
-    let lower = path.to_string_lossy().to_lowercase();
-    if (nread >= 2 && head[0] == 0x1F && head[1] == 0x8B) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = open_input_file(path).map_err(|e| e.to_string())?;
-        let gz = GzDecoder::new(file);
-        let mut tar = tar::Archive::new(gz);
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        for entry in tar.entries().map_err(|e| format!("Ошибка TAR.GZ: {}", e))? {
-            if codec::is_cancelled() {
-                return Err("Операция отменена пользователем".into());
-            }
-            let mut entry = entry.map_err(|e| e.to_string())?;
-            let raw_name = entry.path().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-            if !matches_any_filter(&raw_name, &filters) {
-                continue;
-            }
-            let etype = entry.header().entry_type();
-            if etype.is_symlink() || etype.is_hard_link() {
-                return Err("Небезопасная ссылка (symlink/hardlink) в TAR.GZ архиве".into());
-            }
-            let rel = sanitize_rel_path(&raw_name)?;
-            let target = dest_dir.join(rel);
-            if etype.is_dir() {
-                fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
-            } else if etype.is_file() {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
-                }
-                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
-                let copied = io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
-                extracted_files += 1;
-                extracted_bytes += copied;
-            }
-        }
-        on_progress(1, 1, 1, 1);
-        return Ok((extracted_files, extracted_bytes));
-    }
-
-    if lower.ends_with(".tar") {
-        let file = open_input_file(path).map_err(|e| e.to_string())?;
-        let mut tar = tar::Archive::new(file);
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        for entry in tar.entries().map_err(|e| format!("Ошибка TAR: {}", e))? {
-            if codec::is_cancelled() {
-                return Err("Операция отменена пользователем".into());
-            }
-            let mut entry = entry.map_err(|e| e.to_string())?;
-            let raw_name = entry.path().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-            if !matches_any_filter(&raw_name, &filters) {
-                continue;
-            }
-            let etype = entry.header().entry_type();
-            if etype.is_symlink() || etype.is_hard_link() {
-                return Err("Небезопасная ссылка (symlink/hardlink) в TAR архиве".into());
-            }
-            let rel = sanitize_rel_path(&raw_name)?;
-            let target = dest_dir.join(rel);
-            if etype.is_dir() {
-                fs::create_dir_all(win_long_path(&target)).map_err(|e| e.to_string())?;
-            } else if etype.is_file() {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(win_long_path(p)).map_err(|e| e.to_string())?;
-                }
-                let mut out_f = create_output_file(&target).map_err(|e| e.to_string())?;
-                let copied = io::copy(&mut entry, &mut out_f).map_err(|e| e.to_string())?;
-                extracted_files += 1;
-                extracted_bytes += copied;
-            }
-        }
-        on_progress(1, 1, 1, 1);
-        return Ok((extracted_files, extracted_bytes));
-    }
-
-    // 4. 7Z selective (не распаковывает весь архив целиком!)
-    if nread >= 6 && &head[0..6] == b"7z\xBC\xAF\x27\x1C" {
-        let pass_obj = match password.filter(|p| !p.is_empty()) {
-            Some(p) => sevenz_rust::Password::from(p),
-            None => sevenz_rust::Password::empty(),
-        };
-        let mut sz = sevenz_rust::SevenZReader::open(path, pass_obj).map_err(|e| {
-            let s = e.to_string();
-            if s.to_lowercase().contains("password") || s.to_lowercase().contains("decrypt") {
-                "PASSWORD_REQUIRED".into()
-            } else {
-                format!("Ошибка открытия 7Z: {}", s)
-            }
-        })?;
-        let mut extracted_files = 0usize;
-        let mut extracted_bytes = 0u64;
-        let mut matched_any = false;
-        on_progress(0, 1, 0, 1);
-        sz.for_each_entries(|entry, reader| {
-            if codec::is_cancelled() {
-                return Err(sevenz_rust::Error::Other("Операция отменена пользователем".into()));
-            }
-            if !matches_any_filter(entry.name(), &filters) {
-                if !entry.is_directory() {
-                    let _ = io::copy(reader, &mut io::sink())?;
-                }
-                return Ok(true);
-            }
-            matched_any = true;
-            let rel = sanitize_rel_path(entry.name())
-                .map_err(|e| sevenz_rust::Error::Other(e.into()))?;
-            let target = dest_dir.join(rel);
-            if entry.is_directory() {
-                fs::create_dir_all(win_long_path(&target))?;
-            } else {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(win_long_path(p))?;
-                }
-                let mut out_f = create_output_file(&target)?;
-                let copied = io::copy(reader, &mut out_f)?;
-                extracted_files += 1;
-                extracted_bytes += copied;
-            }
-            Ok(true)
-        })
-        .map_err(|e| format!("Ошибка выборочной распаковки 7Z: {}", e))?;
-        if !matched_any {
-            return Err("Указанный путь не найден в архиве 7Z".into());
-        }
-        on_progress(1, 1, 1, 1);
-        return Ok((extracted_files, extracted_bytes));
-    }
-
-    // Fallback (однофайловый NS12)
-    extract_any_archive(path, dest_dir, password, on_progress)
+    extract_standard_archive(path, &head[..nread], password, extraction, &filters, on_progress)
+    })
 }
 
 /// Проверяет целостность архива (распаковка всех блоков и сверка CRC32 каждого файла в памяти без записи на диск).
@@ -2153,77 +3570,21 @@ pub fn test_any_archive<F>(
 where
     F: Fn(usize, usize, usize, usize) + Sync,
 {
+    check_cancelled()?;
     let mut head = [0u8; 8];
-    let mut f = File::open(path).map_err(|e| format!("Ошибка открытия архива: {}", e))?;
+    let mut f = open_input_file(path).map_err(|e| format!("Ошибка открытия архива: {}", e))?;
     let nread = f.read(&mut head).map_err(|e| e.to_string())?;
 
     // 1. NSCA (Chunked или классический)
     if nread >= 5 && &head[0..4] == ARCHIVE_MAGIC {
-        let flags = head[4];
+        let flags = checked_nsca_flags(head[4])?;
         let encrypted = (flags & FLAG_ENCRYPTED) != 0;
         let chunked = (flags & FLAG_CHUNKED) != 0;
 
         if chunked {
-            let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-            let archive_size = meta.len();
-            let mut f = File::open(path).map_err(|e| e.to_string())?;
-            let mut hdr5 = [0u8; 5];
-            f.read_exact(&mut hdr5).map_err(|e| e.to_string())?;
-
-            let (cipher_opt, nonce_base) = if encrypted {
-                let pwd = password
-                    .filter(|p| !p.is_empty())
-                    .ok_or_else(|| "PASSWORD_REQUIRED".to_string())?;
-                let mut salt = [0u8; 16];
-                let mut nbase = [0u8; 12];
-                f.read_exact(&mut salt)
-                    .map_err(|_| "Повреждённый зашифрованный заголовок NSCA".to_string())?;
-                f.read_exact(&mut nbase)
-                    .map_err(|_| "Повреждённый зашифрованный заголовок NSCA".to_string())?;
-                let key = derive_key(pwd, &salt)?;
-                let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
-                (Some(cipher), nbase)
-            } else {
-                (None, [0u8; 12])
-            };
-
-            let mut meta12 = [0u8; 12];
-            f.read_exact(&mut meta12)
-                .map_err(|_| "Повреждённый заголовок NSCA Chunked".to_string())?;
-            let toc_offset = u64::from_le_bytes(meta12[0..8].try_into().unwrap());
-            let chunk_count = u32::from_le_bytes(meta12[8..12].try_into().unwrap());
-            let chunks_start = f.stream_position().map_err(|e| e.to_string())?;
-
-            if toc_offset + 4 > archive_size {
-                return Err("Некорректное смещение оглавления NSCA".into());
-            }
-            f.seek(SeekFrom::Start(toc_offset)).map_err(|e| e.to_string())?;
-            let mut len_buf = [0u8; 4];
-            f.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
-            let toc_len = u32::from_le_bytes(len_buf) as usize;
-            if toc_offset + 4 + (toc_len as u64) > archive_size {
-                return Err("Повреждённое оглавление NSCA".into());
-            }
-            let mut toc_buf = vec![0u8; toc_len];
-            f.read_exact(&mut toc_buf).map_err(|e| e.to_string())?;
-
-            let toc_comp = if let Some(ref cipher) = cipher_opt {
-                let nonce_toc = derive_chunk_nonce(&nonce_base, u64::MAX);
-                cipher
-                    .decrypt(Nonce::from_slice(&nonce_toc), toc_buf.as_ref())
-                    .map_err(|_| "Неверный пароль или повреждённый архив".to_string())?
-            } else {
-                toc_buf
-            };
-            let toc_raw = codec::decompress_bytes_with_progress(&toc_comp, |_, _, _, _| {})?;
-            let entries = deserialize_toc(&toc_raw)?;
-            let total_uncomp: usize = entries
-                .iter()
-                .map(|e| e.size)
-                .sum::<u64>()
-                .min(usize::MAX as u64) as usize;
-
-            f.seek(SeekFrom::Start(chunks_start)).map_err(|e| e.to_string())?;
+            let archive = ChunkedNsca::read(&mut f, encrypted, password)?;
+            let entries = &archive.entries;
+            let total_uncomp = checked_entries_total_size(entries)?.min(usize::MAX as u64) as usize;
             let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
 
             let mut entry_idx = 0usize;
@@ -2235,56 +3596,48 @@ where
             let mut verified_bytes = 0u64;
             let mut done_so_far = 0usize;
 
-            let advance_dirs_and_empty = |entry_idx: &mut usize, verified_files: &mut usize| {
-                while *entry_idx < entries.len() {
-                    let e = &entries[*entry_idx];
-                    if e.is_dir {
-                        *entry_idx += 1;
-                    } else if e.size == 0 {
-                        *verified_files += 1;
-                        *entry_idx += 1;
-                    } else {
-                        break;
+            let advance_dirs_and_empty =
+                |entry_idx: &mut usize, verified_files: &mut usize| -> Result<(), String> {
+                    while *entry_idx < entries.len() {
+                        let e = &entries[*entry_idx];
+                        if e.is_dir {
+                            *entry_idx += 1;
+                        } else if e.size == 0 {
+                            if e.crc32 != 0 {
+                                return Err(format!(
+                                    "Ошибка CRC32 для {}: ожидалось {:08X}, получено 00000000",
+                                    e.path, e.crc32
+                                ));
+                            }
+                            *verified_files += 1;
+                            *entry_idx += 1;
+                        } else {
+                            break;
+                        }
                     }
-                }
-            };
+                    Ok(())
+                };
 
-            advance_dirs_and_empty(&mut entry_idx, &mut verified_files);
+            advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
 
-            for cidx in 0..chunk_count {
+            for cidx in 0..archive.chunk_count {
                 if codec::is_cancelled() {
                     return Err("Операция отменена пользователем".into());
                 }
-                let mut clen_buf = [0u8; 4];
-                reader
-                    .read_exact(&mut clen_buf)
-                    .map_err(|_| format!("Обрезанный чанк #{} в архиве NSCA", cidx))?;
-                let clen = u32::from_le_bytes(clen_buf) as usize;
-                let mut cbuf = vec![0u8; clen];
-                reader
-                    .read_exact(&mut cbuf)
-                    .map_err(|_| format!("Обрезанный чанк #{} в архиве NSCA", cidx))?;
-
-                let comp = if let Some(ref cipher) = cipher_opt {
-                    let nonce = derive_chunk_nonce(&nonce_base, cidx as u64);
-                    cipher
-                        .decrypt(Nonce::from_slice(&nonce), cbuf.as_ref())
-                        .map_err(|_| format!("Ошибка расшифровки чанка #{}", cidx))?
-                } else {
-                    cbuf
-                };
+                let cbuf = read_bounded_chunk(&mut reader, archive.toc_offset, cidx)?;
+                let comp = archive.decode_chunk(cbuf, cidx)?;
 
                 let base_done = done_so_far;
                 let plain = codec::decompress_bytes_with_progress(&comp, |db, tb, dbytes, _| {
-                    let cur = (base_done + dbytes).min(total_uncomp);
+                    let cur = base_done.saturating_add(dbytes).min(total_uncomp);
                     on_progress(db, tb, cur, total_uncomp.max(1));
                 })?;
-                done_so_far = (base_done + plain.len()).min(total_uncomp);
+                done_so_far = base_done.saturating_add(plain.len()).min(total_uncomp);
 
                 let mut off = 0usize;
                 while off < plain.len() {
                     if cur_rem == 0 {
-                        advance_dirs_and_empty(&mut entry_idx, &mut verified_files);
+                        advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
                         if entry_idx >= entries.len() {
                             return Err("Лишние байты в потоке данных NSCA".into());
                         }
@@ -2295,7 +3648,7 @@ where
                         cur_hasher = Crc32::new();
                         entry_idx += 1;
                     }
-                    let take = (cur_rem as usize).min(plain.len() - off);
+                    let take = cur_rem.min((plain.len() - off) as u64) as usize;
                     cur_hasher.update(&plain[off..off + take]);
                     cur_rem -= take as u64;
                     verified_bytes += take as u64;
@@ -2313,7 +3666,8 @@ where
                     }
                 }
             }
-            advance_dirs_and_empty(&mut entry_idx, &mut verified_files);
+            ensure_chunks_end(&mut reader, archive.toc_offset)?;
+            advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
             if cur_rem != 0 || entry_idx != entries.len() {
                 return Err("Неожиданный конец архива NSCA при проверке".into());
             }
@@ -2322,7 +3676,7 @@ where
         }
 
         // Классический (одночанковый) NSCA
-        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        let raw = read_archive_to_end(path)?;
         let (entries, data_comp, _) = parse_nsca_parts(&raw, password)?;
         let solid = codec::decompress_bytes_with_progress(&data_comp, on_progress)?;
         let mut off = 0usize;
@@ -2332,12 +3686,16 @@ where
             if e.is_dir {
                 continue;
             }
-            let sz = e.size as usize;
-            if off + sz > solid.len() {
+            let sz = usize::try_from(e.size)
+                .map_err(|_| format!("Некорректный размер записи для {}", e.path))?;
+            let end_off = off
+                .checked_add(sz)
+                .ok_or_else(|| format!("Повреждён поток данных для {}", e.path))?;
+            if end_off > solid.len() {
                 return Err(format!("Повреждён поток данных для {}", e.path));
             }
             let mut h = Crc32::new();
-            h.update(&solid[off..off + sz]);
+            h.update(&solid[off..end_off]);
             let calc = h.finalize();
             if calc != e.crc32 {
                 return Err(format!(
@@ -2345,46 +3703,38 @@ where
                     e.path, e.crc32, calc
                 ));
             }
-            off += sz;
+            off = end_off;
             verified_files += 1;
             verified_bytes += e.size;
+        }
+        if off != solid.len() {
+            return Err("Лишние байты в потоке данных NSCA".into());
         }
         return Ok((verified_files, verified_bytes));
     }
 
     // 2. Сырой одиночный поток NS12 / NS11
     if nread >= 4 && (&head[0..4] == codec::MAGIC || &head[0..4] == codec::MAGIC_V11) {
-        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        let raw = read_archive_to_end(path)?;
         let plain = codec::decompress_bytes_with_progress(&raw, on_progress)?;
         return Ok((1, plain.len() as u64));
     }
 
-    // 3. ZIP
-    if nread >= 4 && &head[0..4] == b"PK\x03\x04" {
-        let file = File::open(path).map_err(|e| e.to_string())?;
+    // 3. ZIP (включая пустые ZIP PK\x05\x06)
+    if is_zip_magic(&head, nread) {
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Ошибка ZIP: {}", e))?;
         let total = archive.len();
-        let mut verified_files = 0usize;
-        let mut verified_bytes = 0u64;
+        let mut verified_files = 0;
+        let mut verified_bytes = 0;
         for i in 0..total {
-            let mut entry = match password.filter(|p| !p.is_empty()) {
-                Some(pwd) => archive
-                    .by_index_decrypt(i, pwd.as_bytes())
-                    .map_err(|e| format!("Ошибка расшифровки ZIP: {}", e))?,
-                None => archive.by_index(i).map_err(|e| {
-                    let s = e.to_string();
-                    if s.contains("Password") || s.contains("encrypted") {
-                        "PASSWORD_REQUIRED".into()
-                    } else {
-                        format!("Ошибка ZIP: {}", s)
-                    }
-                })?,
-            };
+            check_cancelled()?;
+            let mut entry = open_zip_entry(&mut archive, i, password)?;
             if !entry.is_dir() {
-                let sz = io::copy(&mut entry, &mut io::sink())
-                    .map_err(|e| format!("Ошибка проверки ZIP {}: {}", entry.name(), e))?;
+                let name = entry.name().map_err(|e| format!("Ошибка имени записи ZIP: {}", e))?.into_owned();
+                verified_bytes += copy_with_cancel(&mut entry, &mut io::sink())
+                    .map_err(|e| format!("Ошибка проверки ZIP {}: {}", name, e))?;
                 verified_files += 1;
-                verified_bytes += sz;
             }
             on_progress(i + 1, total, i + 1, total);
         }
@@ -2393,62 +3743,67 @@ where
 
     // 4. 7Z
     if nread >= 6 && &head[0..6] == b"7z\xBC\xAF\x27\x1C" {
-        let pass_obj = match password.filter(|p| !p.is_empty()) {
-            Some(p) => sevenz_rust::Password::from(p),
-            None => sevenz_rust::Password::empty(),
-        };
-        let mut sz = sevenz_rust::SevenZReader::open(path, pass_obj).map_err(|e| {
-            let s = e.to_string();
-            if s.to_lowercase().contains("password") || s.to_lowercase().contains("decrypt") {
-                "PASSWORD_REQUIRED".into()
-            } else {
-                format!("Ошибка открытия 7Z: {}", s)
-            }
-        })?;
-        let mut verified_files = 0usize;
-        let mut verified_bytes = 0u64;
+        check_cancelled()?;
+        let mut archive = open_sevenz(path, password)?;
+        let mut verified_files = 0;
+        let mut verified_bytes = 0;
         on_progress(0, 1, 0, 1);
-        sz.for_each_entries(|entry, reader| {
-            if !entry.is_directory() {
-                let n = io::copy(reader, &mut io::sink())?;
+        archive.for_each_entries(|entry, reader| {
+            check_cancelled().map_err(|e| sevenz_rust2::Error::Other(e.into()))?;
+            if !entry.is_directory() && !entry.is_anti_item {
+                verified_bytes += copy_with_cancel(reader, &mut io::sink())
+                    .map_err(|e| sevenz_rust2::Error::Other(e.into()))?;
                 verified_files += 1;
-                verified_bytes += n;
             }
             Ok(true)
         })
-        .map_err(|e| format!("Ошибка проверки 7Z: {}", e))?;
+        .map_err(|e| map_sevenz_error("Ошибка проверки 7Z", e))?;
+        check_cancelled()?;
         on_progress(1, 1, 1, 1);
         return Ok((verified_files, verified_bytes));
     }
 
-    // 5. TAR.GZ / TGZ / TAR
+    // 5. TAR.GZ / TGZ или одиночный GZ (multi-member!)
     let lower = path.to_string_lossy().to_lowercase();
     if (nread >= 2 && head[0] == 0x1F && head[1] == 0x8B) || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let gz = GzDecoder::new(file);
-        let mut tar = tar::Archive::new(gz);
+        let is_tar_gz = is_tar_gz_file(path);
+        let file = open_input_file(path).map_err(|e| e.to_string())?;
+        let mut gz = MultiGzDecoder::new(CancelReader(file));
+        if !is_tar_gz {
+            let sz = copy_with_cancel(&mut gz, &mut io::sink())?;
+            on_progress(1, 1, 1, 1);
+            return Ok((1, sz));
+        }
+        let mut tar = tar::Archive::new(CancelReader(gz));
         let mut verified_files = 0usize;
         let mut verified_bytes = 0u64;
         for entry in tar.entries().map_err(|e| format!("Ошибка TAR.GZ: {}", e))? {
+            if codec::is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
             let mut entry = entry.map_err(|e| e.to_string())?;
             if !entry.header().entry_type().is_dir() {
-                let sz = io::copy(&mut entry, &mut io::sink()).map_err(|e| e.to_string())?;
+                let sz = copy_with_cancel(&mut entry, &mut io::sink())?;
                 verified_files += 1;
                 verified_bytes += sz;
             }
         }
+        verify_gzip_tail(&mut tar.into_inner())?;
         on_progress(1, 1, 1, 1);
         return Ok((verified_files, verified_bytes));
     }
     if lower.ends_with(".tar") {
         let file = File::open(path).map_err(|e| e.to_string())?;
-        let mut tar = tar::Archive::new(file);
+        let mut tar = tar::Archive::new(CancelReader(file));
         let mut verified_files = 0usize;
         let mut verified_bytes = 0u64;
         for entry in tar.entries().map_err(|e| format!("Ошибка TAR: {}", e))? {
+            if codec::is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
             let mut entry = entry.map_err(|e| e.to_string())?;
             if !entry.header().entry_type().is_dir() {
-                let sz = io::copy(&mut entry, &mut io::sink()).map_err(|e| e.to_string())?;
+                let sz = copy_with_cancel(&mut entry, &mut io::sink())?;
                 verified_files += 1;
                 verified_bytes += sz;
             }
@@ -2458,4 +3813,686 @@ where
     }
 
     Err("Проверка целостности не поддерживается для этого формата".into())
+}
+
+#[cfg(test)]
+mod batch_rollback_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nscomp_batch_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_chunked_nsca_rejects_unaccounted_bytes() {
+        let root = make_temp_test_dir("section_boundaries");
+        let source = root.join("sample.flac");
+        let path = root.join("sample.nsc");
+        let output = root.join("output");
+        let progress = |_, _, _, _| {};
+        fs::write(&source, b"sample data").unwrap();
+        // Размер блока из публичного API округляется так же, как в RAW-кодеке.
+        create_nsc_archive(&[source], &path, CompressMode::Auto, 0, None, progress).unwrap();
+        let valid = fs::read(&path).unwrap();
+        assert_eq!(list_any_archive(&path, None).unwrap().total_uncompressed, 11);
+        assert_eq!(test_any_archive(&path, None, progress).unwrap(), (1, 11));
+
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(b"trailing text");
+        fs::write(&path, trailing).unwrap();
+        assert!(list_any_archive(&path, None).is_err());
+        assert!(test_any_archive(&path, None, progress).is_err());
+        assert!(extract_any_archive(&path, &output, None, progress).is_err());
+
+        let toc = u64::from_le_bytes(valid[5..13].try_into().unwrap()) as usize;
+        let mut gap = valid;
+        gap.insert(toc, 0);
+        gap[5..13].copy_from_slice(&((toc + 1) as u64).to_le_bytes());
+        fs::write(&path, gap).unwrap();
+        assert!(test_any_archive(&path, None, progress).is_err());
+        assert!(extract_any_archive(&path, &output, None, progress).is_err());
+        assert!(extract_selected_from_archive(&path, &output, None, &["sample.flac".into()], progress).is_err());
+        assert!(!output.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn test_toc_varint_and_section_end() {
+        let mut valid = Vec::new();
+        write_varint(&mut valid, u64::MAX);
+        assert_eq!(read_varint(&valid, &mut 0).unwrap(), u64::MAX);
+        *valid.last_mut().unwrap() = 2;
+        assert!(read_varint(&valid, &mut 0).is_err());
+        assert!(deserialize_toc(&[0]).unwrap().is_empty());
+        assert!(deserialize_toc(&[0, 0]).is_err());
+    }
+
+    #[test]
+    fn test_gzip_names_and_short_ns12_headers() {
+        assert_eq!(plain_gz_output_name(Path::new("🧩.gZ")), "🧩");
+        assert_eq!(plain_gz_output_name(Path::new(".gz")), ".gz.out");
+        let root = make_temp_test_dir("short_header");
+        let path = root.join("empty.nsc");
+        let stream = codec::wrap_raw_stream(&[], 65_536);
+        fs::write(&path, &stream).unwrap();
+        assert_eq!(list_any_archive(&path, None).unwrap().total_uncompressed, 0);
+        fs::write(&path, &stream[..stream.len() - 1]).unwrap();
+        assert!(list_any_archive(&path, None).unwrap_err().contains("Обрезанный заголовок"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn test_solid_minhash_groups_similar_files_without_changing_extraction() {
+        let root = make_temp_test_dir("solid_minhash");
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let mut similar = vec![b'a'; 20 * 1024];
+        similar[32] = b'c';
+        let files = [
+            ("a.log", vec![b'd'; 32]),
+            ("b.log", vec![b'e'; 32]),
+            ("c.log", vec![b'f'; 32]),
+            ("a.txt", vec![b'a'; 20 * 1024]),
+            ("b.txt", vec![b'b'; 20 * 1024]),
+            ("c.txt", similar),
+            ("a.mp4", vec![b'a'; 32]),
+            ("b.mp4", vec![b'b'; 32]),
+            ("c.mp4", vec![b'a'; 32]),
+            ("libdual-01234567.rlib", vec![b'a'; 32]),
+            ("libdual-fedcba98.rlib", vec![b'b'; 32]),
+            ("libother.rlib", vec![b'a'; 32]),
+            ("a.dll", vec![b'a'; 32]),
+            ("b.dll", vec![b'b'; 32]),
+            ("c.dll", vec![b'a'; 32]),
+        ];
+        for (name, data) in &files {
+            fs::write(source.join(name), data).unwrap();
+        }
+
+        let archive = root.join("archive.nsc");
+        let progress = |_, _, _, _| {};
+        create_nsc_archive(&[source], &archive, CompressMode::Fast, 64 * 1024, None, progress)
+            .unwrap();
+        let info = list_any_archive(&archive, None).unwrap();
+        let paths: Vec<_> = info.entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "source",
+                "source/libdual-01234567.rlib",
+                "source/libdual-fedcba98.rlib",
+                "source/libother.rlib",
+                "source/a.dll",
+                "source/b.dll",
+                "source/c.dll",
+                "source/a.log",
+                "source/b.log",
+                "source/c.log",
+                "source/a.txt",
+                "source/c.txt",
+                "source/b.txt",
+                "source/a.mp4",
+                "source/b.mp4",
+                "source/c.mp4",
+            ]
+        );
+
+        let full = root.join("full");
+        extract_any_archive(&archive, &full, None, progress).unwrap();
+        for (name, data) in &files {
+            assert_eq!(fs::read(full.join("source").join(name)).unwrap(), *data);
+        }
+        let selected = root.join("selected");
+        extract_selected_from_archive(
+            &archive,
+            &selected,
+            None,
+            &["source/c.txt".into()],
+            progress,
+        )
+        .unwrap();
+        assert_eq!(fs::read(selected.join("source/c.txt")).unwrap(), files[5].1);
+        assert_eq!(fs::read_dir(selected.join("source")).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn create_two_entry_zip(zip_path: &Path, name1: &str, data1: &[u8], name2: &str, data2: &[u8]) {
+        let f = File::create(zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zw.start_file(name1, opts).unwrap();
+        zw.write_all(data1).unwrap();
+        zw.start_file(name2, opts).unwrap();
+        zw.write_all(data2).unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn test_zip_selective_parent_file_conflict_preserves_first_file() {
+        let root = make_temp_test_dir("parent_file");
+        let zip_path = root.join("sample.zip");
+        let dest = root.join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        create_two_entry_zip(&zip_path, "first.txt", b"NEW_FIRST", "sub/second.txt", b"NEW_SECOND");
+
+        // Существующий первый файл и обычный файл на месте родительского каталога "sub"
+        let first_path = dest.join("first.txt");
+        let blocker_path = dest.join("sub");
+        fs::write(&first_path, b"OLD_FIRST").unwrap();
+        fs::write(&blocker_path, b"BLOCKER_FILE").unwrap();
+
+        let filters = vec!["first.txt".to_string(), "sub/second.txt".to_string()];
+        let res = extract_selected_from_archive(&zip_path, &dest, None, &filters, |_, _, _, _| {});
+        assert!(res.is_err(), "ожидалась ошибка при занятом родительском пути");
+        assert_eq!(fs::read(&first_path).unwrap(), b"OLD_FIRST");
+        assert_eq!(fs::read(&blocker_path).unwrap(), b"BLOCKER_FILE");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_zip_selective_locked_second_file_rolls_back_first_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_test_dir("locked_second");
+        let zip_path = root.join("sample.zip");
+        let dest = root.join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        create_two_entry_zip(&zip_path, "first.txt", b"NEW_FIRST", "nested/second.txt", b"NEW_SECOND");
+
+        let first_path = dest.join("first.txt");
+        let second_dir = dest.join("nested");
+        let second_path = second_dir.join("second.txt");
+        fs::create_dir_all(&second_dir).unwrap();
+        fs::write(&first_path, b"OLD_FIRST").unwrap();
+        fs::write(&second_path, b"OLD_SECOND").unwrap();
+
+        // Открываем второй файл без FILE_SHARE_DELETE (только FILE_SHARE_READ = 1),
+        // чтобы замена/переименование гарантированно завершились ошибкой на Windows.
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&second_path)
+            .unwrap();
+
+        let filters = vec!["first.txt".to_string(), "nested/second.txt".to_string()];
+        let res = extract_selected_from_archive(&zip_path, &dest, None, &filters, |_, _, _, _| {});
+        assert!(res.is_err(), "ожидалась ошибка при заблокированном втором файле");
+
+        // Первый файл должен быть полностью откатан к исходному содержимому!
+        assert_eq!(fs::read(&first_path).unwrap(), b"OLD_FIRST");
+        assert_eq!(fs::read(&second_path).unwrap(), b"OLD_SECOND");
+
+        // Убеждаемся, что временные/резервные файлы не остались в папке назначения.
+        let remaining: Vec<String> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), 2, "лишние файлы в dest: {:?}", remaining);
+
+        drop(_lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_rollback_failure_reports_backup_path() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_test_dir("rollback_fail");
+        let dest = root.join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        let first_path = dest.join("first.txt");
+        let bak_path = dest.join(".nscomp_tmp_backup_test");
+        fs::write(&first_path, b"NEW_FIRST").unwrap();
+        fs::write(&bak_path, b"OLD_FIRST").unwrap();
+
+        // Имитируем сторонний процесс, открывший уже заменённый первый файл без FILE_SHARE_DELETE.
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&first_path)
+            .unwrap();
+
+        let errs = rollback_batch_changes(
+            vec![(first_path.clone(), PathBuf::from("first.txt"), Some(bak_path.clone()))],
+            Vec::new(),
+        );
+        assert_eq!(errs.len(), 1, "ожидалась ошибка отката: {:?}", errs);
+        let combined = append_rollback_errors("Ошибка записи second.txt".into(), errs);
+        assert!(
+            combined.contains("ошибки отката"),
+            "сообщение должно явно указывать на сбой отката: {}",
+            combined
+        );
+        assert!(
+            combined.contains(&bak_path.display().to_string()),
+            "сообщение должно указывать путь к резервной копии: {}",
+            combined
+        );
+        assert_eq!(
+            fs::read(&bak_path).unwrap(),
+            b"OLD_FIRST",
+            "резервная копия должна сохраниться на диске"
+        );
+
+        drop(_lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_zip_selective_readonly_file_replacement_cleans_backup() {
+        let root = make_temp_test_dir("readonly_replace");
+        let zip_path = root.join("sample.zip");
+        let dest = root.join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        create_two_entry_zip(&zip_path, "ro.txt", b"NEW_RO", "other.txt", b"NEW_OTHER");
+
+        let ro_path = dest.join("ro.txt");
+        fs::write(&ro_path, b"OLD_RO").unwrap();
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_path, perms).unwrap();
+
+        let filters = vec!["ro.txt".to_string(), "other.txt".to_string()];
+        let res = extract_selected_from_archive(&zip_path, &dest, None, &filters, |_, _, _, _| {});
+        assert!(res.is_ok(), "замена read-only файла должна завершаться успешно: {:?}", res);
+        assert_eq!(fs::read(&ro_path).unwrap(), b"NEW_RO");
+        assert_eq!(fs::read(dest.join("other.txt")).unwrap(), b"NEW_OTHER");
+
+        let remaining: Vec<String> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remaining.len(),
+            2,
+            "после замены read-only файла не должно оставаться резервных копий: {:?}",
+            remaining
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_remove_backup_file_locked_readonly_preserves_hardlink_readonly() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_test_dir("ro_hardlink_locked");
+        let bak_path = root.join(".nscomp_tmp_locked_ro");
+        let link_path = root.join("external_hardlink.txt");
+        fs::write(&bak_path, b"OLD_RO_DATA").unwrap();
+        fs::hard_link(&bak_path, &link_path).unwrap();
+
+        let mut perms = fs::metadata(&bak_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&bak_path, perms).unwrap();
+
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&bak_path)
+            .unwrap();
+
+        let res = remove_backup_file(&bak_path);
+        assert!(res.is_err(), "удаление заблокированной резервной копии должно вернуть ошибку");
+        assert!(
+            fs::metadata(&bak_path).unwrap().permissions().readonly(),
+            "резервная копия должна сохранить атрибут «только чтение»"
+        );
+        assert!(
+            fs::metadata(&link_path).unwrap().permissions().readonly(),
+            "жёсткая ссылка должна сохранить атрибут «только чтение»"
+        );
+
+        drop(_lock);
+        let mut clear = fs::metadata(&link_path).unwrap().permissions();
+        clear.set_readonly(false);
+        let _ = fs::set_permissions(&link_path, clear);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_remove_backup_file_unlocked_readonly_preserves_hardlink_readonly() {
+        let root = make_temp_test_dir("ro_hardlink_unlocked");
+        let bak_path = root.join(".nscomp_tmp_unlocked_ro");
+        let link_path = root.join("external_hardlink.txt");
+        fs::write(&bak_path, b"OLD_RO_DATA").unwrap();
+        fs::hard_link(&bak_path, &link_path).unwrap();
+
+        let mut perms = fs::metadata(&bak_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&bak_path, perms).unwrap();
+
+        let res = remove_backup_file(&bak_path);
+        assert!(res.is_ok(), "удаление незаблокированной read-only копии должно пройти успешно: {:?}", res);
+        assert!(!bak_path.exists(), "резервная копия должна быть удалена");
+        assert_eq!(fs::read(&link_path).unwrap(), b"OLD_RO_DATA");
+        assert!(
+            fs::metadata(&link_path).unwrap().permissions().readonly(),
+            "жёсткая ссылка должна сохранить атрибут «только чтение» после удаления резервной копии"
+        );
+
+        let mut clear = fs::metadata(&link_path).unwrap().permissions();
+        clear.set_readonly(false);
+        let _ = fs::set_permissions(&link_path, clear);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_remove_readonly_fallback_reports_restore_failure() {
+        let mut set_calls = Vec::new();
+        let res = remove_readonly_fallback(
+            |ro| {
+                set_calls.push(ro);
+                if ro {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "restore denied"))
+                } else {
+                    Ok(())
+                }
+            },
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "remove denied")),
+        );
+        assert_eq!(set_calls, vec![false, true]);
+        let err = res.expect_err("ожидалась ошибка удаления и восстановления атрибута");
+        let msg = err.to_string();
+        assert!(msg.contains("remove denied"), "нет исходной ошибки удаления: {}", msg);
+        assert!(
+            msg.contains("не удалось восстановить атрибут «только чтение»") && msg.contains("restore denied"),
+            "нет ошибки восстановления атрибута: {}",
+            msg
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_disposition_ex_unsupported_filter() {
+        assert!(!is_disposition_ex_unsupported(&io::Error::from_raw_os_error(5)));  // ERROR_ACCESS_DENIED
+        assert!(!is_disposition_ex_unsupported(&io::Error::from_raw_os_error(32))); // ERROR_SHARING_VIOLATION
+        assert!(!is_disposition_ex_unsupported(&io::Error::from_raw_os_error(33))); // ERROR_LOCK_VIOLATION
+        assert!(is_disposition_ex_unsupported(&io::Error::from_raw_os_error(1)));   // ERROR_INVALID_FUNCTION
+        assert!(is_disposition_ex_unsupported(&io::Error::from_raw_os_error(50)));  // ERROR_NOT_SUPPORTED
+        assert!(is_disposition_ex_unsupported(&io::Error::from_raw_os_error(87)));  // ERROR_INVALID_PARAMETER
+        assert!(is_disposition_ex_unsupported(&io::Error::from_raw_os_error(120))); // ERROR_CALL_NOT_IMPLEMENTED
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_nsca_selective_locked_second_file_rolls_back_first_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_test_dir("nsca_locked_second");
+        let src_dir = root.join("src");
+        let dest = root.join("out");
+        let nsc_path = root.join("sample.nsc");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let src_first = src_dir.join("first.txt");
+        let src_second = src_dir.join("second.txt");
+        fs::write(&src_first, b"NEW_NSCA_FIRST").unwrap();
+        fs::write(&src_second, b"NEW_NSCA_SECOND").unwrap();
+
+        create_nsc_archive(
+            &[src_first, src_second],
+            &nsc_path,
+            CompressMode::Fast,
+            1 << 20,
+            None,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        let first_path = dest.join("first.txt");
+        let second_path = dest.join("second.txt");
+        fs::write(&first_path, b"OLD_FIRST").unwrap();
+        fs::write(&second_path, b"OLD_SECOND").unwrap();
+
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&second_path)
+            .unwrap();
+
+        let filters = vec!["first.txt".to_string(), "second.txt".to_string()];
+        let res = extract_selected_from_archive(&nsc_path, &dest, None, &filters, |_, _, _, _| {});
+        assert!(res.is_err(), "ожидалась ошибка при заблокированном втором файле NSCA");
+
+        assert_eq!(fs::read(&first_path).unwrap(), b"OLD_FIRST");
+        assert_eq!(fs::read(&second_path).unwrap(), b"OLD_SECOND");
+
+        let remaining: Vec<String> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), 2, "лишние файлы в dest после отката NSCA: {:?}", remaining);
+
+        drop(_lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_list_zip_detects_real_aes_ae2_entries() {
+        let root = make_temp_test_dir("zip_ae2_detect");
+        let zip_path = root.join("mixed_ae2.zip");
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+
+            let plain_stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("empty.txt", plain_stored).unwrap();
+
+            let plain_deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("plain.txt", plain_deflated).unwrap();
+            zw.write_all(b"plain hello world").unwrap();
+
+            // В zip 9.9.0 файлы < 20 байт шифруются в WinZip AE-2 (CRC32 == 0, проверка по AES-MAC),
+            // а файлы >= 20 байт — в WinZip AE-1 (CRC32 != 0).
+            let aes_stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .with_aes_encryption(zip::AesMode::Aes256, "secret123");
+            zw.start_file("aes_dir/ae2_stored.txt", aes_stored).unwrap();
+            zw.write_all(b"tiny secret").unwrap();
+
+            let aes_deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .with_aes_encryption(zip::AesMode::Aes256, "secret123");
+            zw.start_file("aes_dir/ae2_deflated.txt", aes_deflated).unwrap();
+            zw.write_all(b"aaaabbbbcccc").unwrap();
+
+            let aes_ae1 = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .with_aes_encryption(zip::AesMode::Aes256, "secret123");
+            zw.start_file("aes_dir/ae1_long.txt", aes_ae1).unwrap();
+            zw.write_all(b"long payload >= 20 bytes uses WinZip AE-1 with CRC32").unwrap();
+
+            zw.finish().unwrap();
+        }
+
+        let info = list_any_archive(&zip_path, None).unwrap();
+        assert_eq!(info.format, "ZIP");
+        assert!(info.encrypted);
+
+        let by_path = |p: &str| {
+            info.entries
+                .iter()
+                .find(|e| e.path == p)
+                .unwrap_or_else(|| panic!("missing entry {}", p))
+        };
+        assert!(!by_path("empty.txt").uses_aes_mac, "пустой обычный файл не должен помечаться AE-2");
+        assert!(!by_path("plain.txt").uses_aes_mac, "обычный файл не должен помечаться AE-2");
+        assert!(!by_path("aes_dir/ae1_long.txt").uses_aes_mac, "AE-1 файл с CRC32 не должен помечаться AE-2");
+        assert_ne!(by_path("aes_dir/ae1_long.txt").crc32, 0);
+        assert!(by_path("aes_dir/ae2_stored.txt").uses_aes_mac, "Stored AES AE-2 файл должен помечаться AE-2");
+        assert_eq!(by_path("aes_dir/ae2_stored.txt").crc32, 0);
+        assert!(by_path("aes_dir/ae2_deflated.txt").uses_aes_mac, "Deflated AES AE-2 файл должен помечаться AE-2");
+        assert_eq!(by_path("aes_dir/ae2_deflated.txt").crc32, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_full_extract_locked_second_file_rolls_back_first_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_test_dir("full_extract_rollback");
+        let zip_path = root.join("sample.zip");
+        let tar_path = root.join("sample.tar");
+        let nsc_path = root.join("sample.nsc");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        create_two_entry_zip(&zip_path, "first.txt", b"NEW_ZIP_1", "second.txt", b"NEW_ZIP_2");
+
+        {
+            let tf = File::create(&tar_path).unwrap();
+            let mut tb = tar::Builder::new(tf);
+            for (name, data) in [("first.txt", b"NEW_TAR_1".as_slice()), ("second.txt", b"NEW_TAR_2".as_slice())] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tb.append_data(&mut hdr, name, data).unwrap();
+            }
+            tb.finish().unwrap();
+        }
+
+        let s1 = src_dir.join("first.txt");
+        let s2 = src_dir.join("second.txt");
+        fs::write(&s1, b"NEW_NSC_1").unwrap();
+        fs::write(&s2, b"NEW_NSC_2").unwrap();
+        create_nsc_archive(&[s1, s2], &nsc_path, CompressMode::Fast, 1 << 20, None, |_, _, _, _| {}).unwrap();
+
+        for (label, arch_path) in [("ZIP", &zip_path), ("TAR", &tar_path), ("NSCA", &nsc_path)] {
+            let dest = root.join(format!("out_{}", label));
+            fs::create_dir_all(&dest).unwrap();
+            let first_path = dest.join("first.txt");
+            let second_path = dest.join("second.txt");
+            fs::write(&first_path, b"OLD_1").unwrap();
+            fs::write(&second_path, b"OLD_2").unwrap();
+
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&second_path)
+                .unwrap();
+
+            let res = extract_any_archive(arch_path, &dest, None, |_, _, _, _| {});
+            assert!(res.is_err(), "{}: полная распаковка должна вернуть ошибку", label);
+            assert_eq!(fs::read(&first_path).unwrap(), b"OLD_1", "{}: первый файл должен быть откатан", label);
+            assert_eq!(fs::read(&second_path).unwrap(), b"OLD_2", "{}: второй файл не должен измениться", label);
+            drop(_lock);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ns12_rejects_trailing_bytes() {
+        let root = make_temp_test_dir("ns12_trailing");
+        let ns12_path = root.join("concat.nsc");
+
+        let (mut stream1, _) = codec::compress_bytes_with_progress(
+            b"first stream payload",
+            CompressMode::Fast,
+            1 << 20,
+            |_, _, _, _| {},
+        );
+        let (stream2, _) = codec::compress_bytes_with_progress(
+            b"second stream payload",
+            CompressMode::Fast,
+            1 << 20,
+            |_, _, _, _| {},
+        );
+        stream1.extend_from_slice(&stream2);
+        fs::write(&ns12_path, &stream1).unwrap();
+
+        assert!(
+            codec::decompress_bytes_with_progress(&stream1, |_, _, _, _| {}).is_err(),
+            "NS12 декодер должен отклонять лишний хвост"
+        );
+        assert!(
+            test_any_archive(&ns12_path, None, |_, _, _, _| {}).is_err(),
+            "test_any_archive должен отклонять NS12 с лишним хвостом"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_tar_fifo_selection_returns_error() {
+        let root = make_temp_test_dir("tar_fifo");
+        let tar_path = root.join("with_fifo.tar");
+        let dest_root = root.join("fresh_out");
+        let dest = dest_root.join("sub");
+
+        {
+            let tf = File::create(&tar_path).unwrap();
+            let mut tb = tar::Builder::new(tf);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Fifo);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "my_fifo", io::empty()).unwrap();
+            tb.finish().unwrap();
+        }
+
+        let filters = vec!["my_fifo".to_string()];
+        let res = extract_selected_from_archive(&tar_path, &dest, None, &filters, |_, _, _, _| {});
+        assert!(res.is_err(), "выбор FIFO в TAR должен возвращать ошибку, а не ложный успех");
+        assert!(
+            !dest_root.exists(),
+            "при ошибке до публикации вновь созданная папка назначения не должна оставаться на диске"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_dest_dir_cleanup_failure_reported() {
+        let root = make_temp_test_dir("dest_cleanup_fail");
+        let dummy_arc = root.join("dummy.zip");
+        fs::write(&dummy_arc, b"not_a_zip").unwrap();
+        let dest = root.join("created_dest");
+
+        let res: Result<(), String> = run_extraction_with_cleanup(&dummy_arc, &dest, |_ext| {
+            // Кладём посторонний файл внутрь вновь созданной папки назначения,
+            // чтобы fs::remove_dir при откате гарантированно вернул ошибку.
+            fs::write(dest.join("blocker.txt"), b"x").unwrap();
+            Err("Операция отменена пользователем".into())
+        });
+        let err = res.expect_err("ожидалась ошибка отмены + ошибка очистки каталога");
+        assert!(err.contains("Операция отменена"), "нет исходной ошибки: {}", err);
+        assert!(
+            err.contains("ошибки отката") && err.contains(&dest.display().to_string()),
+            "сбой удаления созданной папки должен попадать в отчёт: {}",
+            err
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

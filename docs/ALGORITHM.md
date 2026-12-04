@@ -122,3 +122,19 @@ At each position `pos` in `0..m`:
 | `orig_len` | 8 B (`u64` LE) | Original uncompressed length |
 | `lrm_flag` | 1 B | `0` = no LRM, `1` = LRM enabled (`meta_len`, `meta`, `lits_len`) |
 | **Blocks** (repeated) | `9 + comp_len` B | `block_n (u32 LE)` + `comp_len (u32 LE)` + `mode (0=RAW, 1=BWT-NS, 2=LZP-4)` + `payload` |
+
+### `NS12` Stream Flags and LRM
+
+The stream starts with `"NS12"`, an eight-byte little-endian original length, and one flags byte.
+
+| Mask | Meaning |
+|---|---|
+| `0x01` | LRM |
+| `0x02` | Precomp |
+| `0x04` | LZ-DualProb-compressed LRM metadata |
+| `0x08` | Global x64 BCJ |
+| `0x10` | LRM XOR patches |
+
+With Precomp, the prefix carries its metadata length, metadata bytes, and expanded length. With LRM, it then carries the encoded metadata length, the decoded length if `0x04` is set, and the metadata bytes. If `0x10` is set, the metadata is followed by the encoded XOR length, decoded XOR length (zero for raw patches), and XOR bytes. Finally, the LRM prefix gives the literal count before the block stream. All lengths in this prefix are unsigned varints. Masks `0x04` and `0x10` require `0x01`.
+
+The LRM metadata starts with a record count followed by triples of unsigned varints. A nonzero distance copies the specified literal count, then reproduces a match of `128 + length_delta` bytes. A zero distance reuses the most recent nonzero distance, applies 1–16 patch bytes as XOR differences, then copies `16 + length_delta` unchanged bytes from that distance. When the encoder finds XOR patches, it compares finished streams with and without XOR. The baseline uses exact LRM when the exact pass meets its savings threshold.

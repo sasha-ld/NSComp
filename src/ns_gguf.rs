@@ -232,6 +232,37 @@ fn entropy_at(sample: &[u8], stride: usize, col: usize, n_rows: usize) -> f64 {
     h
 }
 
+fn check_q4k_window(data: &[u8], start: usize, phase: usize) -> bool {
+    let rem = start % 144;
+    let delta = (phase + 144 - rem) % 144;
+    let base = start + delta;
+    if base + 144 * 63 > data.len() {
+        return false;
+    }
+    let slice = &data[base..base + 144 * 63];
+    let mut ok = 0usize;
+    for r in 0..63 {
+        let b1 = slice[r * 144 + 1];
+        let b3 = slice[r * 144 + 3];
+        if (b1 & 0x7F) <= 0x48 && (b3 & 0x7F) <= 0x48 {
+            ok += 1;
+        }
+    }
+    if ok < 55 {
+        return false;
+    }
+    let h1 = entropy_at(slice, 144, 1, 63);
+    let h3 = entropy_at(slice, 144, 3, 63);
+    if h1 >= 4.2 || h3 >= 4.2 {
+        return false;
+    }
+    let h20 = entropy_at(slice, 144, 20, 63);
+    let h21 = entropy_at(slice, 144, 21, 63);
+    let h22 = entropy_at(slice, 144, 22, 63);
+    let h23 = entropy_at(slice, 144, 23, 63);
+    h20 > 4.4 && h21 > 4.4 && h22 > 4.4 && h23 > 4.4 && (h20 + h21 + h22 + h23) > 19.2
+}
+
 fn detect_q4k_phase(data: &[u8]) -> Option<usize> {
     if data.len() < 144 * 64 {
         return None;
@@ -258,12 +289,51 @@ fn detect_q4k_phase(data: &[u8]) -> Option<usize> {
                 let h22 = entropy_at(&sample[p..], 144, 22, 63);
                 let h23 = entropy_at(&sample[p..], 144, 23, 63);
                 if h20 > 5.0 && h21 > 5.0 && h22 > 5.0 && h23 > 5.0 {
-                    return Some((start + p) % 144);
+                    let phase = (start + p) % 144;
+                    // Подтверждаем ту же фазу в первой и третьей четверти блока,
+                    // чтобы исключить ложные срабатывания на локальных таблицах в DLL/EXE.
+                    if data.len() >= 144 * 200 {
+                        let q1 = (data.len() / 4).saturating_sub(144 * 32);
+                        let q3 = (data.len() * 3 / 4).saturating_sub(144 * 32);
+                        if !check_q4k_window(data, q1, phase) || !check_q4k_window(data, q3, phase) {
+                            continue;
+                        }
+                    }
+                    return Some(phase);
                 }
             }
         }
     }
     None
+}
+
+fn check_q6k_window(data: &[u8], start: usize, phase: usize) -> bool {
+    let rem = start % 210;
+    let delta = (phase + 210 - rem) % 210;
+    let base = start + delta;
+    if base + 210 * 47 > data.len() {
+        return false;
+    }
+    let slice = &data[base..base + 210 * 47];
+    let mut ok = 0usize;
+    for r in 0..47 {
+        let b = slice[r * 210 + 209];
+        if (b & 0x7F) <= 0x48 {
+            ok += 1;
+        }
+    }
+    if ok < 42 {
+        return false;
+    }
+    let hd = entropy_at(slice, 210, 209, 47);
+    if hd >= 4.2 {
+        return false;
+    }
+    let h10 = entropy_at(slice, 210, 10, 47);
+    let h11 = entropy_at(slice, 210, 11, 47);
+    let h12 = entropy_at(slice, 210, 12, 47);
+    let h13 = entropy_at(slice, 210, 13, 47);
+    h10 > 4.2 && h11 > 4.2 && h12 > 4.2 && h13 > 4.2 && (h10 + h11 + h12 + h13) > 18.0
 }
 
 fn detect_q6k_phase(data: &[u8]) -> Option<usize> {
@@ -289,7 +359,16 @@ fn detect_q6k_phase(data: &[u8]) -> Option<usize> {
                 let h12 = entropy_at(&sample[p..], 210, 12, 47);
                 let h13 = entropy_at(&sample[p..], 210, 13, 47);
                 if h10 > 4.6 && h11 > 4.6 && h12 > 4.6 && h13 > 4.6 {
-                    return Some((start + p) % 210);
+                    let phase = (start + p) % 210;
+                    // Подтверждаем ту же фазу в первой и третьей четверти блока.
+                    if data.len() >= 210 * 160 {
+                        let q1 = (data.len() / 4).saturating_sub(210 * 24);
+                        let q3 = (data.len() * 3 / 4).saturating_sub(210 * 24);
+                        if !check_q6k_window(data, q1, phase) || !check_q6k_window(data, q3, phase) {
+                            continue;
+                        }
+                    }
+                    return Some(phase);
                 }
             }
         }

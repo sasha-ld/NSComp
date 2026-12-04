@@ -21,6 +21,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ChangesAssociations=yes
+CloseApplicationsFilter=*.exe
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
@@ -35,18 +36,16 @@ Name: "win11menu"; Description: "Добавить подменю NSComp в гл�
 [Files]
 Source: "..\gui\src-tauri\target\release\nscomp-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\nscomp.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\shell-ext\target\release\nscomp_shell.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\shell-ext\target\release\nscomp_shell.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "NSCompShell.msix"; DestDir: "{app}"; Flags: ignoreversion
 Source: "NSCompShell.cer"; DestDir: "{app}"; Flags: ignoreversion
 Source: "msix\Assets\*.png"; DestDir: "{app}\Assets"; Flags: ignoreversion
-Source: "register_win11_menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "unregister_win11_menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\docs\manual.html"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\visualizer.html"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "register_win11_menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\Мануал NSComp"; Filename: "{app}\docs\manual.html"
 Name: "{group}\Визуализатор BWT-NS"; Filename: "{app}\docs\visualizer.html"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
@@ -97,8 +96,90 @@ Root: HKA; Subkey: "Software\Classes\Directory\shell\NSCompPack\shell\02_add"; V
 Root: HKA; Subkey: "Software\Classes\Directory\shell\NSCompPack\shell\02_add\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --queue ""%1"""; Tasks: contextmenu
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_win11_menu.ps1"" -AppDir ""{app}"""; StatusMsg: "Регистрация контекстного меню Windows 11..."; Flags: runhidden waituntilterminated; Tasks: win11menu
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
-[UninstallRun]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unregister_win11_menu.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregNSCompWin11Menu"
+[Code]
+var
+  Win11MenuExitCode: Integer;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ScriptPath: String;
+  AppDir: String;
+  Params: String;
+  ResultCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    Win11MenuExitCode := 0;
+    if not WizardIsTaskSelected('win11menu') then
+      Exit;
+    AppDir := ExpandConstant('{app}');
+    ScriptPath := AddBackslash(AppDir) + 'register_win11_menu.ps1';
+    Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '" -AppDir "' + AppDir + '"';
+    if WizardSilent then
+      Params := '-NonInteractive ' + Params + ' -NoElevation';
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      Win11MenuExitCode := 1;
+      Log('Failed to launch register_win11_menu.ps1');
+      if not WizardSilent then
+        SuppressibleMsgBox('Не удалось запустить скрипт регистрации контекстного меню Windows 11. Установка завершена с ошибкой интеграции.', mbError, MB_OK, IDOK);
+    end
+    else if ResultCode <> 0 then
+    begin
+      Win11MenuExitCode := ResultCode;
+      Log('register_win11_menu.ps1 failed with exit code ' + IntToStr(ResultCode));
+      if not WizardSilent then
+        SuppressibleMsgBox('Не удалось зарегистрировать контекстное меню Windows 11 (код ' + IntToStr(ResultCode) + '). Установка завершена с ошибкой интеграции.', mbError, MB_OK, IDOK);
+    end;
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and (Win11MenuExitCode <> 0) then
+  begin
+    WizardForm.FinishedHeadingLabel.Caption := 'Установка NSComp завершена с ошибкой интеграции';
+    WizardForm.FinishedLabel.Caption :=
+      'Файлы NSComp скопированы, но регистрация контекстного меню Windows 11 завершилась с кодом ' +
+      IntToStr(Win11MenuExitCode) + '.';
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := Win11MenuExitCode;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ScriptPath: String;
+  AppDir: String;
+  Params: String;
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    AppDir := ExpandConstant('{app}');
+    ScriptPath := AddBackslash(AppDir) + 'unregister_win11_menu.ps1';
+    if FileExists(ScriptPath) then
+    begin
+      Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '" -AppDir "' + AppDir + '"';
+      if UninstallSilent then
+        Params := '-NonInteractive ' + Params + ' -NoElevation';
+      if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      begin
+        if not UninstallSilent then
+          SuppressibleMsgBox('Не удалось запустить скрипт снятия регистрации контекстного меню Windows 11. Удаление прервано, чтобы не оставить нерабочую регистрацию.', mbError, MB_OK, IDOK);
+        Abort;
+      end
+      else if ResultCode <> 0 then
+      begin
+        if not UninstallSilent then
+          SuppressibleMsgBox('Не удалось снять регистрацию контекстного меню Windows 11 (код ' + IntToStr(ResultCode) + '). Удаление прервано, чтобы не оставить нерабочую регистрацию.', mbError, MB_OK, IDOK);
+        Abort;
+      end;
+    end;
+  end;
+end;

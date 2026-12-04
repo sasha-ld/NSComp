@@ -66,6 +66,9 @@ pub const NUM_CAP: usize = 3;
 const NUM_CAP_V2: usize = 5;
 const PRE_LZP_MIN_MATCH: usize = 12;
 const LRM_MIN_MATCH: usize = 128;
+const LRM_BRIDGE_MAX_GAP: usize = 16;
+const LRM_BRIDGE_MIN_RUN: usize = 16;
+const CANCEL_CHECK_INTERVAL: usize = 64 * 1024;
 const OP_CONTEXTS: usize = 5;
 const OP_STATE_CONTEXTS: usize = 9;
 const SYM_CONTEXTS: usize = 6;
@@ -938,12 +941,16 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, String> {
         }
         let b = data[*pos];
         *pos += 1;
-        val |= ((b & 0x7F) as usize) << shift;
+        let digit = usize::from(b & 0x7F);
+        if digit > usize::MAX >> shift {
+            return Err("Слишком большой varint".into());
+        }
+        val |= digit << shift;
         if (b & 0x80) == 0 {
             return Ok(val);
         }
         shift += 7;
-        if shift >= 64 {
+        if shift >= usize::BITS {
             return Err("Слишком большой varint".into());
         }
     }
@@ -1117,7 +1124,7 @@ fn rans_decode_u16(data: &[u8], pos: &mut usize, alphabet_size: usize) -> Result
     }
 
     let buf_len = read_varint(data, pos)?;
-    if buf_len < 4 || *pos + buf_len > data.len() {
+    if buf_len < 4 || buf_len > data.len().saturating_sub(*pos) {
         return Err("Повреждённый rANS-поток".into());
     }
     let buf = &data[*pos..*pos + buf_len];
@@ -1331,7 +1338,7 @@ fn rans_decode_seg_order1(
         }
 
         let buf_len = read_varint(data, pos)?;
-        if buf_len < 4 || *pos + buf_len > data.len() {
+        if buf_len < 4 || buf_len > data.len().saturating_sub(*pos) {
             return Err("Повреждённый Order-1 rANS-поток".into());
         }
         let buf = &data[*pos..*pos + buf_len];
@@ -1453,7 +1460,7 @@ impl RansCtxSegDecoder {
             }
 
             let buf_len = read_varint(data, pos)?;
-            if buf_len < 4 || *pos + buf_len > data.len() {
+            if buf_len < 4 || buf_len > data.len().saturating_sub(*pos) {
                 return Err("Повреждённый ctx-rANS поток".into());
             }
             let buf = data[*pos..*pos + buf_len].to_vec();
@@ -2248,6 +2255,7 @@ impl<'a> RangeDecoder<'a> {
             self.ptr += 1;
             b
         } else {
+            self.ptr = self.ptr.saturating_add(1);
             0
         }
     }
@@ -2761,7 +2769,7 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
     *pos += 32;
 
     let rc_len = read_varint(data, pos)?;
-    if *pos + rc_len > data.len() {
+    if rc_len > data.len().saturating_sub(*pos) {
         return Err("Повреждённый поток RangeCoder NS12".into());
     }
     let mut rc = RangeDecoder::new(&data[*pos..*pos + rc_len])?;
@@ -3921,7 +3929,7 @@ fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: us
         let rn = read_varint(data, pos)?;
         let rm = read_varint(data, pos)?;
         let rc_len = read_varint(data, pos)?;
-        if rn == 0 || rm > rn || *pos + rc_len > data.len() {
+        if rn == 0 || rm > rn || rc_len > data.len().saturating_sub(*pos) {
             return Err("Повреждённый луч BWT-NS Multi-Ray".into());
         }
         sum_n = sum_n.checked_add(rn).ok_or("Переполнение длины лучей Multi-Ray")?;
@@ -5186,6 +5194,16 @@ fn lz_find_matches(
 }
 
 pub(crate) fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
+    encode_lz_dp_payload_fast_inner(raw_data, || false).unwrap()
+}
+
+fn encode_lz_dp_payload_fast_inner(
+    raw_data: &[u8],
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    if cancelled() {
+        return None;
+    }
     let mut lz_flags = 0u8;
     let owned_buf: Option<Vec<u8>> = if e8e9_should_apply(raw_data) {
         let mut b = raw_data.to_vec();
@@ -5224,7 +5242,14 @@ pub(crate) fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
         }
     };
 
+    let mut next_cancel_check = CANCEL_CHECK_INTERVAL;
     while pos < n {
+        if pos >= next_cancel_check {
+            if cancelled() {
+                return None;
+            }
+            next_cancel_check = pos + CANCEL_CHECK_INTERVAL;
+        }
         let ps = pos & pos_mask;
         let max_len = (n - pos).min(LZ_MAX_LEN);
         let chain_limit = if lit_streak >= 64 { 4 } else { 16 };
@@ -5374,7 +5399,7 @@ pub(crate) fn encode_lz_dp_payload_fast(raw_data: &[u8]) -> Vec<u8> {
     payload.push(lz_flags);
     write_varint(&mut payload, rc_bytes.len());
     payload.extend_from_slice(&rc_bytes);
-    payload
+    Some(payload)
 }
 
 fn encode_lz_dp_payload(raw_data: &[u8]) -> Vec<u8> {
@@ -6227,28 +6252,48 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
 }
 
 pub(crate) fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    decompress_lz_dp::<false>(data, pos, orig_n)
+}
+
+fn decompress_lz_dp<const EXACT: bool>(
+    data: &[u8],
+    pos: &mut usize,
+    orig_n: usize,
+) -> Result<Vec<u8>, String> {
     if *pos >= data.len() {
         return Err("Неожиданный конец заголовка LZ-DualProb".into());
     }
     let lz_flags = data[*pos];
     *pos += 1;
     let rc_len = read_varint(data, pos)?;
-    if *pos + rc_len > data.len() {
+    let rc_end = pos
+        .checked_add(rc_len)
+        .ok_or_else(|| "Повреждённый поток LZ-DualProb".to_string())?;
+    if rc_end > data.len() {
         return Err("Повреждённый поток LZ-DualProb".into());
     }
-    let mut rc = RangeDecoder::new(&data[*pos..*pos + rc_len])?;
-    *pos += rc_len;
+    let mut rc = RangeDecoder::new(&data[*pos..rc_end])?;
+    *pos = rc_end;
 
     let pos_states = if (lz_flags & 2) != 0 { 16usize } else { 4usize };
     let use_q20_sse = (lz_flags & 4) != 0;
     let pos_mask = pos_states - 1;
     let mut model = LzDpModel::new(pos_states, use_q20_sse);
-    let mut out = Vec::with_capacity(orig_n);
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_n)
+        .map_err(|_| "Недостаточно памяти для распаковки LZ-DualProb".to_string())?;
     let mut reps = [1usize; 4];
     let mut state = 0usize;
 
+    let mut next_cancel_check = 0;
     while out.len() < orig_n {
         let cur_pos = out.len();
+        if cur_pos >= next_cancel_check {
+            if is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
+            next_cancel_check = cur_pos + CANCEL_CHECK_INTERVAL;
+        }
         let pos_state = cur_pos & pos_mask;
         let prev_byte = if cur_pos == 0 { 0 } else { out[cur_pos - 1] };
         if !model.dec_is_match(&mut rc, state, pos_state, prev_byte) {
@@ -6324,6 +6369,9 @@ pub(crate) fn decompress_block_lz_dp(data: &[u8], pos: &mut usize, orig_n: usize
         }
     }
 
+    if EXACT && (rc.ptr != rc.data.len() || rc.code != 0) {
+        return Err("Некорректное завершение потока LZ-DualProb".into());
+    }
     if (lz_flags & 1) != 0 {
         x64_filter_pass(&mut out, false);
     }
@@ -6548,7 +6596,7 @@ fn decode_substream_bwt_ns(data: &[u8], pos: &mut usize, max_n: usize) -> Result
     let sub_mode = data[*pos];
     *pos += 1;
     if sub_mode == 0 {
-        if *pos + n > data.len() {
+        if n > data.len().saturating_sub(*pos) {
             return Err("Неожиданный конец RAW-подпотока BCJ-Planar".into());
         }
         let out = data[*pos..*pos + n].to_vec();
@@ -6556,7 +6604,7 @@ fn decode_substream_bwt_ns(data: &[u8], pos: &mut usize, max_n: usize) -> Result
         Ok(out)
     } else if sub_mode == 1 || sub_mode == 2 {
         let comp_len = read_varint(data, pos)?;
-        if *pos + comp_len > data.len() {
+        if comp_len > data.len().saturating_sub(*pos) {
             return Err("Повреждённый BWT-NS подпоток BCJ-Planar".into());
         }
         let mut p = *pos;
@@ -6843,7 +6891,7 @@ fn encode_bwt_ns_v3_wrapped(
     primary: u32,
     num_rays: usize,
 ) -> (u8, Vec<u8>) {
-    // v0.29.0: BWT-NS v3.1 (Q20 LogMix + 17-pt SSE): mode = 7 (1-Way) или mode = 8 (Multi-Ray 2T/4T)
+    // BWT-NS v3.1+MTF (Q20 LogMix + 17-pt SSE + MTF+EWMA+Barrier): mode = 7 (1-Way) или mode = 8 (Multi-Ray 2T/4T)
     let (full_flags, num_cap) = if (flags & 0x38) == 0 {
         if (flags & 2) != 0 {
             ((flags & 0x07) | (6 << 3) | 0xC0, 0usize)
@@ -6894,11 +6942,14 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
         }
         CompressMode::BwtNs => {
             // Максимальный режим: проверяем NS-GGUF, BWT-NS v3 (cap 0/2/3) и LZ-DualProb GetOptimum и берём минимум!
-            if let Some((gguf_kind, gguf_phase)) = crate::ns_gguf::detect_gguf_block(data) {
-                if let Some(p_gguf) = crate::ns_gguf::encode_gguf_block(data, gguf_kind, gguf_phase) {
-                    if p_gguf.len() < n * 99 / 100 {
-                        return wrap_block(n, 9, &p_gguf);
-                    }
+            let gguf_cand = crate::ns_gguf::detect_gguf_block(data)
+                .and_then(|(gguf_kind, gguf_phase)| {
+                    crate::ns_gguf::encode_gguf_block(data, gguf_kind, gguf_phase)
+                })
+                .filter(|p| p.len() < n * 99 / 100);
+            if let Some(ref p_gguf) = gguf_cand {
+                if !matches!(classify_noise(data), NoiseClass::Normal) {
+                    return wrap_block(n, 9, p_gguf);
                 }
             }
             let (filtered, flags, esc) = apply_bwt_prefilters(data);
@@ -6930,6 +6981,13 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             let mut best_mode = if best_p.len() < n { best_ns_mode } else { 0u8 };
             let mut best_len = if best_mode == best_ns_mode { best_p.len() } else { n };
             let mut best_buf: Option<Vec<u8>> = if best_mode == best_ns_mode { Some(best_p) } else { None };
+            if let Some(p_gguf) = gguf_cand {
+                if p_gguf.len() < best_len {
+                    best_mode = 9;
+                    best_len = p_gguf.len();
+                    best_buf = Some(p_gguf);
+                }
+            }
             if p_lz.len() < best_len {
                 best_mode = 4;
                 best_len = p_lz.len();
@@ -6956,18 +7014,28 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
         CompressMode::Auto | CompressMode::Ultra => {
             let lz_level = if mode == CompressMode::Ultra { 2u8 } else { 1u8 };
             // v0.30.0: Самодетектирующийся многопоточный NS-GGUF (mode = 9) для Q4_K (144 Б) и Q6_K (210 Б).
-            // Проверяем ДО classify_noise, т.к. Q6_K имеет высокую байтовую энтропию (~7.94 бит/байт).
-            if let Some((gguf_kind, gguf_phase)) = crate::ns_gguf::detect_gguf_block(data) {
-                if let Some(p_gguf) = crate::ns_gguf::encode_gguf_block(data, gguf_kind, gguf_phase) {
-                    if p_gguf.len() < n * 99 / 100 {
+            // На высокоэнтропийных блоках (PureNoise/MixedTailNoise) сразу берём NS-GGUF, а на обычных
+            // сжимаемых блоках (NoiseClass::Normal) сравниваем с LZ-DualProb / BWT-NS, чтобы ложное
+            // срабатывание детектора на DLL/EXE никогда не ухудшало сжатие.
+            let gguf_cand = crate::ns_gguf::detect_gguf_block(data)
+                .and_then(|(gguf_kind, gguf_phase)| {
+                    crate::ns_gguf::encode_gguf_block(data, gguf_kind, gguf_phase)
+                })
+                .filter(|p| p.len() < n * 99 / 100);
+            match classify_noise(data) {
+                NoiseClass::PureNoise => {
+                    if let Some(p_gguf) = gguf_cand {
                         return wrap_block(n, 9, &p_gguf);
                     }
+                    return wrap_block(n, 0, data);
                 }
-            }
-            match classify_noise(data) {
-                NoiseClass::PureNoise => return wrap_block(n, 0, data),
                 NoiseClass::MixedTailNoise => {
                     let p_lzp = encode_lzp_payload(data);
+                    if let Some(p_gguf) = gguf_cand {
+                        if p_gguf.len() < p_lzp.len() {
+                            return wrap_block(n, 9, &p_gguf);
+                        }
+                    }
                     return if p_lzp.len() < n { wrap_block(n, 2, &p_lzp) } else { wrap_block(n, 0, data) };
                 }
                 NoiseClass::Normal => {}
@@ -7005,9 +7073,12 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                         || ((mode == CompressMode::Ultra || n <= 2 * 1024 * 1024)
                             && choose_byte_shuffle_stride(data) > 1)));
 
-            let mut best_mode = 0u8;
-            let mut best_len = n;
-            let mut best_owned: Option<Vec<u8>> = None;
+            let (mut best_mode, mut best_len, mut best_owned) = if let Some(p_gguf) = gguf_cand {
+                let l = p_gguf.len();
+                (9u8, l, Some(p_gguf))
+            } else {
+                (0u8, n, None)
+            };
 
             if is_cancelled() {
                 return Vec::new();
@@ -7028,7 +7099,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 }
             }
 
-            if run_bwt {
+            if run_bwt && best_mode != 9 {
                 let p_lzp = encode_lzp_payload(data);
                 if p_lzp.len() < best_len {
                     best_mode = 2;
@@ -7126,7 +7197,7 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     *pos += 1;
 
     if mode == 0 {
-        if *pos + n > data.len() {
+        if n > data.len().saturating_sub(*pos) {
             return Err("Неожиданный конец raw-блока".into());
         }
         let out = data[*pos..*pos + n].to_vec();
@@ -7155,7 +7226,7 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
         return decompress_block_bwt_ns_v31_multiray(data, pos, n);
     }
     if mode == 9 {
-        if *pos + _comp_len > data.len() {
+        if _comp_len > data.len().saturating_sub(*pos) {
             return Err("Неожиданный конец блока NS-GGUF".into());
         }
         let payload = &data[*pos..*pos + _comp_len];
@@ -7226,7 +7297,7 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     }
 
     let sym_extra_len = read_varint(data, pos)?;
-    if *pos + sym_extra_len > data.len() {
+    if sym_extra_len > data.len().saturating_sub(*pos) {
         return Err("Повреждённый блок sym_extra".into());
     }
     let mut sym_extra = BitReader::new(&data[*pos..*pos + sym_extra_len]);
@@ -7453,21 +7524,34 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
 
 // --- Межблочный дедупликатор длинных повторов (Long-Range Matcher, как zstd --long) ---
 // Находит точные повторы >= 128 байт по ВСЕМУ файлу независимо от размера блока и фазы (якорь b & 0x1F == 0, SWAR 8 байт/такт, 4-way FIFO)
-fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+fn lrm_encode(
+    data: &[u8],
+    min_bridge_dist: Option<usize>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let n = data.len();
-    if n < 262_144 || n >= (u32::MAX as usize) {
+    if n < 262_144 || n >= (u32::MAX as usize) || cancelled() {
         return None;
     }
 
     let mut table = vec![[u32::MAX; 4]; 1 << 21]; // 2M × 4-way FIFO (ровно 32 МБ RAM) — в 4× меньше коллизий на 1.5–2.25 GiB solid-чанках!
     let mut literals: Vec<u8> = Vec::new(); // Ленивая аллокация: 0 МБ на несжимаемых чанках!
-    let mut matches: Vec<(usize, usize, usize)> = Vec::new(); // (lit_len, dist, mlen)
+    let mut xor_patches: Vec<u8> = Vec::new();
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new(); // (lit_or_xor_len, dist_or_0, mlen_enc)
     let mut lit_start = 0usize;
     let mut i = 0usize;
     let limit = n - 8;
+    let mut next_cancel_check = CANCEL_CHECK_INTERVAL;
+    let mut scan_checkpoint = |pos: usize| {
+        if pos < next_cancel_check {
+            return false;
+        }
+        next_cancel_check = pos + CANCEL_CHECK_INTERVAL;
+        true
+    };
 
     while i <= limit {
-        if (i & 0xFFFFF) == 0 && is_cancelled() {
+        if scan_checkpoint(i) && cancelled() {
             return None;
         }
         // SWAR-пропуск 8 байт за итерацию, если ни у одного байта не выполняется (b & 0x1F) == 0
@@ -7509,6 +7593,10 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
                 while m_start > lit_start && p_start > 0 && data[p_start - 1] == data[m_start - 1] {
                     m_start -= 1;
                     p_start -= 1;
+                    let scanned = i - m_start;
+                    if scanned % CANCEL_CHECK_INTERVAL == 0 && cancelled() {
+                        return None;
+                    }
                 }
                 // Расширяем вперёд (может протянуться на десятки мегабайт!)
                 let mut m_end = i + 8;
@@ -7516,6 +7604,9 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
                 while m_end < n && data[p_end] == data[m_end] {
                     m_end += 1;
                     p_end += 1;
+                    if (m_end - i) % CANCEL_CHECK_INTERVAL == 0 && cancelled() {
+                        return None;
+                    }
                 }
                 let raw_mlen = m_end - m_start;
                 // Сохраняем 4-байтную фазу выравнивания (pos & 3) для LZ-DualProb,
@@ -7529,73 +7620,233 @@ fn lrm_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
             }
         }
         if best_mlen >= LRM_MIN_MATCH {
-            let m_end = best_m_start + best_mlen;
+            let mut m_end = best_m_start + best_mlen;
             let lit_len = best_m_start - lit_start;
             let dist = best_m_start - best_p_start;
             if literals.capacity() == 0 {
                 literals.reserve(n / 2);
             }
             literals.extend_from_slice(&data[lit_start..best_m_start]);
-            matches.push((lit_len, dist, best_mlen));
+            matches.push((lit_len, dist, best_mlen - LRM_MIN_MATCH));
             lit_start = m_end;
+
+            // Склейка почти совпадающих дальних фрагментов (dist >= eff_block_size / 2) с 4-байтным выравниванием:
+            // короткие отличия (1..=16 Б) уходят в XOR-поток, а совпадение продолжается по rep_dist (dist = 0).
+            if min_bridge_dist.is_some_and(|min_dist| dist >= min_dist) {
+                loop {
+                    if scan_checkpoint(m_end) && cancelled() {
+                        return None;
+                    }
+                    let mut found_gap = None;
+                    for g in 1..=LRM_BRIDGE_MAX_GAP {
+                        let nm = m_end + g;
+                        let np = nm - dist;
+                        if nm + LRM_BRIDGE_MIN_RUN > n {
+                            break;
+                        }
+                        if data[np..np + 8] == data[nm..nm + 8] {
+                            let mut run = 8usize;
+                            while nm + run < n && data[np + run] == data[nm + run] {
+                                run += 1;
+                                if run % CANCEL_CHECK_INTERVAL == 0 && cancelled() {
+                                    return None;
+                                }
+                            }
+                            let span = (g + run) & !3;
+                            if span > g && (span - g) >= LRM_BRIDGE_MIN_RUN {
+                                found_gap = Some((g, span - g));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((g, run)) = found_gap {
+                        let base_off = m_end - dist;
+                        for k in 0..g {
+                            xor_patches.push(data[m_end + k] ^ data[base_off + k]);
+                        }
+                        matches.push((g, 0, run - LRM_BRIDGE_MIN_RUN));
+                        m_end += g + run;
+                        lit_start = m_end;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
             i = m_end;
             continue;
         }
         i += 1;
     }
 
-    if matches.is_empty() {
+    if matches.is_empty() || cancelled() {
         return None;
     }
     literals.extend_from_slice(&data[lit_start..n]);
 
     let mut meta = Vec::with_capacity(matches.len() * 6 + 8);
     write_varint(&mut meta, matches.len());
-    for &(lit_len, dist, mlen) in &matches {
+    for (idx, &(lit_len, dist, mlen_enc)) in matches.iter().enumerate() {
+        if idx % (CANCEL_CHECK_INTERVAL / 16) == 0 && cancelled() {
+            return None;
+        }
         write_varint(&mut meta, lit_len);
         write_varint(&mut meta, dist);
-        write_varint(&mut meta, mlen - LRM_MIN_MATCH);
+        write_varint(&mut meta, mlen_enc);
     }
 
-    if literals.len() + meta.len() < n * 98 / 100 {
-        Some((literals, meta))
+    if !xor_patches.is_empty() || literals.len() + meta.len() < n - n.div_ceil(50) {
+        Some((literals, meta, xor_patches))
     } else {
         None
     }
 }
 
-fn lrm_decode(literals: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
+struct LrmEncoding {
+    literals: Vec<u8>,
+    meta: Vec<u8>,
+    meta_raw_len: usize,
+    xor: Vec<u8>,
+    xor_raw_len: usize,
+}
+
+fn prepare_lrm(
+    (literals, meta, xor): (Vec<u8>, Vec<u8>, Vec<u8>),
+) -> Option<LrmEncoding> {
+    fn pack(raw: Vec<u8>, min_len: usize) -> Option<(Vec<u8>, usize)> {
+        if raw.len() >= min_len {
+            let compressed = encode_lz_dp_payload_fast_inner(&raw, is_cancelled)?;
+            if compressed.len() + 16 < raw.len() {
+                return Some((compressed, raw.len()));
+            }
+        }
+        Some((raw, 0))
+    }
+
+    let (meta, meta_raw_len) = pack(meta, 1024)?;
+    let (xor, xor_raw_len) = pack(xor, 256)?;
+    Some(LrmEncoding { literals, meta, meta_raw_len, xor, xor_raw_len })
+}
+
+fn decode_lrm_lz_section(section: &[u8], raw_len: usize) -> Result<Vec<u8>, String> {
+    if raw_len == 0 {
+        return Err("Нулевая длина сжатой секции LRM".into());
+    }
+    let mut consumed = 0;
+    let decoded = decompress_lz_dp::<true>(section, &mut consumed, raw_len)?;
+    if consumed != section.len() {
+        return Err("Обнаружены лишние данные в хвосте сжатой секции LRM".into());
+    }
+    Ok(decoded)
+}
+
+fn lrm_decode(
+    literals: &[u8],
+    meta: &[u8],
+    xor_patches: Option<&[u8]>,
+    orig_len: usize,
+) -> Result<Vec<u8>, String> {
+    if is_cancelled() {
+        return Err("Операция отменена пользователем".into());
+    }
     let mut mpos = 0usize;
     let count = read_varint(meta, &mut mpos)?;
-    let mut out = Vec::with_capacity(orig_len);
+    if count > (meta.len() - mpos) / 3 {
+        return Err("Неожиданный конец метаданных LRM".into());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| "Недостаточно памяти для распаковки LRM".to_string())?;
     let mut lit_ptr = 0usize;
+    let mut xor_ptr = 0usize;
+    let mut last_dist = 0usize;
 
     for _ in 0..count {
-        let lit_len = read_varint(meta, &mut mpos)?;
-        let dist = read_varint(meta, &mut mpos)?;
-        let mlen = read_varint(meta, &mut mpos)? + LRM_MIN_MATCH;
-
-        if lit_ptr + lit_len > literals.len() {
-            return Err("Неожиданный конец литералов LRM".into());
+        if is_cancelled() {
+            return Err("Операция отменена пользователем".into());
         }
-        out.extend_from_slice(&literals[lit_ptr..lit_ptr + lit_len]);
-        lit_ptr += lit_len;
+        let lit_len = read_varint(meta, &mut mpos)?;
+        let dist_raw = read_varint(meta, &mut mpos)?;
+        let mlen_enc = read_varint(meta, &mut mpos)?;
 
-        if dist == 0 || dist > out.len() {
-            return Err("Некорректное смещение LRM".into());
+        let (dist, mlen) = if dist_raw == 0 {
+            let patches = xor_patches.ok_or_else(|| "Некорректное смещение LRM".to_string())?;
+            if !(1..=LRM_BRIDGE_MAX_GAP).contains(&lit_len) {
+                return Err("Некорректная длина XOR-патча LRM".into());
+            }
+            if last_dist == 0 || last_dist > out.len() {
+                return Err("Некорректное смещение LRM (rep_dist)".into());
+            }
+            let xor_end = xor_ptr
+                .checked_add(lit_len)
+                .ok_or_else(|| "Неожиданный конец XOR-патчей LRM".to_string())?;
+            if xor_end > patches.len() {
+                return Err("Неожиданный конец XOR-патчей LRM".into());
+            }
+            if out.len().checked_add(lit_len).map_or(true, |n| n > orig_len) {
+                return Err("Переполнение выходного буфера LRM".into());
+            }
+            for &px in &patches[xor_ptr..xor_end] {
+                let b = out[out.len() - last_dist] ^ px;
+                out.push(b);
+            }
+            xor_ptr = xor_end;
+            let mlen = mlen_enc
+                .checked_add(LRM_BRIDGE_MIN_RUN)
+                .ok_or_else(|| "Переполнение длины совпадения LRM".to_string())?;
+            (last_dist, mlen)
+        } else {
+            let lit_end = lit_ptr
+                .checked_add(lit_len)
+                .ok_or_else(|| "Неожиданный конец литералов LRM".to_string())?;
+            if lit_end > literals.len() {
+                return Err("Неожиданный конец литералов LRM".into());
+            }
+            if out.len().checked_add(lit_len).map_or(true, |n| n > orig_len) {
+                return Err("Переполнение выходного буфера LRM".into());
+            }
+            out.extend_from_slice(&literals[lit_ptr..lit_end]);
+            lit_ptr = lit_end;
+            if dist_raw > out.len() {
+                return Err("Некорректное смещение LRM".into());
+            }
+            last_dist = dist_raw;
+            let mlen = mlen_enc
+                .checked_add(LRM_MIN_MATCH)
+                .ok_or_else(|| "Переполнение длины совпадения LRM".to_string())?;
+            (dist_raw, mlen)
+        };
+
+        if out.len().checked_add(mlen).map_or(true, |n| n > orig_len) {
+            return Err("Переполнение выходного буфера LRM".into());
         }
         if dist >= mlen {
             let src = out.len() - dist;
             out.extend_from_within(src..src + mlen);
         } else {
-            for _ in 0..mlen {
+            for idx in 0..mlen {
+                if idx % CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
+                    return Err("Операция отменена пользователем".into());
+                }
                 let b = out[out.len() - dist];
                 out.push(b);
             }
         }
     }
 
+    if mpos != meta.len() {
+        return Err("Обнаружены лишние данные в хвосте метаданных LRM".into());
+    }
+    if let Some(patches) = xor_patches {
+        if xor_ptr != patches.len() {
+            return Err("Обнаружены лишние данные в хвосте XOR-патчей LRM".into());
+        }
+    }
     if lit_ptr < literals.len() {
+        let rem = literals.len() - lit_ptr;
+        if out.len().checked_add(rem).map_or(true, |n| n > orig_len) {
+            return Err("Переполнение выходного буфера LRM".into());
+        }
         out.extend_from_slice(&literals[lit_ptr..]);
     }
     if out.len() != orig_len {
@@ -9182,13 +9433,31 @@ fn precomp_encode(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize, Vec<(usize, u
     Some((expanded, meta, records.len(), exp_ranges))
 }
 
+fn take_slice_checked<'a>(buf: &'a [u8], pos: &mut usize, len: usize, err: &str) -> Result<&'a [u8], String> {
+    let end = pos.checked_add(len).ok_or_else(|| err.to_string())?;
+    if end > buf.len() {
+        return Err(err.to_string());
+    }
+    let slice = &buf[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
 fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
+    if is_cancelled() {
+        return Err("Операция отменена пользователем".into());
+    }
     let mut mpos = 0usize;
     let count = read_varint(meta, &mut mpos)?;
-    let mut out = Vec::with_capacity(orig_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| "Недостаточно памяти для восстановления Precomp".to_string())?;
     let mut epos = 0usize;
 
     for _ in 0..count {
+        if is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
         if mpos >= meta.len() {
             return Err("Повреждённые метаданные Precomp".into());
         }
@@ -9198,22 +9467,13 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
         if kind == 0 || kind == 4 {
             let lit_len = read_varint(meta, &mut mpos)?;
             let corr_len = read_varint(meta, &mut mpos)?;
-            if mpos + corr_len > meta.len() {
-                return Err("Повреждённые метаданные Preflate".into());
-            }
-            let corr = &meta[mpos..mpos + corr_len];
-            mpos += corr_len;
+            let corr = take_slice_checked(meta, &mut mpos, corr_len, "Повреждённые метаданные Preflate")?;
             let raw_len = read_varint(meta, &mut mpos)?;
             let expected_comp_len = read_varint(meta, &mut mpos)?;
 
-            if epos + lit_len + raw_len > expanded.len() {
-                return Err("Неожиданный конец потока Preflate".into());
-            }
-            out.extend_from_slice(&expanded[epos..epos + lit_len]);
-            epos += lit_len;
-
-            let raw_slice = &expanded[epos..epos + raw_len];
-            epos += raw_len;
+            let lit_slice = take_slice_checked(expanded, &mut epos, lit_len, "Неожиданный конец потока Preflate")?;
+            let raw_slice = take_slice_checked(expanded, &mut epos, raw_len, "Неожиданный конец потока Preflate")?;
+            out.extend_from_slice(lit_slice);
 
             let re = if kind == 4 {
                 crate::ns_deflate::reconstruct_universal(raw_slice, corr)?
@@ -9231,18 +9491,18 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             out.extend_from_slice(&re);
         } else if kind == 1 || kind == 2 || kind == 5 || kind == 6 {
             let lit_len = read_varint(meta, &mut mpos)?;
-            if mpos + 6 > meta.len() {
-                return Err("Повреждённый заголовок PNG Precomp".into());
-            }
-            let zlib_hdr = [meta[mpos], meta[mpos + 1]];
-            let adler32: [u8; 4] = meta[mpos + 2..mpos + 6].try_into().unwrap();
-            mpos += 6;
+            let hdr6 = take_slice_checked(meta, &mut mpos, 6, "Повреждённый заголовок PNG Precomp")?;
+            let zlib_hdr = [hdr6[0], hdr6[1]];
+            let adler32: [u8; 4] = hdr6[2..6].try_into().unwrap();
 
             let num_idat = read_varint(meta, &mut mpos)?;
             if num_idat > orig_len / 12 + 1 {
                 return Err("Некорректное число IDAT-чанков в PNG Precomp".into());
             }
-            let mut idat_lens = Vec::with_capacity(num_idat);
+            let mut idat_lens = Vec::new();
+            idat_lens
+                .try_reserve_exact(num_idat)
+                .map_err(|_| "Недостаточно памяти для IDAT PNG Precomp".to_string())?;
             let mut sum_idat = 0usize;
             for _ in 0..num_idat {
                 let cl = read_varint(meta, &mut mpos)?;
@@ -9255,33 +9515,20 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             let pixel_meta = if kind == 2 || kind == 6 {
                 let w = read_varint(meta, &mut mpos)?;
                 let h = read_varint(meta, &mut mpos)?;
-                if mpos >= meta.len() {
-                    return Err("Повреждённый color_type PNG".into());
-                }
-                let ct = meta[mpos];
-                mpos += 1;
-                Some((w, h, ct))
+                let ct_slice = take_slice_checked(meta, &mut mpos, 1, "Повреждённый color_type PNG")?;
+                Some((w, h, ct_slice[0]))
             } else {
                 None
             };
 
             let corr_len = read_varint(meta, &mut mpos)?;
-            if mpos + corr_len > meta.len() {
-                return Err("Повреждённые коррекции PNG Preflate".into());
-            }
-            let corr = &meta[mpos..mpos + corr_len];
-            mpos += corr_len;
+            let corr = take_slice_checked(meta, &mut mpos, corr_len, "Повреждённые коррекции PNG Preflate")?;
             let raw_len = read_varint(meta, &mut mpos)?;
             let expected_comp_len = read_varint(meta, &mut mpos)?;
 
-            if epos + lit_len + raw_len > expanded.len() {
-                return Err("Неожиданный конец потока PNG Precomp".into());
-            }
-            out.extend_from_slice(&expanded[epos..epos + lit_len]);
-            epos += lit_len;
-
-            let exp_slice = &expanded[epos..epos + raw_len];
-            epos += raw_len;
+            let lit_slice = take_slice_checked(expanded, &mut epos, lit_len, "Неожиданный конец потока PNG Precomp")?;
+            let exp_slice = take_slice_checked(expanded, &mut epos, raw_len, "Неожиданный конец потока PNG Precomp")?;
+            out.extend_from_slice(lit_slice);
 
             let raw_owned: Option<Vec<u8>> = if let Some((w, h, ct)) = pixel_meta {
                 Some(png_pixels_decode(exp_slice, w, h, ct)?)
@@ -9306,7 +9553,14 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
                     expected_comp_len
                 ));
             }
-            let mut zlib_full = Vec::with_capacity(2 + re.len() + 4);
+            let zlib_total = re
+                .len()
+                .checked_add(6)
+                .ok_or_else(|| "Переполнение длины zlib PNG".to_string())?;
+            let mut zlib_full = Vec::new();
+            zlib_full
+                .try_reserve_exact(zlib_total)
+                .map_err(|_| "Недостаточно памяти для PNG zlib".to_string())?;
             zlib_full.extend_from_slice(&zlib_hdr);
             zlib_full.extend_from_slice(&re);
             zlib_full.extend_from_slice(&adler32);
@@ -9316,8 +9570,7 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
 
             let mut zoff = 0usize;
             for cl in idat_lens {
-                let part = &zlib_full[zoff..zoff + cl];
-                zoff += cl;
+                let part = take_slice_checked(&zlib_full, &mut zoff, cl, "Повреждённая длина IDAT")?;
                 out.extend_from_slice(&(cl as u32).to_be_bytes());
                 out.extend_from_slice(b"IDAT");
                 out.extend_from_slice(part);
@@ -9328,19 +9581,12 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             }
         } else if kind == 3 || kind == 8 {
             let lit_len = read_varint(meta, &mut mpos)?;
-            if mpos >= meta.len() {
-                return Err("Повреждённый заголовок WAV Precomp".into());
-            }
-            let channels = meta[mpos];
-            mpos += 1;
+            let ch_slice = take_slice_checked(meta, &mut mpos, 1, "Повреждённый заголовок WAV Precomp")?;
+            let channels = ch_slice[0];
             let data_len = read_varint(meta, &mut mpos)?;
-            if epos + lit_len + data_len > expanded.len() {
-                return Err("Неожиданный конец потока WAV Precomp".into());
-            }
-            out.extend_from_slice(&expanded[epos..epos + lit_len]);
-            epos += lit_len;
-            let enc_slice = &expanded[epos..epos + data_len];
-            epos += data_len;
+            let lit_slice = take_slice_checked(expanded, &mut epos, lit_len, "Неожиданный конец потока WAV Precomp")?;
+            let enc_slice = take_slice_checked(expanded, &mut epos, data_len, "Неожиданный конец потока WAV Precomp")?;
+            out.extend_from_slice(lit_slice);
             let decoded = if kind == 8 {
                 wav_pcm24_decode(enc_slice, channels)?
             } else {
@@ -9351,37 +9597,23 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             let lit_len = read_varint(meta, &mut mpos)?;
             let w = read_varint(meta, &mut mpos)?;
             let h = read_varint(meta, &mut mpos)?;
-            if mpos >= meta.len() {
-                return Err("Повреждённый заголовок BMP Precomp".into());
-            }
-            let bpp = meta[mpos] as usize;
-            mpos += 1;
+            let bpp_slice = take_slice_checked(meta, &mut mpos, 1, "Повреждённый заголовок BMP Precomp")?;
+            let bpp = bpp_slice[0] as usize;
             let data_len = read_varint(meta, &mut mpos)?;
-            if epos + lit_len + data_len > expanded.len() {
-                return Err("Неожиданный конец потока BMP Precomp".into());
-            }
-            out.extend_from_slice(&expanded[epos..epos + lit_len]);
-            epos += lit_len;
-            let enc_slice = &expanded[epos..epos + data_len];
-            epos += data_len;
+            let lit_slice = take_slice_checked(expanded, &mut epos, lit_len, "Неожиданный конец потока BMP Precomp")?;
+            let enc_slice = take_slice_checked(expanded, &mut epos, data_len, "Неожиданный конец потока BMP Precomp")?;
+            out.extend_from_slice(lit_slice);
             let decoded = bmp_rgb_decode(enc_slice, w, h, bpp)?;
             out.extend_from_slice(&decoded);
         } else if kind == 7 {
             let lit_len = read_varint(meta, &mut mpos)?;
             let hdr_len = read_varint(meta, &mut mpos)?;
             let payload_len = read_varint(meta, &mut mpos)?;
-            if mpos + payload_len > meta.len() {
-                return Err("Повреждённый поток NS-JPEG".into());
-            }
-            let payload = &meta[mpos..mpos + payload_len];
-            mpos += payload_len;
+            let payload = take_slice_checked(meta, &mut mpos, payload_len, "Повреждённый поток NS-JPEG")?;
             let expected_scan_len = read_varint(meta, &mut mpos)?;
 
-            if epos + lit_len > expanded.len() {
-                return Err("Неожиданный конец литералов NS-JPEG".into());
-            }
-            out.extend_from_slice(&expanded[epos..epos + lit_len]);
-            epos += lit_len;
+            let lit_slice = take_slice_checked(expanded, &mut epos, lit_len, "Неожиданный конец литералов NS-JPEG")?;
+            out.extend_from_slice(lit_slice);
             if hdr_len > out.len() {
                 return Err("Некорректная длина заголовка NS-JPEG".into());
             }
@@ -9400,18 +9632,11 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             let lit_len = read_varint(meta, &mut mpos)?;
             let hdr_len = read_varint(meta, &mut mpos)?;
             let payload_len = read_varint(meta, &mut mpos)?;
-            if mpos + payload_len > meta.len() {
-                return Err("Повреждённый поток Progressive NS-JPEG".into());
-            }
-            let payload = &meta[mpos..mpos + payload_len];
-            mpos += payload_len;
+            let payload = take_slice_checked(meta, &mut mpos, payload_len, "Повреждённый поток Progressive NS-JPEG")?;
             let expected_body_len = read_varint(meta, &mut mpos)?;
 
-            if epos + lit_len > expanded.len() {
-                return Err("Неожиданный конец литералов Progressive NS-JPEG".into());
-            }
-            out.extend_from_slice(&expanded[epos..epos + lit_len]);
-            epos += lit_len;
+            let lit_slice = take_slice_checked(expanded, &mut epos, lit_len, "Неожиданный конец литералов Progressive NS-JPEG")?;
+            out.extend_from_slice(lit_slice);
             if hdr_len > out.len() {
                 return Err("Некорректная длина заголовка Progressive NS-JPEG".into());
             }
@@ -9427,40 +9652,29 @@ fn precomp_decode(expanded: &[u8], meta: &[u8], orig_len: usize) -> Result<Vec<u
             out.extend_from_slice(&body);
         } else if kind == 11 {
             let lit_len = read_varint(meta, &mut mpos)?;
-            if mpos + 2 > meta.len() {
-                return Err("Повреждённый заголовок NS-WAV-LPC".into());
-            }
-            let channels = meta[mpos];
-            let bps_bytes = meta[mpos + 1];
-            mpos += 2;
+            let hdr2 = take_slice_checked(meta, &mut mpos, 2, "Повреждённый заголовок NS-WAV-LPC")?;
+            let channels = hdr2[0];
+            let bps_bytes = hdr2[1];
             let data_len = read_varint(meta, &mut mpos)?;
             let payload_len = read_varint(meta, &mut mpos)?;
-            if mpos + payload_len > meta.len() || data_len > orig_len {
+            if data_len > orig_len {
                 return Err("Повреждённый поток NS-WAV-LPC".into());
             }
-            let payload = &meta[mpos..mpos + payload_len];
-            mpos += payload_len;
-            if epos + lit_len > expanded.len() {
-                return Err("Неожиданный конец литералов NS-WAV-LPC".into());
-            }
-            out.extend_from_slice(&expanded[epos..epos + lit_len]);
-            epos += lit_len;
+            let payload = take_slice_checked(meta, &mut mpos, payload_len, "Повреждённый поток NS-WAV-LPC")?;
+            let lit_slice = take_slice_checked(expanded, &mut epos, lit_len, "Неожиданный конец литералов NS-WAV-LPC")?;
+            out.extend_from_slice(lit_slice);
             let decoded = crate::ns_wav::decompress_wav_lpc(payload, data_len, channels, bps_bytes)?;
             out.extend_from_slice(&decoded);
         } else if kind == 12 {
             let lit_len = read_varint(meta, &mut mpos)?;
             let expected_mp3_len = read_varint(meta, &mut mpos)?;
             let payload_len = read_varint(meta, &mut mpos)?;
-            if mpos + payload_len > meta.len() || expected_mp3_len > orig_len {
+            if expected_mp3_len > orig_len {
                 return Err("Повреждённый поток NS-MP3".into());
             }
-            let payload = &meta[mpos..mpos + payload_len];
-            mpos += payload_len;
-            if epos + lit_len > expanded.len() {
-                return Err("Неожиданный конец литералов NS-MP3".into());
-            }
-            out.extend_from_slice(&expanded[epos..epos + lit_len]);
-            epos += lit_len;
+            let payload = take_slice_checked(meta, &mut mpos, payload_len, "Повреждённый поток NS-MP3")?;
+            let lit_slice = take_slice_checked(expanded, &mut epos, lit_len, "Неожиданный конец литералов NS-MP3")?;
+            out.extend_from_slice(lit_slice);
             let decoded = crate::ns_mp3::decompress_mp3_stream(payload, expected_mp3_len)?;
             out.extend_from_slice(&decoded);
         } else {
@@ -9649,6 +9863,19 @@ pub fn wrap_raw_stream(input: &[u8], block_size: usize) -> Vec<u8> {
     out
 }
 
+fn report_completed_block(
+    completed: &Mutex<(usize, usize)>,
+    block_bytes: usize,
+    totals: (usize, usize),
+    on_progress: &(dyn Fn(usize, usize, usize, usize) + Sync),
+) {
+    // Keep block and byte counts together and deliver callbacks in the same order.
+    let mut completed = completed.lock().unwrap();
+    completed.0 += 1;
+    completed.1 += block_bytes;
+    on_progress(completed.0, totals.0, completed.1, totals.1);
+}
+
 pub fn compress_bytes_with_progress<F>(
     input: &[u8],
     mode: CompressMode,
@@ -9658,9 +9885,22 @@ pub fn compress_bytes_with_progress<F>(
 where
     F: Fn(usize, usize, usize, usize) + Sync,
 {
-    let mut out = Vec::with_capacity(input.len() / 2 + 32);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(input.len() as u64).to_le_bytes());
+    compress_stream(input, mode, block_size, true, on_progress)
+}
+
+fn compress_stream<F>(
+    input: &[u8],
+    mode: CompressMode,
+    block_size: usize,
+    allow_xor: bool,
+    on_progress: F,
+) -> (Vec<u8>, BlockStats)
+where
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    if is_cancelled() {
+        return (Vec::new(), BlockStats::default());
+    }
 
     // 1. Прозрачный exact-repack префильтр Deflate/GZIP/Zlib/PNG/JPEG/WAV/BMP (в Fast и Lzp пропускаем ради макс. скорости)
     let precomp_res = if mode != CompressMode::Lzp && mode != CompressMode::Fast {
@@ -9668,7 +9908,7 @@ where
     } else {
         None
     };
-    let (after_precomp_slice, precomp_owned, precomp_meta, precomp_streams, precomp_ranges): (
+    let (after_precomp_slice, mut precomp_owned, precomp_meta, precomp_streams, precomp_ranges): (
         &[u8],
         Option<Vec<u8>>,
         Option<Vec<u8>>,
@@ -9678,9 +9918,9 @@ where
         Some((exp, meta, cnt, ranges)) => (&[], Some(exp), Some(meta), cnt, ranges),
         None => (input, None, None, 0, Vec::new()),
     };
-    let after_precomp: &[u8] = match &precomp_owned {
-        Some(v) => v.as_slice(),
-        None => after_precomp_slice,
+    let after_precomp_len = match &precomp_owned {
+        Some(v) => v.len(),
+        None => after_precomp_slice.len(),
     };
 
     // В Ultra без Precomp (сырые JSON/логи/DLL) автоматически расширяем дефолтный 4-МБ блок до 20 МБ
@@ -9691,209 +9931,339 @@ where
         block_size
     };
 
+    // 1.5. Для многоблочных x86/x64 PE применяем глобальный BCJ(x64) ПОСЛЕ Precomp и ДО LRM,
+    // чтобы LRM находил дальние совпадения кода с уже нормализованными относительными адресами.
+    let mut bcj_x64_owned: Option<Vec<u8>> = None;
+    let has_global_bcj_x64 = {
+        let pre_slice: &[u8] = match &precomp_owned {
+            Some(v) => v.as_slice(),
+            None => after_precomp_slice,
+        };
+        mode != CompressMode::Lzp
+            && pre_slice.len() > eff_block_size
+            && pre_slice.len() <= i32::MAX as usize
+            && e8e9_should_apply(pre_slice)
+    };
+    if has_global_bcj_x64 {
+        if let Some(ref mut v) = precomp_owned {
+            x64_filter_pass(v, true);
+        } else {
+            let mut v = after_precomp_slice.to_vec();
+            x64_filter_pass(&mut v, true);
+            bcj_x64_owned = Some(v);
+        }
+    }
+    let after_precomp: &[u8] = match (&precomp_owned, &bcj_x64_owned) {
+        (Some(v), _) => v.as_slice(),
+        (None, Some(v)) => v.as_slice(),
+        (None, None) => after_precomp_slice,
+    };
+
     // 2. LRM запускаем только на многоблочных потоках (внутри одного блока Pre-LZP + BWT сами видят все повторы!)
-    let lrm_res = if mode != CompressMode::Lzp && after_precomp.len() > eff_block_size {
-        lrm_encode(after_precomp)
+    let lrm_prepared = if mode != CompressMode::Lzp && after_precomp.len() > eff_block_size {
+        let min_bridge_dist = allow_xor.then_some(eff_block_size / 2);
+        lrm_encode(after_precomp, min_bridge_dist, is_cancelled).and_then(prepare_lrm)
     } else {
         None
     };
-
-    let (lrm_meta_comp, lrm_meta_raw_len, lrm_lits): (Option<Vec<u8>>, usize, Option<Vec<u8>>) = match lrm_res {
-        Some((lits, meta)) => {
-            let raw_len = meta.len();
-            if raw_len >= 1024 {
-                let comp = encode_lz_dp_payload_fast(&meta);
-                if comp.len() + 16 < raw_len {
-                    (Some(comp), raw_len, Some(lits))
-                } else {
-                    (Some(meta), 0, Some(lits))
-                }
-            } else {
-                (Some(meta), 0, Some(lits))
-            }
-        }
-        None => (None, 0, None),
-    };
-    let lrm_meta_is_compressed = lrm_meta_raw_len > 0;
-
-    let stream_flags = (if lrm_lits.is_some() { 1u8 } else { 0u8 })
-        | (if precomp_meta.is_some() { 2u8 } else { 0u8 })
-        | (if lrm_meta_is_compressed { 4u8 } else { 0u8 });
-    out.push(stream_flags);
-
-    if let Some(ref pmeta) = precomp_meta {
-        write_varint(&mut out, pmeta.len());
-        out.extend_from_slice(pmeta);
-        write_varint(&mut out, after_precomp.len());
+    if is_cancelled() {
+        return (Vec::new(), BlockStats::default());
     }
-
-    let (work_slice, lrm_owned): (&[u8], Option<Vec<u8>>) = match (lrm_lits, lrm_meta_comp) {
-        (Some(lits), Some(meta_bytes)) => {
-            write_varint(&mut out, meta_bytes.len());
-            if lrm_meta_is_compressed {
-                write_varint(&mut out, lrm_meta_raw_len);
-            }
-            out.extend_from_slice(&meta_bytes);
-            write_varint(&mut out, lits.len());
-            (&[], Some(lits))
-        }
-        _ => (after_precomp, None),
-    };
-    let work_input: &[u8] = match &lrm_owned {
-        Some(v) => v.as_slice(),
-        None => work_slice,
-    };
 
     let is_pdf_stream = input.len() >= 8
         && input[..input.len().min(1024)].windows(5).any(|w| w == b"%PDF-");
 
     let precomp_significant =
-        precomp_meta.is_some() && after_precomp.len() > input.len().saturating_add(input.len() / 16);
+        precomp_meta.is_some() && after_precomp_len > input.len().saturating_add(input.len() / 16);
+    let has_precomp_global = precomp_meta.is_some();
 
-    let chunks: Vec<(usize, &[u8])> = if mode != CompressMode::Lzp && mode != CompressMode::Fast && !is_pdf_stream {
-        // Снижаем min_block до 256 КБ только если Precomp реально раскрыл >= 6.25% потока;
-        // иначе держим 8 МБ, чтобы случайный мелкий zlib в 1.5-ГиБ чанке не крошил словарь LZ-DualProb.
-        let ca_min_block = if precomp_significant {
-            256 * 1024
-        } else {
-            8 * 1024 * 1024
-        };
-        content_aware_chunks(work_input, eff_block_size, ca_min_block)
-    } else {
-        work_input
-            .chunks(eff_block_size)
-            .enumerate()
-            .map(|(i, c)| (i * eff_block_size, c))
-            .collect()
-    };
-    let total_blocks = chunks.len();
-    let total_bytes = work_input.len();
-    let mut stats = BlockStats {
-        precomp: precomp_streams,
-        ..BlockStats::default()
-    };
-
-    if total_blocks == 0 {
-        on_progress(0, 0, 0, 0);
-        return (out, stats);
+    struct EncodedStream {
+        bytes: Vec<u8>,
+        stats: BlockStats,
+        flags: u8,
+        has_non_raw_blocks: bool,
+        total_blocks: usize,
+        total_bytes: usize,
     }
 
-    let done_blocks = AtomicUsize::new(0);
-    let done_bytes = AtomicUsize::new(0);
-    let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
+    let encode_variant = |lrm_opt: Option<&LrmEncoding>,
+                          progress_cb: &(dyn Fn(usize, usize, usize, usize) + Sync)|
+     -> EncodedStream {
+        let mut v_out = Vec::with_capacity(input.len() / 2 + 32);
+        v_out.extend_from_slice(MAGIC);
+        v_out.extend_from_slice(&(input.len() as u64).to_le_bytes());
 
-    let has_precomp_global = precomp_meta.is_some();
-    let lrm_active = lrm_owned.is_some();
-    let block_has_precomp = |b_start: usize, len: usize| -> bool {
-        if is_pdf_stream {
-            return true;
-        }
-        if !has_precomp_global {
-            return false;
-        }
-        if lrm_active {
-            return precomp_significant;
-        }
-        let b_end = b_start + len;
-        precomp_ranges.iter().any(|&(s, e)| s < b_end && e > b_start)
-    };
-    // Адаптивный Multi-Ray BWT-NS v3.1 (mode = 8): ускоряет одиночные крупные блоки в 1.7-3.0x,
-    // когда свободных ядер CPU больше, чем число блоков; при большом числе блоков остаётся 1-Way (mode = 7).
-    let rays_per_block = if total_blocks == 1 && max_threads >= 4 && total_bytes >= 2 * 1024 * 1024 {
-        4usize
-    } else if total_blocks.saturating_mul(2) <= max_threads && max_threads >= 2 && total_bytes >= 1024 * 1024 {
-        2usize
-    } else {
-        1usize
-    };
+        let lrm_active = lrm_opt.is_some();
+        let lrm_meta_is_compressed = lrm_opt.is_some_and(|lrm| lrm.meta_raw_len > 0);
+        let lrm_has_xor = lrm_opt.is_some_and(|lrm| !lrm.xor.is_empty());
+        let stream_flags = (if lrm_active { 1u8 } else { 0u8 })
+            | (if has_precomp_global { 2u8 } else { 0u8 })
+            | (if lrm_meta_is_compressed { 4u8 } else { 0u8 })
+            | (if has_global_bcj_x64 { 8u8 } else { 0u8 })
+            | (if lrm_has_xor { 16u8 } else { 0u8 });
+        v_out.push(stream_flags);
 
-    if total_blocks == 1 {
-        let (b_start, c) = chunks[0];
-        let b = compress_block_mode(c, mode, block_has_precomp(b_start, c.len()), rays_per_block);
-        if is_cancelled() {
-            return (Vec::new(), stats);
+        if let Some(ref pmeta) = precomp_meta {
+            write_varint(&mut v_out, pmeta.len());
+            v_out.extend_from_slice(pmeta);
+            write_varint(&mut v_out, after_precomp.len());
         }
-        on_progress(1, 1, c.len(), total_bytes);
-        blocks.push(b);
-    } else {
-        let ram_gb = total_system_ram_bytes() / (1024 * 1024 * 1024);
-        let ram_worker_cap = if eff_block_size >= 16 * 1024 * 1024 {
-            if ram_gb < 12 {
-                4
-            } else if ram_gb < 20 {
-                8
+
+        let work_input: &[u8] = if let Some(lrm) = lrm_opt {
+            write_varint(&mut v_out, lrm.meta.len());
+            if lrm_meta_is_compressed {
+                write_varint(&mut v_out, lrm.meta_raw_len);
+            }
+            v_out.extend_from_slice(&lrm.meta);
+            if lrm_has_xor {
+                write_varint(&mut v_out, lrm.xor.len());
+                write_varint(&mut v_out, lrm.xor_raw_len);
+                v_out.extend_from_slice(&lrm.xor);
+            }
+            write_varint(&mut v_out, lrm.literals.len());
+            &lrm.literals
+        } else {
+            after_precomp
+        };
+
+        let chunks: Vec<(usize, &[u8])> = if mode != CompressMode::Lzp && mode != CompressMode::Fast && !is_pdf_stream {
+            // Снижаем min_block до 256 КБ только если Precomp реально раскрыл >= 6.25% потока;
+            // иначе держим 8 МБ, чтобы случайный мелкий zlib в 1.5-ГиБ чанке не крошил словарь LZ-DualProb.
+            let ca_min_block = if precomp_significant {
+                256 * 1024
+            } else {
+                8 * 1024 * 1024
+            };
+            content_aware_chunks(work_input, eff_block_size, ca_min_block)
+        } else {
+            work_input
+                .chunks(eff_block_size)
+                .enumerate()
+                .map(|(i, c)| (i * eff_block_size, c))
+                .collect()
+        };
+        let total_blocks = chunks.len();
+        let total_bytes = work_input.len();
+        let mut stats = BlockStats {
+            precomp: precomp_streams,
+            ..BlockStats::default()
+        };
+        let finish = |bytes, stats, has_non_raw_blocks| EncodedStream {
+            bytes,
+            stats,
+            flags: stream_flags,
+            has_non_raw_blocks,
+            total_blocks,
+            total_bytes,
+        };
+
+        if total_blocks == 0 {
+            progress_cb(0, 0, 0, 0);
+            return finish(v_out, stats, false);
+        }
+
+        let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
+
+        let block_has_precomp = |b_start: usize, len: usize| -> bool {
+            if is_pdf_stream {
+                return true;
+            }
+            if !has_precomp_global {
+                return false;
+            }
+            if lrm_active {
+                return precomp_significant;
+            }
+            let b_end = b_start + len;
+            precomp_ranges.iter().any(|&(s, e)| s < b_end && e > b_start)
+        };
+        // Адаптивный Multi-Ray BWT-NS v3.1 (mode = 8): ускоряет одиночные крупные блоки в 1.7-3.0x,
+        // когда свободных ядер CPU больше, чем число блоков; при большом числе блоков остаётся 1-Way (mode = 7).
+        let rays_per_block = if total_blocks == 1 && max_threads >= 4 && total_bytes >= 2 * 1024 * 1024 {
+            4usize
+        } else if total_blocks.saturating_mul(2) <= max_threads && max_threads >= 2 && total_bytes >= 1024 * 1024 {
+            2usize
+        } else {
+            1usize
+        };
+
+        if total_blocks == 1 {
+            let (b_start, c) = chunks[0];
+            let b = compress_block_mode(c, mode, block_has_precomp(b_start, c.len()), rays_per_block);
+            if is_cancelled() {
+                return finish(Vec::new(), stats, false);
+            }
+            progress_cb(1, 1, c.len(), total_bytes);
+            blocks.push(b);
+        } else {
+            let ram_gb = total_system_ram_bytes() / (1024 * 1024 * 1024);
+            let ram_worker_cap = if eff_block_size >= 16 * 1024 * 1024 {
+                if ram_gb < 12 {
+                    4
+                } else if ram_gb < 20 {
+                    8
+                } else {
+                    max_threads
+                }
             } else {
                 max_threads
+            };
+            let workers = max_threads.min(ram_worker_cap).min(total_blocks).max(1);
+            let next_idx = AtomicUsize::new(0);
+            let results: Vec<Mutex<Option<Vec<u8>>>> = (0..total_blocks).map(|_| Mutex::new(None)).collect();
+            let chunks_ref = &chunks;
+            let results_ref = &results;
+            let next_idx_ref = &next_idx;
+            let completed = Mutex::new((0, 0));
+            let completed_ref = &completed;
+            let block_has_precomp_ref = &block_has_precomp;
+
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(move || {
+                        loop {
+                            if is_cancelled() {
+                                break;
+                            }
+                            let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total_blocks {
+                                break;
+                            }
+                            let (b_start, c) = chunks_ref[idx];
+                            let r = if c.len() >= 1024 * 1024 { rays_per_block } else { 1usize };
+                            let res = compress_block_mode(c, mode, block_has_precomp_ref(b_start, c.len()), r);
+                            *results_ref[idx].lock().unwrap() = Some(res);
+                            report_completed_block(completed_ref, c.len(), (total_blocks, total_bytes), progress_cb);
+                        }
+                    });
+                }
+            });
+            if is_cancelled() {
+                return finish(Vec::new(), stats, false);
             }
-        } else {
-            max_threads
+            for slot in results {
+                if let Some(b) = slot.into_inner().unwrap() {
+                    blocks.push(b);
+                }
+            }
+        }
+
+        let mut has_non_raw_blocks = false;
+        for block in blocks {
+            if block[8] != 0 {
+                has_non_raw_blocks = true;
+            }
+            match block[8] {
+                0 => stats.raw += 1,
+                1 | 3 | 5 | 6 | 7 | 8 => stats.bwt_ns += 1,
+                2 => stats.lzp += 1,
+                4 => stats.lz += 1,
+                9 => stats.precomp += 1,
+                _ => {}
+            }
+            v_out.extend_from_slice(&block);
+        }
+        finish(v_out, stats, has_non_raw_blocks)
+    };
+
+    let ultra_borderline = |lrm: &LrmEncoding| {
+        mode == CompressMode::Ultra
+            && (lrm.literals.len() + lrm.meta.len() + lrm.xor.len()) as u128 * 10
+                > after_precomp.len() as u128 * 7
+    };
+    let has_xor = lrm_prepared.as_ref().is_some_and(|lrm| !lrm.xor.is_empty());
+    let first_borderline = lrm_prepared.as_ref().is_some_and(ultra_borderline);
+    let possible_plain = first_borderline || (has_xor && mode == CompressMode::Ultra);
+    let total_passes = 1 + usize::from(has_xor) + usize::from(possible_plain);
+    let encode_pass = |lrm: Option<&LrmEncoding>, completed: usize| {
+        if total_passes == 1 {
+            return encode_variant(lrm, &on_progress);
+        }
+        let progress = |done_blocks, total_blocks, done_bytes, total_bytes| {
+            // Each pass occupies the same fraction even if its block count or byte count changes.
+            let scale = |done: usize, total: usize| {
+                let per_pass = total.clamp(1, usize::MAX / total_passes);
+                let partial = if total == 0 {
+                    per_pass
+                } else {
+                    (done as u128 * per_pass as u128 / total as u128) as usize
+                };
+                (completed * per_pass + partial, total_passes * per_pass)
+            };
+            let (db, tb) = scale(done_blocks, total_blocks);
+            let (dbytes, tbytes) = scale(done_bytes, total_bytes);
+            on_progress(db, tb, dbytes, tbytes);
         };
-        let workers = max_threads.min(ram_worker_cap).min(total_blocks).max(1);
-        let next_idx = AtomicUsize::new(0);
-        let results: Vec<Mutex<Option<Vec<u8>>>> = (0..total_blocks).map(|_| Mutex::new(None)).collect();
-        let chunks_ref = &chunks;
-        let results_ref = &results;
-        let next_idx_ref = &next_idx;
-        let on_progress_ref = &on_progress;
-        let done_blocks_ref = &done_blocks;
-        let done_bytes_ref = &done_bytes;
-        let block_has_precomp_ref = &block_has_precomp;
+        encode_variant(lrm, &progress)
+    };
 
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(move || {
-                    loop {
-                        if is_cancelled() {
-                            break;
-                        }
-                        let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= total_blocks {
-                            break;
-                        }
-                        let (b_start, c) = chunks_ref[idx];
-                        let r = if c.len() >= 1024 * 1024 { rays_per_block } else { 1usize };
-                        let res = compress_block_mode(c, mode, block_has_precomp_ref(b_start, c.len()), r);
-                        *results_ref[idx].lock().unwrap() = Some(res);
-                        let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                        let dbytes = done_bytes_ref.fetch_add(c.len(), Ordering::Relaxed) + c.len();
-                        on_progress_ref(db, total_blocks, dbytes, total_bytes);
-                    }
-                });
-            }
-        });
-        if is_cancelled() {
-            return (Vec::new(), stats);
-        }
-        for slot in results {
-            if let Some(b) = slot.into_inner().unwrap() {
-                blocks.push(b);
-            }
-        }
+    let mut best = encode_pass(lrm_prepared.as_ref(), 0);
+    if is_cancelled() {
+        return (Vec::new(), best.stats);
     }
+    let mut compare_plain = first_borderline && best.has_non_raw_blocks;
+    let mut completed = 1;
+    drop(lrm_prepared);
 
-    for block in blocks {
-        match block[8] {
-            0 => stats.raw += 1,
-            1 | 3 | 5 | 6 | 7 | 8 => stats.bwt_ns += 1,
-            2 => stats.lzp += 1,
-            4 => stats.lz += 1,
-            9 => stats.precomp += 1,
-            _ => {}
+    if has_xor {
+        // Compare finished streams. Moving the gaps out of the literals can hurt their block
+        // compression enough to outweigh any savings from the XOR matches.
+        let exact = lrm_encode(after_precomp, None, is_cancelled).and_then(prepare_lrm);
+        if is_cancelled() {
+            return (Vec::new(), best.stats);
         }
-        out.extend_from_slice(&block);
+        let baseline = encode_pass(exact.as_ref(), completed);
+        if is_cancelled() {
+            return (Vec::new(), baseline.stats);
+        }
+        compare_plain = exact.as_ref().is_some_and(|lrm| {
+            compare_plain || (ultra_borderline(lrm) && baseline.has_non_raw_blocks)
+        });
+        if baseline.bytes.len() <= best.bytes.len() {
+            best = baseline;
+        }
+        completed += 1;
+    }
+    if compare_plain {
+        let plain = encode_pass(None, completed);
+        if is_cancelled() {
+            return (Vec::new(), plain.stats);
+        }
+        if plain.bytes.len() < best.bytes.len() {
+            best = plain;
+        }
+        completed += 1;
+    }
+    if completed < total_passes {
+        let bytes = best.total_bytes.max(1);
+        on_progress(best.total_blocks, best.total_blocks, bytes, bytes);
+    }
+    let EncodedStream { bytes: out, stats, flags: stream_flags, .. } = best;
+    if is_cancelled() {
+        return (Vec::new(), stats);
     }
 
     // Страховка: если Precomp/LRM на криптошуме раздул итоговый поток больше чистого RAW — откатываем в RAW!
     if stream_flags != 0 && out.len() >= input.len() + 24 {
-        let mut raw_out = Vec::with_capacity(13 + input.len() + (input.len() / block_size + 1) * 9);
+        let raw_len = 13 + input.len() + input.len().div_ceil(block_size) * 9;
+        if raw_len >= out.len() {
+            return (out, stats);
+        }
+        let mut raw_out = Vec::with_capacity(raw_len);
         raw_out.extend_from_slice(MAGIC);
         raw_out.extend_from_slice(&(input.len() as u64).to_le_bytes());
         raw_out.push(0u8);
         let mut raw_blocks = 0usize;
         for c in input.chunks(block_size) {
+            if is_cancelled() {
+                return (Vec::new(), stats);
+            }
             raw_out.extend_from_slice(&wrap_block(c.len(), 0, c));
             raw_blocks += 1;
+        }
+        if is_cancelled() {
+            return (Vec::new(), stats);
         }
         return (
             raw_out,
@@ -9907,95 +10277,172 @@ where
     (out, stats)
 }
 
+pub(crate) const STREAM_HEADER_LEN: usize = 13;
+
+pub(crate) fn read_stream_header(input: &[u8]) -> Result<(usize, u8), String> {
+    if input.len() < STREAM_HEADER_LEN || (&input[0..4] != MAGIC && &input[0..4] != MAGIC_V11) {
+        return Err("Неподдерживаемый формат файла (ожидается NS12/NS11)".into());
+    }
+    let orig_len = usize::try_from(u64::from_le_bytes(input[4..12].try_into().unwrap()))
+        .map_err(|_| "Некорректная исходная длина потока NS12".to_string())?;
+    let stream_flags = input[12];
+    if (stream_flags & !31) != 0
+        || ((stream_flags & 4) != 0 && (stream_flags & 1) == 0)
+        || ((stream_flags & 16) != 0 && (stream_flags & 1) == 0)
+    {
+        return Err(format!("Неизвестный флаг потока: {}", stream_flags));
+    }
+    Ok((orig_len, stream_flags))
+}
+
 pub fn decompress_bytes_with_progress<F>(input: &[u8], on_progress: F) -> Result<Vec<u8>, String>
 where
     F: Fn(usize, usize, usize, usize) + Sync,
 {
-    if input.len() < 13 || (&input[0..4] != MAGIC && &input[0..4] != MAGIC_V11) {
-        return Err("Неподдерживаемый формат файла (ожидается NS12/NS11)".into());
+    if is_cancelled() {
+        return Err("Операция отменена пользователем".into());
     }
-    let orig_len = u64::from_le_bytes(input[4..12].try_into().unwrap()) as usize;
-    let mut pos = 12usize;
-
-    let stream_flags = input[pos];
-    pos += 1;
-    if (stream_flags & !7) != 0 || ((stream_flags & 4) != 0 && (stream_flags & 1) == 0) {
-        return Err(format!("Неизвестный флаг потока: {}", stream_flags));
-    }
+    let (orig_len, stream_flags) = read_stream_header(input)?;
+    let mut pos = STREAM_HEADER_LEN;
 
     let (precomp_meta, after_precomp_len): (Option<&[u8]>, usize) = if (stream_flags & 2) != 0 {
         let meta_len = read_varint(input, &mut pos)?;
-        if pos + meta_len > input.len() {
+        let meta_end = pos
+            .checked_add(meta_len)
+            .ok_or_else(|| "Повреждённый заголовок Precomp".to_string())?;
+        if meta_end > input.len() {
             return Err("Повреждённый заголовок Precomp".into());
         }
-        let meta = &input[pos..pos + meta_len];
-        pos += meta_len;
+        let meta = &input[pos..meta_end];
+        pos = meta_end;
         let exp_len = read_varint(input, &mut pos)?;
         (Some(meta), exp_len)
     } else {
         (None, orig_len)
     };
+    if (stream_flags & 8) != 0 && after_precomp_len > i32::MAX as usize {
+        return Err("Некорректный размер потока для фильтра x64 BCJ".into());
+    }
 
-    let (lrm_meta, target_len): (Option<std::borrow::Cow<'_, [u8]>>, usize) = if (stream_flags & 1) != 0 {
+    let (lrm_meta, lrm_xor_patches, target_len): (
+        Option<std::borrow::Cow<'_, [u8]>>,
+        Option<std::borrow::Cow<'_, [u8]>>,
+        usize,
+    ) = if (stream_flags & 1) != 0 {
         let meta_len = read_varint(input, &mut pos)?;
-        if (stream_flags & 4) != 0 {
+        let meta_cow = if (stream_flags & 4) != 0 {
             let raw_meta_len = read_varint(input, &mut pos)?;
-            if pos + meta_len > input.len() || raw_meta_len > after_precomp_len.saturating_add(64 * 1024) {
+            let meta_end = pos
+                .checked_add(meta_len)
+                .ok_or_else(|| "Повреждённый заголовок сжатого LRM".to_string())?;
+            if meta_end > input.len() || raw_meta_len > after_precomp_len.saturating_add(64 * 1024) {
                 return Err("Повреждённый заголовок сжатого LRM".into());
             }
-            let comp_meta = &input[pos..pos + meta_len];
-            pos += meta_len;
-            let mut mp = 0usize;
-            let dec_meta = decompress_block_lz_dp(comp_meta, &mut mp, raw_meta_len)?;
-            let lits_len = read_varint(input, &mut pos)?;
-            (Some(std::borrow::Cow::Owned(dec_meta)), lits_len)
+            let comp_meta = &input[pos..meta_end];
+            pos = meta_end;
+            let dec_meta = decode_lrm_lz_section(comp_meta, raw_meta_len)?;
+            std::borrow::Cow::Owned(dec_meta)
         } else {
-            if pos + meta_len > input.len() {
+            let meta_end = pos
+                .checked_add(meta_len)
+                .ok_or_else(|| "Повреждённый заголовок LRM".to_string())?;
+            if meta_end > input.len() {
                 return Err("Повреждённый заголовок LRM".into());
             }
-            let meta = &input[pos..pos + meta_len];
-            pos += meta_len;
-            let lits_len = read_varint(input, &mut pos)?;
-            (Some(std::borrow::Cow::Borrowed(meta)), lits_len)
+            let meta = &input[pos..meta_end];
+            pos = meta_end;
+            std::borrow::Cow::Borrowed(meta)
+        };
+        let xor_cow = if (stream_flags & 16) != 0 {
+            let x_len = read_varint(input, &mut pos)?;
+            let x_raw_len = read_varint(input, &mut pos)?;
+            let x_end = pos
+                .checked_add(x_len)
+                .ok_or_else(|| "Повреждённый заголовок XOR-патчей LRM".to_string())?;
+            if x_len == 0 || x_end > input.len() {
+                return Err("Повреждённый заголовок XOR-патчей LRM".into());
+            }
+            let x_slice = &input[pos..x_end];
+            pos = x_end;
+            if x_raw_len > 0 {
+                if x_raw_len > after_precomp_len {
+                    return Err("Повреждённый заголовок сжатых XOR-патчей LRM".into());
+                }
+                let dec_x = decode_lrm_lz_section(x_slice, x_raw_len)?;
+                Some(std::borrow::Cow::Owned(dec_x))
+            } else {
+                if x_len > after_precomp_len {
+                    return Err("Повреждённый заголовок XOR-патчей LRM".into());
+                }
+                Some(std::borrow::Cow::Borrowed(x_slice))
+            }
+        } else {
+            None
+        };
+        let lits_len = read_varint(input, &mut pos)?;
+        if lits_len > after_precomp_len {
+            return Err("Некорректная длина литералов LRM".into());
         }
+        (Some(meta_cow), xor_cow, lits_len)
     } else {
-        (None, after_precomp_len)
+        (None, None, after_precomp_len)
     };
 
     // Сканируем заголовки всех блоков за O(num_blocks) для многопоточной распаковки
     let mut block_slices: Vec<(usize, &[u8])> = Vec::new();
     let mut expected_total = 0usize;
     while expected_total < target_len {
-        if pos + 9 > input.len() {
+        let hdr_end = pos
+            .checked_add(9)
+            .ok_or_else(|| "Повреждённый заголовок блока при сканировании".to_string())?;
+        if hdr_end > input.len() {
             return Err("Повреждённый заголовок блока при сканировании".into());
         }
         let bn = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
         let comp_len = u32::from_le_bytes(input[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let total_blk_bytes = 9 + comp_len;
-        if pos + total_blk_bytes > input.len() {
+        let total_blk_bytes = 9usize
+            .checked_add(comp_len)
+            .ok_or_else(|| "Неожиданный конец сжатого блока".to_string())?;
+        let blk_end = pos
+            .checked_add(total_blk_bytes)
+            .ok_or_else(|| "Неожиданный конец сжатого блока".to_string())?;
+        if blk_end > input.len() {
             return Err("Неожиданный конец сжатого блока".into());
         }
-        block_slices.push((bn, &input[pos..pos + total_blk_bytes]));
-        pos += total_blk_bytes;
-        expected_total += bn;
+        block_slices.push((bn, &input[pos..blk_end]));
+        pos = blk_end;
+        expected_total = expected_total
+            .checked_add(bn)
+            .ok_or_else(|| "Переполнение суммарного размера блоков NS12".to_string())?;
     }
     if expected_total != target_len {
         return Err("Суммарный размер блоков не совпадает с заголовком".into());
     }
+    if pos != input.len() {
+        return Err("Обнаружены лишние данные в хвосте потока NS12 (повреждённый архив)".into());
+    }
 
     let total_blocks = block_slices.len();
-    let mut out = Vec::with_capacity(target_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(target_len)
+        .map_err(|_| "Недостаточно памяти для распаковки потока NS12".to_string())?;
 
-    if total_blocks == 0 {
-        on_progress(0, 0, 0, 0);
-    } else if total_blocks == 1 {
+    let report_progress = |done_blocks, total_blocks, done_bytes: usize, total_bytes: usize| {
+        // The block stream can expand or shrink before the original bytes are restored.
+        let restored_bytes =
+            ((done_bytes.min(total_bytes) as u128 * orig_len as u128) / total_bytes as u128) as usize;
+        on_progress(done_blocks, total_blocks, restored_bytes, orig_len);
+    };
+
+    if total_blocks == 1 {
+        if is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
         let mut p = 0usize;
         let blk = decompress_block(block_slices[0].1, &mut p)?;
         out.extend_from_slice(&blk);
-        on_progress(1, 1, out.len(), target_len);
-    } else {
-        let done_blocks = AtomicUsize::new(0);
-        let done_bytes = AtomicUsize::new(0);
+        report_progress(1, 1, out.len(), target_len);
+    } else if total_blocks > 1 {
         let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let workers = max_threads.min(total_blocks);
         let next_idx = AtomicUsize::new(0);
@@ -10003,9 +10450,9 @@ where
         let slices_ref = &block_slices;
         let results_ref = &results;
         let next_idx_ref = &next_idx;
-        let on_progress_ref = &on_progress;
-        let done_blocks_ref = &done_blocks;
-        let done_bytes_ref = &done_bytes;
+        let report_progress_ref = &report_progress;
+        let completed = Mutex::new((0, 0));
+        let completed_ref = &completed;
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -10015,13 +10462,16 @@ where
                         if idx >= total_blocks {
                             break;
                         }
+                        if is_cancelled() {
+                            *results_ref[idx].lock().unwrap() =
+                                Some(Err("Операция отменена пользователем".into()));
+                            continue;
+                        }
                         let (bn, slice) = slices_ref[idx];
                         let mut p = 0usize;
                         let res = decompress_block(slice, &mut p);
                         if res.is_ok() {
-                            let db = done_blocks_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                            let dbytes = done_bytes_ref.fetch_add(bn, Ordering::Relaxed) + bn;
-                            on_progress_ref(db, total_blocks, dbytes, target_len);
+                            report_completed_block(completed_ref, bn, (total_blocks, target_len), report_progress_ref);
                         }
                         *results_ref[idx].lock().unwrap() = Some(res);
                     }
@@ -10037,15 +10487,32 @@ where
     if out.len() != target_len {
         return Err("Размер распакованных данных не совпадает с заголовком".into());
     }
+    if is_cancelled() {
+        return Err("Операция отменена пользователем".into());
+    }
 
     let mut restored = if let Some(ref meta) = lrm_meta {
-        lrm_decode(&out, meta.as_ref(), after_precomp_len)?
+        lrm_decode(&out, meta.as_ref(), lrm_xor_patches.as_deref(), after_precomp_len)?
     } else {
         out
     };
 
+    if (stream_flags & 8) != 0 {
+        if is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
+        x64_filter_pass(&mut restored, false);
+    }
+
     if let Some(pmeta) = precomp_meta {
         restored = precomp_decode(&restored, pmeta, orig_len)?;
+    }
+
+    if total_blocks == 0 {
+        on_progress(0, 0, orig_len, orig_len);
+    }
+    if is_cancelled() {
+        return Err("Операция отменена пользователем".into());
     }
 
     Ok(restored)
@@ -10232,5 +10699,252 @@ mod bwt_ns_v3_tests {
         let mut bad_flag = comp.clone();
         bad_flag[12] = 4; // бит сжатия LRM без самого флага LRM (bit 0)
         assert!(decompress_bytes_with_progress(&bad_flag, |_, _, _, _| {}).is_err());
+    }
+
+    #[test]
+    fn test_bwt_and_multiray_reject_overflowing_rc_len() {
+        // 1. BWT-NS: flags=0, primary=1, m=1, mask=[0;32], rc_len = usize::MAX
+        let mut bwt_payload = Vec::new();
+        bwt_payload.push(0u8); // flags
+        bwt_payload.extend_from_slice(&1u32.to_le_bytes()); // primary
+        write_varint(&mut bwt_payload, 1); // m
+        bwt_payload.extend_from_slice(&[0u8; 32]); // mask
+        write_varint(&mut bwt_payload, usize::MAX); // overflowing rc_len
+        let mut pos = 0usize;
+        assert!(
+            decompress_block_bwt_ns_v2(&bwt_payload, &mut pos, 4).is_err(),
+            "BWT-NS должен вернуть Err при переполнении rc_len, без паники"
+        );
+
+        // 2. Multi-Ray: flags=0, primary=1, num_rays=2, mask=[0;32], rn=2, rm=1, rc_len = usize::MAX
+        let mut mr_payload = Vec::new();
+        mr_payload.push(0u8); // flags
+        mr_payload.extend_from_slice(&1u32.to_le_bytes()); // primary
+        mr_payload.push(2u8); // num_rays
+        mr_payload.extend_from_slice(&[0u8; 32]); // mask
+        write_varint(&mut mr_payload, 2); // rn
+        write_varint(&mut mr_payload, 1); // rm
+        write_varint(&mut mr_payload, usize::MAX); // overflowing rc_len
+        let mut mr_pos = 0usize;
+        assert!(
+            decompress_block_bwt_ns_v31_multiray(&mr_payload, &mut mr_pos, 4).is_err(),
+            "Multi-Ray должен вернуть Err при переполнении rc_len, без паники"
+        );
+    }
+
+    #[test]
+    fn test_ultra_borderline_lrm_roundtrip() {
+        // Пограничный поток (> 256 КБ, 2 блока по 200 КБ) с ~5% длинных повторов (>= 128 Б),
+        // чтобы в Ultra сработала двойная проверка (+LRM vs -LRM) и вернулся побайтово верный поток.
+        let mut data = vec![0u8; 400 * 1024];
+        let mut rng = 0x9E37_79B9u32;
+        for b in &mut data {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (rng >> 24) as u8;
+        }
+        let stamp: Vec<u8> = (0..256).map(|i| ((i * 29) & 0xFF) as u8).collect();
+        for off in (0..data.len() - 256).step_by(4096) {
+            data[off..off + 256].copy_from_slice(&stamp);
+        }
+        assert!(lrm_encode(&data, Some(100 * 1024), || false).is_some(), "ожидалось срабатывание LRM на пограничном потоке");
+
+        let last_prog = std::sync::Mutex::new((0usize, 0usize, 0usize, 0usize));
+        let (comp, _) = compress_bytes_with_progress(&data, CompressMode::Ultra, 200 * 1024, |db, tb, dbytes, tbytes| {
+            *last_prog.lock().unwrap() = (db, tb, dbytes, tbytes);
+        });
+        let (db, tb, dbytes, tbytes) = *last_prog.lock().unwrap();
+        assert!(tb > 0 && db == tb && dbytes == tbytes, "прогресс должен доходить до 100%, получено ({}/{}, {}/{})", db, tb, dbytes, tbytes);
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, data);
+    }
+
+    #[test]
+    fn test_bwt_ns_v3_and_multiray_roundtrip() {
+        let mut src = Vec::with_capacity(300 * 1024);
+        for i in 0..4000usize {
+            src.extend_from_slice(
+                format!("fn item_{:04}(x: usize) -> usize {{ x.wrapping_mul({}) ^ 0x5A }}\n", i, (i % 13) + 3)
+                    .as_bytes(),
+            );
+        }
+        for i in 0..80_000usize {
+            src.push(((i * 37) ^ (i >> 5)) as u8);
+        }
+        let n = src.len();
+        let (bwt, primary) = bwt_encode(&src);
+
+        // 1-Way (mode 7) с чистым NS (EWMA + Barrier + la/la2)
+        let (m, p) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, 1);
+        assert_eq!(m, 7);
+        let blk = wrap_block(n, m, &p);
+        let mut pos = 0;
+        assert_eq!(decompress_block(&blk, &mut pos).unwrap(), src);
+
+        // Multi-Ray (mode 8) на 2 и 4 лучах с чистым NS
+        for rays in [2usize, 4] {
+            if let Some(mr) = encode_bwt_ns_v31_multiray_payload(&bwt, primary, 2, rays) {
+                let pmr = wrap_filtered_payload((6 << 3) | 0x40, 0, n, &mr);
+                let blkmr = wrap_block(n, 8, &pmr);
+                let mut posmr = 0;
+                assert_eq!(
+                    decompress_block(&blkmr, &mut posmr).unwrap(),
+                    src,
+                    "multi-ray ({} rays) roundtrip mismatch",
+                    rays
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_global_bcj_x64_before_lrm_roundtrip_and_limits() {
+        // Синтетический x64-поток > 256 КиБ с повторяющимися функциями и E8/E9-вызовами (вперёд и назад)
+        let n = 600 * 1024;
+        let mut pe = vec![0x90u8; n];
+        let mut pos = 128usize;
+        let mut idx = 0i32;
+        while pos + 32 < n {
+            let op = if idx % 3 == 0 { 0xE9u8 } else { 0xE8u8 };
+            pe[pos] = op;
+            // Чередуем вызовы вперёд (+target) и назад (-target) на общие адреса, чтобы сработал и детектор, и LRM
+            let target: i32 = if idx % 2 == 0 {
+                ((idx % 16) + 1) * 4096
+            } else {
+                -((idx % 16 + 1) * 2048)
+            };
+            let rel = if target >= 0 {
+                (target - (pos as i32)).clamp(-(pos as i32), (n as i32) - (pos as i32) - 1)
+            } else {
+                target.max(-(pos as i32))
+            };
+            pe[pos + 1..pos + 5].copy_from_slice(&rel.to_le_bytes());
+            // Повторяющийся пролог/эпилог функции
+            pe[pos + 5..pos + 13].copy_from_slice(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83]);
+            pos += 24;
+            idx += 1;
+        }
+        assert!(e8e9_should_apply(&pe), "тестовый x64-поток должен распознаваться e8e9_should_apply");
+
+        // 1. Многоблочный режим (bs = 128 КиБ) — должен выставить stream_flags & 8
+        let (comp_multi, _) = compress_bytes_with_progress(&pe, CompressMode::Auto, 128 * 1024, |_, _, _, _| {});
+        assert_ne!(comp_multi[12] & 8, 0, "многоблочный x64-поток должен использовать глобальный BCJ(x64)");
+        let dec_multi = decompress_bytes_with_progress(&comp_multi, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec_multi, pe);
+
+        // 2. Одноблочный режим (bs = 1 МиБ > n) — глобальный BCJ(x64) не активируется
+        let (comp_single, _) = compress_bytes_with_progress(&pe, CompressMode::Auto, 1024 * 1024, |_, _, _, _| {});
+        assert_eq!(comp_single[12] & 8, 0, "одноблочный x64-поток не должен выставлять глобальный флаг BCJ(x64)");
+        let dec_single = decompress_bytes_with_progress(&comp_single, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec_single, pe);
+
+        // 3. Проверка защиты заголовка: неизвестный бит флага (32), бит 16 без LRM, и переполнение i32::MAX при флаге 8
+        let mut bad_flag = comp_single.clone();
+        bad_flag[12] = 32;
+        assert!(decompress_bytes_with_progress(&bad_flag, |_, _, _, _| {}).is_err());
+        bad_flag[12] = 16;
+        assert!(decompress_bytes_with_progress(&bad_flag, |_, _, _, _| {}).is_err());
+
+        let mut bad_len = Vec::with_capacity(13);
+        bad_len.extend_from_slice(MAGIC);
+        bad_len.extend_from_slice(&((i32::MAX as u64) + 1).to_le_bytes());
+        bad_len.push(8u8);
+        assert!(decompress_bytes_with_progress(&bad_len, |_, _, _, _| {}).is_err());
+    }
+
+    fn near_duplicate_input(edit: impl Fn(&mut [u8])) -> Vec<u8> {
+        let half = 512 * 1024;
+        let mut v1 = vec![0u8; half];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for b in &mut v1 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (rng >> 32) as u8;
+        }
+        let mut v2 = v1.clone();
+        for off in (160..half - 16).step_by(256) {
+            edit(&mut v2[off..off + 16]);
+        }
+        v1.extend_from_slice(&v2);
+        v1
+    }
+
+    #[test]
+    fn test_lrm_xor_bridged_near_duplicate_roundtrip() {
+        let combined = near_duplicate_input(|gap| {
+            gap[0] ^= 0x03;
+            gap[1] = gap[1].wrapping_add(1);
+        });
+
+        let (comp, _) = compress_bytes_with_progress(&combined, CompressMode::Auto, 256 * 1024, |_, _, _, _| {});
+        assert_ne!(comp[12] & 16, 0, "должен активироваться XOR-поток LRM (флаг 16)");
+        assert!(
+            comp.len() < combined.len() / 2 + 96 * 1024,
+            "вторая версия должна сжаться за счёт XOR-склейки: {} Б",
+            comp.len()
+        );
+        let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
+        assert_eq!(dec, combined);
+    }
+
+    #[test]
+    fn test_lrm_prefers_exact_when_xor_loses_literal_compression() {
+        let combined = near_duplicate_input(|gap| gap[..12].fill(0));
+        let block_size = 256 * 1024;
+        let trace = Mutex::new(Vec::new());
+        let (encoded, _) =
+            compress_bytes_with_progress(&combined, CompressMode::Auto, block_size, |db, tb, dy, ty| {
+                trace.lock().unwrap().push((db, tb, dy, ty));
+            });
+        let (exact, _) = compress_stream(&combined, CompressMode::Auto, block_size, false, |_, _, _, _| {});
+        assert_eq!(encoded, exact);
+        assert_eq!(encoded[12] & 17, 1);
+        assert_eq!(decompress_bytes_with_progress(&encoded, |_, _, _, _| {}).unwrap(), combined);
+
+        let trace = trace.into_inner().unwrap();
+        let &(db, tb, dy, ty) = trace.last().unwrap();
+        assert_eq!((db, dy), (tb, ty));
+        for pair in trace.windows(2) {
+            let (db1, tb1, dy1, ty1) = pair[0];
+            let (db2, tb2, dy2, ty2) = pair[1];
+            assert!(db1 * tb2 <= db2 * tb1 && dy1 * ty2 <= dy2 * ty1);
+        }
+    }
+
+    #[test]
+    fn test_lrm_checks_cancellation_through_bridge_chain() {
+        let combined = near_duplicate_input(|gap| gap[0] ^= 0x03);
+        let (_, _, patches) = lrm_encode(&combined, Some(128 * 1024), || false).unwrap();
+        assert!(patches.len() > 1024);
+        let mut checks = 0;
+        let result = lrm_encode(&combined, Some(128 * 1024), || {
+            checks += 1;
+            checks == 13
+        });
+        assert!(result.is_none());
+        assert_eq!(checks, 13);
+    }
+
+    #[test]
+    fn test_lrm_sections_consume_their_full_payloads() {
+        let raw = b"some compressed side data".repeat(12);
+        let mut encoded = encode_lz_dp_payload_fast(&raw);
+        assert_eq!(decode_lrm_lz_section(&encoded, raw.len()).unwrap(), raw);
+        encoded.push(0);
+        assert!(decode_lrm_lz_section(&encoded, raw.len()).is_err());
+
+        // One literal followed by an exact repeat at distance 1.
+        let mut meta = vec![1, 1, 1, 0];
+        let expected = vec![b'a'; 1 + LRM_MIN_MATCH];
+        assert_eq!(lrm_decode(b"a", &meta, None, expected.len()).unwrap(), expected);
+        meta.push(0);
+        assert!(lrm_decode(b"a", &meta, None, expected.len()).is_err());
+    }
+
+    #[test]
+    fn test_varint_rejects_values_beyond_usize() {
+        let mut encoded = Vec::new();
+        write_varint(&mut encoded, usize::MAX);
+        assert_eq!(read_varint(&encoded, &mut 0).unwrap(), usize::MAX);
+        *encoded.last_mut().unwrap() += 1;
+        assert!(read_varint(&encoded, &mut 0).is_err());
     }
 }

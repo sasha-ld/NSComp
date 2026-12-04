@@ -155,6 +155,7 @@
     .preset-dd {
       position: relative;
       display: inline-flex;
+      flex-shrink: 0;
     }
     .preset-trigger {
       display: inline-flex;
@@ -193,7 +194,7 @@
       position: absolute;
       top: calc(100% + 6px);
       right: 0;
-      min-width: 224px;
+      min-width: 146px;
       padding: 5px;
       border-radius: 9px;
       border: 1px solid var(--border);
@@ -263,7 +264,8 @@
     .about-modal-bg {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.56);
+      background: rgba(0, 0, 0, 0.58);
+      backdrop-filter: blur(2px);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -277,13 +279,13 @@
       pointer-events: auto;
     }
     .about-card {
-      width: 420px;
+      width: 480px;
       max-width: calc(100vw - 32px);
       background: var(--panel);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 20px 22px 18px;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+      border-radius: 14px;
+      padding: 22px 24px 18px;
+      box-shadow: 0 22px 56px rgba(0, 0, 0, 0.52);
       transform: scale(0.95) translateY(6px);
       transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
     }
@@ -293,15 +295,17 @@
     .about-head {
       display: flex;
       align-items: center;
-      gap: 12px;
-      margin-bottom: 12px;
+      gap: 14px;
+      padding-bottom: 14px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--border);
     }
     .about-icon {
-      width: 40px;
-      height: 40px;
-      border-radius: 10px;
-      background: rgba(59, 113, 202, 0.16);
-      border: 1px solid rgba(59, 113, 202, 0.35);
+      width: 44px;
+      height: 44px;
+      border-radius: 11px;
+      background: rgba(59, 113, 202, 0.15);
+      border: 1px solid rgba(59, 113, 202, 0.32);
       color: var(--accent);
       display: flex;
       align-items: center;
@@ -309,42 +313,78 @@
       flex-shrink: 0;
     }
     .about-title {
-      font-size: 16px;
+      font-size: 17px;
       font-weight: 700;
       color: var(--text-strong);
-      display: flex;
-      align-items: center;
-      gap: 8px;
+      letter-spacing: 0.1px;
     }
     .about-sub {
-      font-size: 11.5px;
+      font-size: 12px;
       color: var(--muted);
-      margin-top: 2px;
+      margin-top: 3px;
     }
-    .about-desc {
-      font-size: 12.5px;
-      line-height: 1.5;
-      color: var(--text);
-      margin: 0 0 12px;
-    }
-    .about-grid {
-      display: grid;
-      grid-template-columns: auto 1fr;
-      gap: 6px 12px;
-      padding: 10px 12px;
-      border-radius: 8px;
-      background: var(--subbar);
-      border: 1px solid var(--border);
-      font-size: 11.5px;
+    .about-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
       margin-bottom: 14px;
     }
-    .about-grid .k { color: var(--muted); font-weight: 600; }
-    .about-grid .v { color: var(--text-strong); }
+    .about-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: var(--subbar);
+      border: 1px solid var(--row-border);
+    }
+    .about-item-ico {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: var(--pill-bg);
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+    .about-item-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-strong);
+      margin-bottom: 2px;
+    }
+    .about-item-text {
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--muted);
+    }
+    .about-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+    .about-tag {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--pill-bg);
+      color: var(--pill-fg);
+      border: 1px solid var(--border);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.15px;
+    }
     .about-foot {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 11px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
       color: var(--muted);
     }
 
@@ -368,7 +408,7 @@
       padding: 8px 12px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
     }
     .tool-btn {
       display: inline-flex;
@@ -384,6 +424,7 @@
       font-size: 12px;
       font-weight: 600;
       white-space: nowrap;
+      flex-shrink: 0;
       cursor: pointer;
       transition: background 0.12s, border-color 0.12s, transform 0.05s;
     }
@@ -407,6 +448,7 @@
       border: 1px solid var(--border);
       background: var(--panel2);
       color: var(--muted);
+      flex-shrink: 0;
     }
     .pass-wrap:focus-within { border-color: var(--accent); color: var(--text); }
     .pass-wrap input {
@@ -414,7 +456,7 @@
       background: transparent;
       color: var(--text);
       font-size: 12px;
-      width: 125px;
+      width: 134px;
       outline: none;
     }
 
@@ -430,6 +472,7 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      flex-shrink: 0;
     }
     .theme-btn:hover { background: var(--panel-hover); }
 
@@ -727,7 +770,6 @@
     <div class="tb-brand">
       <svg class="lucide tb-logo" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/></svg>
       <span class="tb-title">NSComp</span>
-      <span class="tb-ver">v0.30</span>
     </div>
     <div class="tb-drag" data-tauri-drag-region></div>
     <div class="tb-controls">
@@ -808,24 +850,15 @@
       </button>
       <div class="preset-menu" id="presetMenu">
         <button type="button" class="preset-opt" data-val="fast" data-label="Быстрый">
-          <span class="preset-opt-main">
-            <span class="preset-opt-name">Быстрый</span>
-            <span class="preset-opt-desc">~45 МБ/с · жадный LZ-DualProb</span>
-          </span>
+          <span class="preset-opt-name">Быстрый</span>
           <svg class="lucide preset-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
         </button>
         <button type="button" class="preset-opt active" data-val="auto" data-label="Обычный">
-          <span class="preset-opt-main">
-            <span class="preset-opt-name">Обычный</span>
-            <span class="preset-opt-desc">Баланс · BWT-NS v3 + GetOptimum</span>
-          </span>
+          <span class="preset-opt-name">Обычный</span>
           <svg class="lucide preset-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
         </button>
         <button type="button" class="preset-opt" data-val="ultra" data-label="Ультра">
-          <span class="preset-opt-main">
-            <span class="preset-opt-name">Ультра</span>
-            <span class="preset-opt-desc">Максимум · head8 + Rep0 (22/22)</span>
-          </span>
+          <span class="preset-opt-name">Ультра</span>
           <svg class="lucide preset-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>
         </button>
       </div>
@@ -910,25 +943,61 @@
     <div class="about-card">
       <div class="about-head">
         <div class="about-icon">
-          <svg class="lucide" style="width:22px;height:22px;" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/></svg>
+          <svg class="lucide" style="width:23px;height:23px;" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/></svg>
         </div>
         <div>
-          <div class="about-title">NSComp <span class="tb-ver">v0.30.0</span></div>
-          <div class="about-sub">Гибридный архиватор без потерь (NS12 / NSCA Stream)</div>
+          <div class="about-title">NSComp</div>
+          <div class="about-sub">Многодвижковый архиватор без потерь с автовыбором кодера</div>
         </div>
       </div>
-      <p class="about-desc">
-        Построен вокруг оригинального пост-BWT преобразования <b>BWT-NS v3</b> (<i>Numbers–Symbols + barrier</i>) в связке с оптимальным DP-движком <b>LZ-DualProb GetOptimum</b>, <b>BCJ-Planar</b> (x86-64 / ARM64) и бит-точными префильтрами.
-      </p>
-      <div class="about-grid">
-        <span class="k">Ядро</span><span class="v">BWT-NS v3 · LZ-DualProb · LRM 8M · DualProb RC</span>
-        <span class="k">Префильтры</span><span class="v">Deflate · GZIP · Zlib · PNG-2D · JPEG SOF0/SOF2 · WAV · BMP · Float32</span>
-        <span class="k">Шифрование</span><span class="v">Argon2id + ChaCha20-Poly1305 (имена и чанки)</span>
-        <span class="k">Форматы</span><span class="v">.nsc (создание/просмотр), .zip · .7z · .tar · .tar.gz</span>
+
+      <div class="about-list">
+        <div class="about-item">
+          <div class="about-item-ico">
+            <svg class="lucide lucide-sm" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
+          </div>
+          <div>
+            <div class="about-item-title">Алгоритмы сжатия блоков</div>
+            <div class="about-item-text">Пост-BWT схема с двумя очередями и барьером (<b>BWT-NS</b>) для текста и JSON, словарный кодер <b>LZ-DualProb</b> и фильтрация адресов <b>BCJ</b> для исполняемого кода.</div>
+          </div>
+        </div>
+
+        <div class="about-item">
+          <div class="about-item-ico">
+            <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>
+          </div>
+          <div>
+            <div class="about-item-title">Дальний поиск и переупаковка контейнеров</div>
+            <div class="about-item-text">Межблочный поиск повторов <b>LRM</b> и побайтово обратимый <b>Precomp</b> для сжатых документов, медиафайлов и квантованных моделей.</div>
+            <div class="about-tags">
+              <span class="about-tag">DOCX / XLSX / PDF</span>
+              <span class="about-tag">PNG / JPEG / BMP</span>
+              <span class="about-tag">WAV / MP3</span>
+              <span class="about-tag">GGUF</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="about-item">
+          <div class="about-item-ico">
+            <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+          </div>
+          <div>
+            <div class="about-item-title">Контейнер, защита и совместимость</div>
+            <div class="about-item-text">Выборочное извлечение, проверка <b>CRC32</b>, шифрование <b>Argon2id + ChaCha20-Poly1305</b> (включая оглавление).</div>
+            <div class="about-tags">
+              <span class="about-tag">.nsc (создание и распаковка)</span>
+              <span class="about-tag">.zip</span>
+              <span class="about-tag">.7z</span>
+              <span class="about-tag">.tar / .tar.gz</span>
+            </div>
+          </div>
+        </div>
       </div>
+
       <div class="about-foot">
-        <span>© 2026 А. Ксенофонтов · MIT License</span>
-        <button type="button" class="tool-btn primary" id="aboutBtnClose" style="padding:6px 14px;">Закрыть</button>
+        <span>© 2026 А. Ксенофонтов · GPL-3.0-only</span>
+        <button type="button" class="tool-btn primary" id="aboutBtnClose" style="padding:0 16px;">Закрыть</button>
       </div>
     </div>
   </div>
@@ -1035,42 +1104,97 @@
       tableBody.innerHTML = parts.join('');
     }
 
+    function normArchivePath(p) {
+      return String(p || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    }
+
+    function matchesSelectedPaths(entryPath, selectedPaths) {
+      const ep = normArchivePath(entryPath);
+      return selectedPaths.some(raw => {
+        const sp = normArchivePath(raw);
+        return sp.length > 0 && (ep === sp || ep.startsWith(sp + '/'));
+      });
+    }
+
+    function getIntegrityBadge(archiveInfo, selectedPaths) {
+      if (!archiveInfo || !archiveInfo.format) return '';
+      const fmt = String(archiveInfo.format).toUpperCase();
+      if (fmt === 'ZIP') {
+        if (Array.isArray(archiveInfo.entries)) {
+          let files = archiveInfo.entries.filter(e => !e.is_dir);
+          if (Array.isArray(selectedPaths) && selectedPaths.length > 0) {
+            files = files.filter(e => matchesSelectedPaths(e.path, selectedPaths));
+          }
+          if (files.length === 0) return '';
+          const aesMacCount = files.filter(e => Boolean(e.uses_aes_mac)).length;
+          if (aesMacCount > 0) {
+            return aesMacCount === files.length ? 'AES-MAC OK' : 'CRC32 / AES-MAC OK';
+          }
+        }
+        return 'CRC32 OK';
+      }
+      if (fmt.includes('NSCA') || fmt.includes('7Z') || fmt.includes('7-ZIP') || fmt === 'GZIP') {
+        return 'CRC32 OK';
+      }
+      return '';
+    }
+
+    let pendingMainAction = null;
+
+    async function runMainExtractSelected(dest, paths, pwd) {
+      if (!currentArchive || busy) return;
+      setBusy(true);
+      btnReveal.style.display = 'none';
+      barFill.className = 'bar-fill';
+      barFill.style.width = '5%';
+      statusPct.textContent = '0%';
+      setStatus(`Извлечение ${paths[0]}...`);
+      try {
+        const res = await invoke('extract_selected', {
+          archivePath: currentArchive.archive_path,
+          destDir: dest,
+          paths,
+          password: pwd
+        });
+        currentPassword = pwd;
+        barFill.style.width = '100%';
+        barFill.className = 'bar-fill done';
+        statusPct.textContent = '100%';
+        lastOutputPath = res.dest_dir;
+        lastRevealPath = res.dest_dir;
+        btnReveal.style.display = 'inline-block';
+        const badge = getIntegrityBadge(currentArchive, paths);
+        const suffix = badge ? ` — ${badge}` : '';
+        setStatus(
+          `Извлечено: ${res.files_count} ф. (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с${suffix}`,
+          'ok'
+        );
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes('PASSWORD_REQUIRED')) {
+          pendingMainAction = { type: 'extract_selected', dest, paths };
+          modalPassInput.value = '';
+          passModal.classList.add('show');
+          modalPassInput.focus();
+          setStatus('Требуется пароль для извлечения архива');
+        } else {
+          barFill.className = 'bar-fill err';
+          setStatus('Ошибка извлечения: ' + msg, 'err');
+        }
+      } finally {
+        setBusy(false);
+      }
+    }
+
     tableBody.addEventListener('click', async (ev) => {
       const btn = ev.target.closest('.extract-one-btn');
       if (!btn || busy || viewMode !== 'view' || !currentArchive) return;
       const idx = Number(btn.dataset.vidx);
       const entry = vFiltered[idx];
       if (!entry) return;
-      try {
-        const dest = await open({ directory: true, title: `Извлечь: ${entry.path}` });
-        if (!dest) return;
-        setBusy(true);
-        btnReveal.style.display = 'none';
-        barFill.className = 'bar-fill';
-        barFill.style.width = '5%';
-        statusPct.textContent = '0%';
-        setStatus(`Извлечение ${entry.path}...`);
-        const res = await invoke('extract_selected', {
-          archivePath: currentArchive.archive_path,
-          destDir: dest,
-          paths: [entry.path],
-          password: currentPassword
-        });
-        barFill.style.width = '100%';
-        barFill.className = 'bar-fill done';
-        statusPct.textContent = '100%';
-        lastOutputPath = res.dest_dir;
-        btnReveal.style.display = 'inline-block';
-        setStatus(
-          `Извлечено: ${res.files_count} ф. (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с — CRC32 OK`,
-          'ok'
-        );
-      } catch (err) {
-        barFill.className = 'bar-fill err';
-        setStatus('Ошибка извлечения: ' + String(err), 'err');
-      } finally {
-        setBusy(false);
-      }
+      const dest = await open({ directory: true, title: `Извлечь: ${entry.path}` });
+      if (!dest) return;
+      await runMainExtractSelected(dest, [entry.path], currentPassword);
     });
 
     function scheduleVRender() {
@@ -1121,7 +1245,7 @@
 
     function isArchiveFile(p) {
       const l = p.toLowerCase();
-      return l.endsWith('.nsc') || l.endsWith('.zip') || l.endsWith('.7z') || l.endsWith('.tar') || l.endsWith('.tar.gz') || l.endsWith('.tgz');
+      return l.endsWith('.nsc') || l.endsWith('.zip') || l.endsWith('.7z') || l.endsWith('.tar') || l.endsWith('.gz') || l.endsWith('.tgz');
     }
 
     function setBusy(state) {
@@ -1355,6 +1479,7 @@
     btnPassCancel.onclick = () => {
       passModal.classList.remove('show');
       pendingArchivePath = null;
+      pendingMainAction = null;
       if (pendingCompactExtract) {
         pendingCompactExtract = null;
         invoke('close_window').catch(() => {});
@@ -1369,6 +1494,18 @@
         runCompactExtract(arcPath, destDir, p);
         return;
       }
+      if (pendingMainAction) {
+        const act = pendingMainAction;
+        pendingMainAction = null;
+        if (act.type === 'extract') {
+          runMainExtract(act.dest, p);
+        } else if (act.type === 'extract_selected') {
+          runMainExtractSelected(act.dest, act.paths, p);
+        } else if (act.type === 'test') {
+          runMainTest(p);
+        }
+        return;
+      }
       const target = pendingArchivePath;
       if (target) loadArchive(target, p);
     };
@@ -1377,11 +1514,15 @@
       if (e.key === 'Escape') btnPassCancel.click();
     });
 
-    function addPathsToQueue(paths, forceQueue = false) {
+    async function addPathsToQueue(paths, forceQueue = false) {
       if (!paths || paths.length === 0) return;
       if (!forceQueue && paths.length === 1 && isArchiveFile(paths[0]) && viewMode !== 'queue') {
-        loadArchive(paths[0], null);
-        return;
+        const directory = await invoke('is_directory_path', { path: paths[0] }).catch(() => false);
+        if (busy) return;
+        if (!directory && viewMode !== 'queue') {
+          loadArchive(paths[0], null);
+          return;
+        }
       }
       currentArchive = null;
       currentPassword = null;
@@ -1473,15 +1614,12 @@
         filters: [{ name: 'NSComp Archive', extensions: ['nsc'] }]
       });
       if (!outPath) return;
-      const pwd = packPassword.value.trim();
+      const pwd = packPassword.value;
       await runPack(queuedPaths, outPath, pwd);
     };
 
-    btnExtract.onclick = async () => {
+    async function runMainExtract(dest, pwd) {
       if (!currentArchive || busy) return;
-      const dest = await open({ directory: true, multiple: false, title: 'Выберите папку для извлечения' });
-      if (typeof dest !== 'string') return;
-
       setBusy(true);
       btnReveal.style.display = 'none';
       barFill.className = 'bar-fill';
@@ -1490,51 +1628,86 @@
         const res = await invoke('extract_archive', {
           archivePath: currentArchive.archive_path,
           destDir: dest,
-          password: currentPassword
+          password: pwd
         });
+        currentPassword = pwd;
         lastRevealPath = res.dest_dir;
         btnReveal.style.display = 'inline-block';
         barFill.style.width = '100%';
         barFill.className = 'bar-fill done';
         statusPct.textContent = '100%';
         statusSpeed.textContent = `${res.speed_mb_s.toFixed(1)} МБ/с`;
+        const badge = getIntegrityBadge(currentArchive);
+        const suffix = badge ? ` — ${badge}` : '';
         setStatus(
-          `Извлечено: ${res.files_count} файлов (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с — CRC32 OK`,
+          `Извлечено: ${res.files_count} файлов (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с${suffix}`,
           'ok'
         );
       } catch (err) {
-        setStatus('Ошибка извлечения: ' + String(err), 'err');
-        barFill.className = 'bar-fill err';
+        const msg = String(err);
+        if (msg.includes('PASSWORD_REQUIRED')) {
+          pendingMainAction = { type: 'extract', dest };
+          modalPassInput.value = '';
+          passModal.classList.add('show');
+          modalPassInput.focus();
+          setStatus('Требуется пароль для извлечения архива');
+        } else {
+          setStatus('Ошибка извлечения: ' + msg, 'err');
+          barFill.className = 'bar-fill err';
+        }
       } finally {
         setBusy(false);
       }
+    }
+
+    btnExtract.onclick = async () => {
+      if (!currentArchive || busy) return;
+      const dest = await open({ directory: true, multiple: false, title: 'Выберите папку для извлечения' });
+      if (typeof dest !== 'string') return;
+      await runMainExtract(dest, currentPassword);
     };
 
-    btnTest.onclick = async () => {
+    async function runMainTest(pwd) {
       if (!currentArchive || busy) return;
       setBusy(true);
       barFill.className = 'bar-fill';
       barFill.style.width = '0%';
-      setStatus('Проверка целостности архива и CRC32...');
+      setStatus('Проверка целостности архива...');
       try {
         const res = await invoke('test_archive', {
           archivePath: currentArchive.archive_path,
-          password: currentPassword
+          password: pwd
         });
+        currentPassword = pwd;
         barFill.style.width = '100%';
         barFill.className = 'bar-fill done';
         statusPct.textContent = '100%';
         statusSpeed.textContent = `${res.speed_mb_s.toFixed(1)} МБ/с`;
+        const badge = getIntegrityBadge(currentArchive) || 'поток OK';
         setStatus(
-          `Архив цел (CRC32 OK): проверено ${res.files_count} файлов (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с`,
+          `Архив цел (${badge}): проверено ${res.files_count} файлов (${fmtSize(res.bytes_extracted)}) за ${(res.elapsed_ms / 1000).toFixed(2)} с`,
           'ok'
         );
       } catch (err) {
-        setStatus('Ошибка проверки: ' + String(err), 'err');
-        barFill.className = 'bar-fill err';
+        const msg = String(err);
+        if (msg.includes('PASSWORD_REQUIRED')) {
+          pendingMainAction = { type: 'test' };
+          modalPassInput.value = '';
+          passModal.classList.add('show');
+          modalPassInput.focus();
+          setStatus('Требуется пароль для проверки архива');
+        } else {
+          setStatus('Ошибка проверки: ' + msg, 'err');
+          barFill.className = 'bar-fill err';
+        }
       } finally {
         setBusy(false);
       }
+    }
+
+    btnTest.onclick = async () => {
+      if (!currentArchive || busy) return;
+      await runMainTest(currentPassword);
     };
 
     searchInput.addEventListener('input', () => {

@@ -5,6 +5,7 @@
 
 const BLOCK_FRAMES: usize = 4096;
 const MAX_ORDER: usize = 12;
+pub const MAX_WAV_LPC_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct DualProb {
@@ -448,7 +449,12 @@ fn delta2_energy(s: &[i32]) -> u64 {
 pub fn compress_wav_lpc(raw: &[u8], channels: u8, bps_bytes: u8) -> Option<Vec<u8>> {
     let ch = channels as usize;
     let bps = bps_bytes as usize;
-    if (ch != 1 && ch != 2) || (bps != 2 && bps != 3) || raw.len() % (ch * bps) != 0 {
+    if (ch != 1 && ch != 2)
+        || (bps != 2 && bps != 3)
+        || raw.is_empty()
+        || raw.len() > MAX_WAV_LPC_BYTES
+        || raw.len() % (ch * bps) != 0
+    {
         return None;
     }
     let frames = raw.len() / (ch * bps);
@@ -580,7 +586,7 @@ pub fn decompress_wav_lpc(
         return Err("Некорректные параметры каналов/разрядности NS-WAV-LPC".into());
     }
     let frame_sz = ch * bps;
-    if data_len == 0 || data_len > 256 * 1024 * 1024 || data_len % frame_sz != 0 {
+    if data_len == 0 || data_len > MAX_WAV_LPC_BYTES || data_len % frame_sz != 0 {
         return Err("Некорректная длина потока NS-WAV-LPC".into());
     }
     let total_frames = data_len / frame_sz;

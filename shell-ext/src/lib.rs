@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::{implement, GUID, HRESULT, IUnknown, Interface, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, E_POINTER,
-    HINSTANCE, S_FALSE, S_OK,
+    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, ERROR_FILE_NOT_FOUND, E_FAIL,
+    E_INVALIDARG, E_NOINTERFACE, E_POINTER, HINSTANCE, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
     CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
@@ -153,12 +153,13 @@ fn is_nsc_archive(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    lower.ends_with(".nsc")
+    (lower.ends_with(".nsc")
         || lower.ends_with(".zip")
         || lower.ends_with(".7z")
         || lower.ends_with(".tar")
         || lower.ends_with(".tgz")
-        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".gz"))
+        && !path.is_dir()
 }
 
 #[derive(Clone, Copy)]
@@ -347,7 +348,9 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
             return Ok(());
         }
         let Some(exe) = get_gui_exe_path() else {
-            return Ok(());
+            return Err(windows::core::Error::from(HRESULT::from_win32(
+                ERROR_FILE_NOT_FOUND.0,
+            )));
         };
         let mut cmd = Command::new(exe);
         match self.0 {
@@ -373,7 +376,13 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
                 cmd.arg("--extract-folder").arg(&paths[0]);
             }
         }
-        let _ = cmd.spawn();
+        cmd.spawn().map_err(|e| {
+            let hr = e
+                .raw_os_error()
+                .map(|code| HRESULT::from_win32(code as u32))
+                .unwrap_or(E_FAIL);
+            windows::core::Error::from(hr)
+        })?;
         Ok(())
     }
 
@@ -404,6 +413,9 @@ impl IEnumExplorerCommand_Impl for SubCommandEnum_Impl {
         if puelement.is_null() {
             return E_POINTER;
         }
+        if celt > 1 && pceltfetched.is_null() {
+            return E_INVALIDARG;
+        }
         let mut fetched = 0u32;
         for i in 0..celt {
             let cur = self.index.load(Ordering::Relaxed) as usize;
@@ -412,7 +424,7 @@ impl IEnumExplorerCommand_Impl for SubCommandEnum_Impl {
             }
             self.index.store((cur + 1) as u32, Ordering::Relaxed);
             unsafe {
-                *puelement.add(i as usize) = Some(self.cmds[cur].clone());
+                std::ptr::write(puelement.add(i as usize), Some(self.cmds[cur].clone()));
             }
             fetched += 1;
         }

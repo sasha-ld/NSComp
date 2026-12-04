@@ -697,8 +697,13 @@ mod tests {
             gz_stream.len(),
             comp_gz.len()
         );
-        let dec_gz = decompress_bytes_with_progress(&comp_gz, |_, _, _, _| {}).unwrap();
+        let progress = std::sync::Mutex::new((0, 0));
+        let dec_gz = decompress_bytes_with_progress(&comp_gz, |_, _, done, total| {
+            *progress.lock().unwrap() = (done, total);
+        })
+        .unwrap();
         assert_eq!(dec_gz, gz_stream, "GZIP stream must restore 100% bit-for-bit!");
+        assert_eq!(progress.into_inner().unwrap(), (gz_stream.len(), gz_stream.len()));
 
         // 2. Все три пресета (Fast / Auto / Ultra) -> 100% обратимость!
         for &m in &[CompressMode::Fast, CompressMode::Auto, CompressMode::Ultra] {
@@ -799,9 +804,12 @@ mod tests {
             }
         }
         q4.extend_from_slice(&[0xCDu8; 29]);
-        let (comp_q4, st_q4) = compress_bytes_with_progress(&q4, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
-        assert!(st_q4.precomp >= 1, "expected NS-GGUF mode=9 to trigger on Q4_K");
-        assert!(comp_q4.len() < q4.len() * 95 / 100);
+        let (comp_q4_fast, st_q4_fast) = compress_bytes_with_progress(&q4, CompressMode::Fast, 1_048_576, |_, _, _, _| {});
+        assert!(st_q4_fast.precomp >= 1, "expected NS-GGUF mode=9 to trigger on Q4_K in Fast mode");
+        assert!(comp_q4_fast.len() < q4.len() * 95 / 100);
+        assert_eq!(decompress_bytes_with_progress(&comp_q4_fast, |_, _, _, _| {}).unwrap(), q4);
+        let (comp_q4, _) = compress_bytes_with_progress(&q4, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert!(comp_q4.len() <= comp_q4_fast.len());
         assert_eq!(decompress_bytes_with_progress(&comp_q4, |_, _, _, _| {}).unwrap(), q4);
 
         // 2. Синтетический поток Q6_K (210 Б/суперблок) с head=31 и tail=19
@@ -825,9 +833,12 @@ mod tests {
             q6.push(0x2C + (b & 3) as u8);
         }
         q6.extend_from_slice(&[0xEEu8; 19]);
-        let (comp_q6, st_q6) = compress_bytes_with_progress(&q6, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
-        assert!(st_q6.precomp >= 1, "expected NS-GGUF mode=9 to trigger on Q6_K");
-        assert!(comp_q6.len() < q6.len() * 85 / 100);
+        let (comp_q6_fast, st_q6_fast) = compress_bytes_with_progress(&q6, CompressMode::Fast, 1_048_576, |_, _, _, _| {});
+        assert!(st_q6_fast.precomp >= 1, "expected NS-GGUF mode=9 to trigger on Q6_K in Fast mode");
+        assert!(comp_q6_fast.len() < q6.len() * 85 / 100);
+        assert_eq!(decompress_bytes_with_progress(&comp_q6_fast, |_, _, _, _| {}).unwrap(), q6);
+        let (comp_q6, _) = compress_bytes_with_progress(&q6, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        assert!(comp_q6.len() <= comp_q6_fast.len());
         assert_eq!(decompress_bytes_with_progress(&comp_q6, |_, _, _, _| {}).unwrap(), q6);
 
         // 3. Fuzz-защита декодера NS-GGUF
@@ -973,6 +984,1016 @@ mod tests {
         extract_any_archive(&arc, &out_mix, None, |_, _, _, _| {}).unwrap();
         assert_eq!(fs::read(out_mix.join("mix/clip.mp4")).unwrap(), fake_mp4);
         assert_eq!(fs::read(out_mix.join("mix/notes.txt")).unwrap(), text_data);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_p1_p2_regression_suite() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("nscomp_audit_reg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // P1 #1: Ошибка/отмена перезаписи поверх существующего архива НЕ удаляет старый архив!
+        let src_file = base.join("orig.txt");
+        fs::write(&src_file, b"original precious archive data".repeat(20)).unwrap();
+        let arc = base.join("existing.nsc");
+        create_nsc_archive(&[src_file.clone()], &arc, CompressMode::Auto, 1_048_576, None, |_, _, _, _| {}).unwrap();
+        let orig_arc_bytes = fs::read(&arc).unwrap();
+        let missing_src = base.join("does_not_exist.bin");
+        let res_fail = create_nsc_archive(&[src_file.clone(), missing_src], &arc, CompressMode::Auto, 1_048_576, None, |_, _, _, _| {});
+        assert!(res_fail.is_err());
+        assert_eq!(fs::read(&arc).unwrap(), orig_arc_bytes, "previous archive must survive failed/cancelled overwrite!");
+
+        // P1 #3: Многосекционный GZIP (2 секции) полностью просматривается, проверяется и извлекается!
+        let multi_gz = base.join("multi.txt.gz");
+        let part1 = b"Hello world\n";
+        let part2 = b"Second gzip member!";
+        {
+            let mut f = fs::File::create(&multi_gz).unwrap();
+            let mut e1 = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e1.write_all(part1).unwrap();
+            let b1 = e1.finish().unwrap();
+            let mut e2 = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e2.write_all(part2).unwrap();
+            let b2 = e2.finish().unwrap();
+            f.write_all(&b1).unwrap();
+            f.write_all(&b2).unwrap();
+        }
+        let info_gz = list_any_archive(&multi_gz, None).unwrap();
+        assert_eq!(info_gz.format, "GZIP");
+        assert_eq!(info_gz.total_uncompressed as usize, part1.len() + part2.len());
+        let (tf, tb) = crate::archive::test_any_archive(&multi_gz, None, |_, _, _, _| {}).unwrap();
+        assert_eq!((tf, tb as usize), (1, part1.len() + part2.len()));
+        let out_mgz = base.join("out_mgz");
+        let (ef, eb) = extract_any_archive(&multi_gz, &out_mgz, None, |_, _, _, _| {}).unwrap();
+        assert_eq!((ef, eb as usize), (1, part1.len() + part2.len()));
+        let mut expected_mgz = part1.to_vec();
+        expected_mgz.extend_from_slice(part2);
+        assert_eq!(fs::read(out_mgz.join("multi.txt")).unwrap(), expected_mgz);
+
+        // P2 #1 & #2: Пустой корректный ZIP (PK\x05\x06) проходит list + test, а выборочное извлечение отсутствующего пути даёт Err!
+        let empty_zip = base.join("empty.zip");
+        {
+            let f = fs::File::create(&empty_zip).unwrap();
+            let z = zip::ZipWriter::new(f);
+            z.finish().unwrap();
+        }
+        let zinfo = list_any_archive(&empty_zip, None).unwrap();
+        assert_eq!(zinfo.entries.len(), 0);
+        let (ztf, ztb) = crate::archive::test_any_archive(&empty_zip, None, |_, _, _, _| {}).unwrap();
+        assert_eq!((ztf, ztb), (0, 0));
+        let out_ez = base.join("out_ez");
+        assert!(crate::archive::extract_selected_from_archive(
+            &empty_zip,
+            &out_ez,
+            None,
+            &["missing.txt".to_string()],
+            |_, _, _, _| {}
+        )
+        .is_err());
+
+        // P1 #4: Ошибка CRC32 при распаковке NSCA НЕ портит уже существующий файл на диске!
+        let out_crc = base.join("out_crc");
+        fs::create_dir_all(&out_crc).unwrap();
+        let existing_good = out_crc.join("orig.txt");
+        fs::write(&existing_good, b"KEEP_ME_SAFE").unwrap();
+        // Портим один байт внутри чанка данных (не в заголовке/TOC), чтобы CRC32 не сошёлся
+        let mut bad_arc = orig_arc_bytes.clone();
+        // Если архив слишком мал или портим данные — проверим, что ошибка оставляет existing_good нетронутым
+        let mid = 30.min(bad_arc.len().saturating_sub(1));
+        bad_arc[mid] ^= 0xFF;
+        let bad_arc_path = base.join("bad_crc.nsc");
+        fs::write(&bad_arc_path, &bad_arc).unwrap();
+        assert!(extract_any_archive(&bad_arc_path, &out_crc, None, |_, _, _, _| {}).is_err());
+        assert_eq!(fs::read(&existing_good).unwrap(), b"KEEP_ME_SAFE");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_round2_regression_suite() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("nscomp_audit_r2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Длинные имена (244 символа) для самого архива и файла внутри — make_temp_sibling не превышает 255 символов
+        let long_stem = "a".repeat(240);
+        let long_file_name = format!("{}.txt", long_stem); // 244 chars
+        let long_arc_name = format!("{}.nsc", long_stem);  // 244 chars
+        let long_src = base.join(&long_file_name);
+        let long_payload = b"long filename payload check 244 chars!";
+        fs::write(&long_src, long_payload).unwrap();
+        let long_arc = base.join(&long_arc_name);
+        create_nsc_archive(&[long_src], &long_arc, CompressMode::Auto, 1_048_576, None, |_, _, _, _| {}).unwrap();
+        let out_long = base.join("out_long");
+        extract_any_archive(&long_arc, &out_long, None, |_, _, _, _| {}).unwrap();
+        assert_eq!(fs::read(out_long.join(&long_file_name)).unwrap(), long_payload);
+
+        // 2. replace_file_atomic НЕ перемещает существующий каталог и НЕ оставляет .nscomp_tmp_*
+        //    во всех 4 сценариях: полное и выборочное извлечение NSCA и GZIP!
+        let assert_no_tmp_files = |dir: &std::path::Path| {
+            for ent in fs::read_dir(dir).unwrap() {
+                let name = ent.unwrap().file_name().to_string_lossy().to_string();
+                assert!(
+                    !name.contains(".nscomp_tmp_"),
+                    "leftover temporary file {} in {}",
+                    name,
+                    dir.display()
+                );
+            }
+        };
+
+        let normal_src = base.join("collide.txt");
+        fs::write(&normal_src, b"file colliding with directory").unwrap();
+        let collide_arc = base.join("collide.nsc");
+        create_nsc_archive(&[normal_src], &collide_arc, CompressMode::Auto, 1_048_576, None, |_, _, _, _| {}).unwrap();
+
+        let collide_gz = base.join("collide.txt.gz");
+        {
+            let f = fs::File::create(&collide_gz).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            enc.write_all(b"gzip colliding with directory").unwrap();
+            enc.finish().unwrap();
+        }
+
+        for case_idx in 0..4 {
+            let out_dir_collide = base.join(format!("out_dir_collide_{}", case_idx));
+            let existing_dir = out_dir_collide.join("collide.txt");
+            fs::create_dir_all(&existing_dir).unwrap();
+            let sentinel = existing_dir.join("keep.txt");
+            fs::write(&sentinel, b"DO_NOT_MOVE_DIR").unwrap();
+
+            let res = match case_idx {
+                0 => extract_any_archive(&collide_arc, &out_dir_collide, None, |_, _, _, _| {}),
+                1 => crate::archive::extract_selected_from_archive(
+                    &collide_arc,
+                    &out_dir_collide,
+                    None,
+                    &["collide.txt".to_string()],
+                    |_, _, _, _| {},
+                ),
+                2 => extract_any_archive(&collide_gz, &out_dir_collide, None, |_, _, _, _| {}),
+                _ => crate::archive::extract_selected_from_archive(
+                    &collide_gz,
+                    &out_dir_collide,
+                    None,
+                    &["collide.txt".to_string()],
+                    |_, _, _, _| {},
+                ),
+            };
+            assert!(res.is_err(), "case {} must fail when target is a directory", case_idx);
+            assert!(existing_dir.is_dir(), "case {}: existing directory must remain a directory", case_idx);
+            assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_MOVE_DIR");
+            assert_no_tmp_files(&out_dir_collide);
+        }
+
+        // 3. Выборочное извлечение многосекционного обычного .gz
+        let multi_gz = base.join("sel_multi.txt.gz");
+        let part1 = b"First part!\n";
+        let part2 = b"Second part! 123456";
+        {
+            let mut f = fs::File::create(&multi_gz).unwrap();
+            let mut e1 = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e1.write_all(part1).unwrap();
+            let b1 = e1.finish().unwrap();
+            let mut e2 = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e2.write_all(part2).unwrap();
+            let b2 = e2.finish().unwrap();
+            f.write_all(&b1).unwrap();
+            f.write_all(&b2).unwrap();
+        }
+        let out_sgz = base.join("out_sgz");
+        assert!(crate::archive::extract_selected_from_archive(
+            &multi_gz,
+            &out_sgz,
+            None,
+            &["wrong.txt".to_string()],
+            |_, _, _, _| {}
+        )
+        .is_err());
+        let (sf, sb) = crate::archive::extract_selected_from_archive(
+            &multi_gz,
+            &out_sgz,
+            None,
+            &["sel_multi.txt".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!((sf, sb as usize), (1, part1.len() + part2.len()));
+        let mut expected_gz = part1.to_vec();
+        expected_gz.extend_from_slice(part2);
+        assert_eq!(fs::read(out_sgz.join("sel_multi.txt")).unwrap(), expected_gz);
+        assert_no_tmp_files(&out_sgz);
+
+        // Вспомогательная кодировка LEB128 varint для конструирования валидных TOC в Chunked NSCA (flags = 2)
+        let push_varint = |out: &mut Vec<u8>, mut v: u64| {
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        };
+
+        // 4. Полная и выборочная распаковка пустого файла NSCA Chunked с плохим CRC32:
+        //    подтверждаем чтение через list_any_archive и точный текст ошибки CRC32!
+        let mut raw_toc = Vec::new();
+        push_varint(&mut raw_toc, 1); // count = 1
+        let ename = b"empty_bad.txt";
+        push_varint(&mut raw_toc, ename.len() as u64);
+        raw_toc.extend_from_slice(ename);
+        raw_toc.push(0u8); // is_dir = false
+        push_varint(&mut raw_toc, 0); // size = 0
+        push_varint(&mut raw_toc, 0); // mtime = 0
+        raw_toc.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // bad crc32 != 0
+        let (toc_comp, _) = compress_bytes_with_progress(&raw_toc, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        let mut bad_empty_arc = Vec::new();
+        bad_empty_arc.extend_from_slice(b"NSCA");
+        bad_empty_arc.push(2u8); // flags = FLAG_CHUNKED
+        let toc_off: u64 = 4 + 1 + 8 + 4;
+        bad_empty_arc.extend_from_slice(&toc_off.to_le_bytes());
+        bad_empty_arc.extend_from_slice(&0u32.to_le_bytes()); // chunk_count = 0
+        bad_empty_arc.extend_from_slice(&(toc_comp.len() as u32).to_le_bytes());
+        bad_empty_arc.extend_from_slice(&toc_comp);
+        let bad_empty_path = base.join("bad_empty.nsc");
+        fs::write(&bad_empty_path, &bad_empty_arc).unwrap();
+
+        let parsed_info = list_any_archive(&bad_empty_path, None).unwrap();
+        assert_eq!(parsed_info.format, "NSC (NSCA Stream Solid)");
+        assert_eq!(parsed_info.entries.len(), 1);
+        assert_eq!(parsed_info.entries[0].path, "empty_bad.txt");
+        assert_eq!(parsed_info.entries[0].crc32, 0xDEAD_BEEF);
+
+        let out_empty = base.join("out_empty");
+        fs::create_dir_all(&out_empty).unwrap();
+        let keep_empty = out_empty.join("empty_bad.txt");
+        fs::write(&keep_empty, b"ORIGINAL_CONTENT").unwrap();
+
+        let err_full_empty = extract_any_archive(&bad_empty_path, &out_empty, None, |_, _, _, _| {}).unwrap_err();
+        assert!(
+            err_full_empty.contains("Ошибка CRC32 для пустого файла empty_bad.txt"),
+            "unexpected error: {}",
+            err_full_empty
+        );
+        assert_eq!(fs::read(&keep_empty).unwrap(), b"ORIGINAL_CONTENT");
+        assert_no_tmp_files(&out_empty);
+
+        let err_sel_empty = crate::archive::extract_selected_from_archive(
+            &bad_empty_path,
+            &out_empty,
+            None,
+            &["empty_bad.txt".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            err_sel_empty.contains("Ошибка CRC32 для пустого файла empty_bad.txt"),
+            "unexpected error: {}",
+            err_sel_empty
+        );
+        assert_eq!(fs::read(&keep_empty).unwrap(), b"ORIGINAL_CONTENT");
+        assert_no_tmp_files(&out_empty);
+
+        let err_test_empty = crate::archive::test_any_archive(&bad_empty_path, None, |_, _, _, _| {}).unwrap_err();
+        assert!(
+            err_test_empty.contains("Ошибка CRC32 для empty_bad.txt"),
+            "unexpected test_any_archive error: {}",
+            err_test_empty
+        );
+
+        // 4b. Некорректная/предельная дата mtime = u64::MAX в оглавлении не вызывает панику при распаковке
+        let mtime_payload = b"payload with u64::MAX mtime";
+        let mtime_crc = {
+            let mut h = crc32fast::Hasher::new();
+            h.update(mtime_payload);
+            h.finalize()
+        };
+        let mut mtime_toc = Vec::new();
+        push_varint(&mut mtime_toc, 2); // пустой + непустой файлы с mtime = u64::MAX
+        push_varint(&mut mtime_toc, b"zero_max_mtime.txt".len() as u64);
+        mtime_toc.extend_from_slice(b"zero_max_mtime.txt");
+        mtime_toc.push(0u8);
+        push_varint(&mut mtime_toc, 0);
+        push_varint(&mut mtime_toc, u64::MAX);
+        mtime_toc.extend_from_slice(&0u32.to_le_bytes());
+
+        push_varint(&mut mtime_toc, b"data_max_mtime.txt".len() as u64);
+        mtime_toc.extend_from_slice(b"data_max_mtime.txt");
+        mtime_toc.push(0u8);
+        push_varint(&mut mtime_toc, mtime_payload.len() as u64);
+        push_varint(&mut mtime_toc, u64::MAX);
+        mtime_toc.extend_from_slice(&mtime_crc.to_le_bytes());
+
+        let (mtime_chunk_comp, _) = compress_bytes_with_progress(mtime_payload, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        let (mtime_toc_comp, _) = compress_bytes_with_progress(&mtime_toc, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        let mut mtime_arc = Vec::new();
+        mtime_arc.extend_from_slice(b"NSCA");
+        mtime_arc.push(2u8); // FLAG_CHUNKED
+        let mtime_toc_off = 17u64 + 4 + mtime_chunk_comp.len() as u64;
+        mtime_arc.extend_from_slice(&mtime_toc_off.to_le_bytes());
+        mtime_arc.extend_from_slice(&1u32.to_le_bytes()); // chunk_count = 1
+        mtime_arc.extend_from_slice(&(mtime_chunk_comp.len() as u32).to_le_bytes());
+        mtime_arc.extend_from_slice(&mtime_chunk_comp);
+        mtime_arc.extend_from_slice(&(mtime_toc_comp.len() as u32).to_le_bytes());
+        mtime_arc.extend_from_slice(&mtime_toc_comp);
+        let mtime_arc_path = base.join("max_mtime.nsc");
+        fs::write(&mtime_arc_path, &mtime_arc).unwrap();
+
+        let out_mtime_full = base.join("out_mtime_full");
+        let (mf_cnt, mf_bytes) = extract_any_archive(&mtime_arc_path, &out_mtime_full, None, |_, _, _, _| {}).unwrap();
+        assert_eq!((mf_cnt, mf_bytes as usize), (2, mtime_payload.len()));
+        assert_eq!(fs::read(out_mtime_full.join("zero_max_mtime.txt")).unwrap(), b"");
+        assert_eq!(fs::read(out_mtime_full.join("data_max_mtime.txt")).unwrap(), mtime_payload);
+
+        let out_mtime_sel = base.join("out_mtime_sel");
+        let (ms_cnt, ms_bytes) = crate::archive::extract_selected_from_archive(
+            &mtime_arc_path,
+            &out_mtime_sel,
+            None,
+            &["zero_max_mtime.txt".to_string(), "data_max_mtime.txt".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!((ms_cnt, ms_bytes as usize), (2, mtime_payload.len()));
+
+        // 5. Переполнение toc_offset (u64::MAX) в NSCA Chunked (flags = 2) проверяется до seek
+        let mut ovf_arc = Vec::new();
+        ovf_arc.extend_from_slice(b"NSCA");
+        ovf_arc.push(2u8); // flags = FLAG_CHUNKED
+        ovf_arc.extend_from_slice(&u64::MAX.to_le_bytes()); // toc_offset = u64::MAX
+        ovf_arc.extend_from_slice(&0u32.to_le_bytes());
+        let ovf_path = base.join("ovf_toc.nsc");
+        fs::write(&ovf_path, &ovf_arc).unwrap();
+        for err in [
+            list_any_archive(&ovf_path, None).unwrap_err(),
+            extract_any_archive(&ovf_path, &out_empty, None, |_, _, _, _| {}).unwrap_err(),
+            crate::archive::extract_selected_from_archive(&ovf_path, &out_empty, None, &["a".to_string()], |_, _, _, _| {}).unwrap_err(),
+            crate::archive::test_any_archive(&ovf_path, None, |_, _, _, _| {}).unwrap_err(),
+        ] {
+            assert!(
+                err.contains("Некорректное смещение оглавления NSCA"),
+                "unexpected toc_offset overflow error: {}",
+                err
+            );
+        }
+
+        // 6. Переполнение суммарного размера записей в TOC (два файла по u64::MAX - 5)
+        let mut ovf_sum_toc = Vec::new();
+        push_varint(&mut ovf_sum_toc, 2); // 2 entries
+        for name in [b"a.bin".as_slice(), b"b.bin".as_slice()] {
+            push_varint(&mut ovf_sum_toc, name.len() as u64);
+            ovf_sum_toc.extend_from_slice(name);
+            ovf_sum_toc.push(0u8);
+            push_varint(&mut ovf_sum_toc, u64::MAX - 5);
+            push_varint(&mut ovf_sum_toc, 0);
+            ovf_sum_toc.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let (ovf_sum_comp, _) = compress_bytes_with_progress(&ovf_sum_toc, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        let mut ovf_sum_arc = Vec::new();
+        ovf_sum_arc.extend_from_slice(b"NSCA");
+        ovf_sum_arc.push(2u8); // FLAG_CHUNKED
+        ovf_sum_arc.extend_from_slice(&17u64.to_le_bytes()); // toc_offset = 17
+        ovf_sum_arc.extend_from_slice(&0u32.to_le_bytes());
+        ovf_sum_arc.extend_from_slice(&(ovf_sum_comp.len() as u32).to_le_bytes());
+        ovf_sum_arc.extend_from_slice(&ovf_sum_comp);
+        let ovf_sum_path = base.join("ovf_sum.nsc");
+        fs::write(&ovf_sum_path, &ovf_sum_arc).unwrap();
+        for err in [
+            list_any_archive(&ovf_sum_path, None).unwrap_err(),
+            extract_any_archive(&ovf_sum_path, &out_empty, None, |_, _, _, _| {}).unwrap_err(),
+            crate::archive::extract_selected_from_archive(&ovf_sum_path, &out_empty, None, &["a.bin".to_string()], |_, _, _, _| {}).unwrap_err(),
+            crate::archive::test_any_archive(&ovf_sum_path, None, |_, _, _, _| {}).unwrap_err(),
+        ] {
+            assert!(
+                err.contains("Переполнение суммарного размера записей в архиве"),
+                "unexpected sum overflow error: {}",
+                err
+            );
+        }
+
+        // 7. Переполнение смещения при пропуске чанка в extract_selected_from_archive (chunk_solid_off + chunk_orig)
+        let mut skip_toc = Vec::new();
+        push_varint(&mut skip_toc, 2);
+        for name in [b"first.bin".as_slice(), b"second.bin".as_slice()] {
+            push_varint(&mut skip_toc, name.len() as u64);
+            skip_toc.extend_from_slice(name);
+            skip_toc.push(0u8);
+            push_varint(&mut skip_toc, 16); // каждый по 16 байт -> second.bin занимает [16..32)
+            push_varint(&mut skip_toc, 0);
+            skip_toc.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let (skip_toc_comp, _) = compress_bytes_with_progress(&skip_toc, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        // Чанк 0 (не нужен для second.bin): заголовок NS12 с chunk_orig = 10 -> chunk_solid_off становится 10
+        // Чанк 1: заголовок NS12 с chunk_orig = u64::MAX -> 10 + u64::MAX переполняется при проверке пропуска!
+        let mut fake_chunks = Vec::new();
+        fake_chunks.extend_from_slice(&13u32.to_le_bytes());
+        fake_chunks.extend_from_slice(b"NS12");
+        fake_chunks.extend_from_slice(&10u64.to_le_bytes());
+        fake_chunks.push(0); // stream flags
+        fake_chunks.extend_from_slice(&13u32.to_le_bytes());
+        fake_chunks.extend_from_slice(b"NS12");
+        fake_chunks.extend_from_slice(&u64::MAX.to_le_bytes());
+        fake_chunks.push(0);
+
+        let mut ovf_skip_arc = Vec::new();
+        ovf_skip_arc.extend_from_slice(b"NSCA");
+        ovf_skip_arc.push(2u8); // FLAG_CHUNKED
+        let skip_toc_off = 17u64 + fake_chunks.len() as u64;
+        ovf_skip_arc.extend_from_slice(&skip_toc_off.to_le_bytes());
+        ovf_skip_arc.extend_from_slice(&2u32.to_le_bytes()); // chunk_count = 2
+        ovf_skip_arc.extend_from_slice(&fake_chunks);
+        ovf_skip_arc.extend_from_slice(&(skip_toc_comp.len() as u32).to_le_bytes());
+        ovf_skip_arc.extend_from_slice(&skip_toc_comp);
+        let ovf_skip_path = base.join("ovf_skip.nsc");
+        fs::write(&ovf_skip_path, &ovf_skip_arc).unwrap();
+
+        let err_skip = crate::archive::extract_selected_from_archive(
+            &ovf_skip_path,
+            &out_empty,
+            None,
+            &["second.bin".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            err_skip.contains("Некорректный распакованный размер чанка NSCA")
+                || err_skip.contains("Некорректная исходная длина потока NS12"),
+            "unexpected skip overflow error: {}",
+            err_skip
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_round3_regression_suite() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("nscomp_audit_r3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. P1: Коллизии Unicode-имён на Windows (А.txt vs а.txt, É.txt vs é.txt)
+        #[cfg(windows)]
+        {
+            let d1 = base.join("u1");
+            let d2 = base.join("u2");
+            fs::create_dir_all(&d1).unwrap();
+            fs::create_dir_all(&d2).unwrap();
+            let f_upper = d1.join("А.txt");
+            let f_lower = d2.join("а.txt");
+            fs::write(&f_upper, b"upper cyrillic").unwrap();
+            fs::write(&f_lower, b"lower cyrillic").unwrap();
+            let err_cyr = create_nsc_archive(
+                &[f_upper, f_lower],
+                &base.join("cyr.nsc"),
+                CompressMode::Auto,
+                1_048_576,
+                None,
+                |_, _, _, _| {},
+            )
+            .unwrap_err();
+            assert!(err_cyr.contains("Конфликт имён"), "unexpected: {}", err_cyr);
+
+            let e_upper = d1.join("É.txt");
+            let e_lower = d2.join("é.txt");
+            fs::write(&e_upper, b"upper latin").unwrap();
+            fs::write(&e_lower, b"lower latin").unwrap();
+            let err_lat = create_nsc_archive(
+                &[e_upper, e_lower],
+                &base.join("lat.nsc"),
+                CompressMode::Auto,
+                1_048_576,
+                None,
+                |_, _, _, _| {},
+            )
+            .unwrap_err();
+            assert!(err_lat.contains("Конфликт имён"), "unexpected: {}", err_lat);
+        }
+
+        // 2. P2: TAR и TAR.GZ с корневой записью "." распаковываются целиком без ошибки
+        let dot_tar = base.join("dot_root.tar");
+        {
+            let f = fs::File::create(&dot_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o755);
+            dir_hdr.set_cksum();
+            b.append_data(&mut dir_hdr, ".", std::io::empty()).unwrap();
+
+            let payload = b"hello from dot-rooted tar";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            b.append_data(&mut file_hdr, "./inside.txt", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let dot_tgz = base.join("dot_root.tar.gz");
+        {
+            let tar_bytes = fs::read(&dot_tar).unwrap();
+            let f = fs::File::create(&dot_tgz).unwrap();
+            let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            gz.write_all(&tar_bytes).unwrap();
+            gz.finish().unwrap();
+        }
+        let out_tar = base.join("out_dot_tar");
+        let (tf, _) = extract_any_archive(&dot_tar, &out_tar, None, |_, _, _, _| {}).unwrap();
+        assert_eq!(tf, 1);
+        assert_eq!(fs::read(out_tar.join("inside.txt")).unwrap(), b"hello from dot-rooted tar");
+
+        let out_tgz = base.join("out_dot_tgz");
+        let (gf, _) = extract_any_archive(&dot_tgz, &out_tgz, None, |_, _, _, _| {}).unwrap();
+        assert_eq!(gf, 1);
+        assert_eq!(fs::read(out_tgz.join("inside.txt")).unwrap(), b"hello from dot-rooted tar");
+
+        // Выборочное извлечение корня "." из TAR и TAR.GZ извлекает все файлы (включая имена без префикса "./")
+        let dot_plain_tar = base.join("dot_plain.tar");
+        {
+            let f = fs::File::create(&dot_plain_tar).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o755);
+            dir_hdr.set_cksum();
+            b.append_data(&mut dir_hdr, ".", std::io::empty()).unwrap();
+
+            let payload = b"plain root item without dot-slash";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            b.append_data(&mut file_hdr, "item.txt", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let dot_plain_tgz = base.join("dot_plain.tar.gz");
+        {
+            let tar_bytes = fs::read(&dot_plain_tar).unwrap();
+            let f = fs::File::create(&dot_plain_tgz).unwrap();
+            let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            gz.write_all(&tar_bytes).unwrap();
+            gz.finish().unwrap();
+        }
+        let out_dot_sel_tar = base.join("out_dot_sel_tar");
+        let (stf, _) = crate::archive::extract_selected_from_archive(
+            &dot_plain_tar,
+            &out_dot_sel_tar,
+            None,
+            &[".".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(stf, 1);
+        assert_eq!(fs::read(out_dot_sel_tar.join("item.txt")).unwrap(), b"plain root item without dot-slash");
+
+        let out_dot_sel_tgz = base.join("out_dot_sel_tgz");
+        let (sgf, _) = crate::archive::extract_selected_from_archive(
+            &dot_plain_tgz,
+            &out_dot_sel_tgz,
+            None,
+            &[".".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(sgf, 1);
+        assert_eq!(fs::read(out_dot_sel_tgz.join("item.txt")).unwrap(), b"plain root item without dot-slash");
+
+        // 2b. P1/P2: Коллизия имён при распаковке ZIP (A.txt + a.txt) на Windows возвращает ошибку и сохраняет первый файл,
+        //            а İ.txt (U+0130) и i̇.txt (U+0069 U+0307) — разные файлы на NTFS и НЕ дают ложную коллизию!
+        #[cfg(windows)]
+        {
+            let col_zip = base.join("case_collide.zip");
+            {
+                let f = fs::File::create(&col_zip).unwrap();
+                let mut zw = zip::ZipWriter::new(f);
+                let opts = zip::write::SimpleFileOptions::default();
+                zw.start_file("A.txt", opts).unwrap();
+                zw.write_all(b"FIRST_UPPER_A").unwrap();
+                zw.start_file("a.txt", opts).unwrap();
+                zw.write_all(b"SECOND_LOWER_A").unwrap();
+                zw.finish().unwrap();
+            }
+            let out_col_full = base.join("out_col_zip_full");
+            let err_col = extract_any_archive(&col_zip, &out_col_full, None, |_, _, _, _| {}).unwrap_err();
+            assert!(
+                err_col.contains("Конфликт имён при распаковке"),
+                "unexpected zip collision error: {}",
+                err_col
+            );
+            assert!(
+                !out_col_full.join("A.txt").exists(),
+                "при транзакционном отказе из-за коллизии имён частичный A.txt не должен оставаться на диске"
+            );
+
+            let distinct_zip = base.join("ntfs_distinct_unicode.zip");
+            {
+                let f = fs::File::create(&distinct_zip).unwrap();
+                let mut zw = zip::ZipWriter::new(f);
+                let opts = zip::write::SimpleFileOptions::default();
+                for (name, body) in [
+                    ("\u{0130}.txt", b"PRECOMPOSED_I_DOT".as_slice()),
+                    ("i\u{0307}.txt", b"COMBINING_I_DOT".as_slice()),
+                    ("I.txt", b"ASCII_UPPER_I".as_slice()),
+                    ("\u{0131}.txt", b"DOTLESS_LOWER_I".as_slice()),
+                    ("\u{03C3}.txt", b"GREEK_SIGMA".as_slice()),
+                    ("\u{03C2}.txt", b"GREEK_FINAL_SIGMA".as_slice()),
+                ] {
+                    zw.start_file(name, opts).unwrap();
+                    zw.write_all(body).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            let out_distinct = base.join("out_distinct_ntfs");
+            let (df, _) = extract_any_archive(&distinct_zip, &out_distinct, None, |_, _, _, _| {}).unwrap();
+            assert_eq!(df, 6);
+            assert_eq!(fs::read(out_distinct.join("\u{0130}.txt")).unwrap(), b"PRECOMPOSED_I_DOT");
+            assert_eq!(fs::read(out_distinct.join("i\u{0307}.txt")).unwrap(), b"COMBINING_I_DOT");
+            assert_eq!(fs::read(out_distinct.join("I.txt")).unwrap(), b"ASCII_UPPER_I");
+            assert_eq!(fs::read(out_distinct.join("\u{0131}.txt")).unwrap(), b"DOTLESS_LOWER_I");
+            assert_eq!(fs::read(out_distinct.join("\u{03C3}.txt")).unwrap(), b"GREEK_SIGMA");
+            assert_eq!(fs::read(out_distinct.join("\u{03C2}.txt")).unwrap(), b"GREEK_FINAL_SIGMA");
+
+            // И упаковка этих же 6 файлов в NSCA на Windows (CompareStringOrdinal) тоже проходит без ложных коллизий!
+            let distinct_nsc = base.join("ntfs_distinct_unicode.nsc");
+            let distinct_inputs = vec![
+                out_distinct.join("\u{0130}.txt"),
+                out_distinct.join("i\u{0307}.txt"),
+                out_distinct.join("I.txt"),
+                out_distinct.join("\u{0131}.txt"),
+                out_distinct.join("\u{03C3}.txt"),
+                out_distinct.join("\u{03C2}.txt"),
+            ];
+            let ps = create_nsc_archive(
+                &distinct_inputs,
+                &distinct_nsc,
+                CompressMode::Auto,
+                1_048_576,
+                None,
+                |_, _, _, _| {},
+            )
+            .unwrap();
+            assert_eq!(ps.files_count, 6);
+            let out_distinct_nsc = base.join("out_distinct_nsc");
+            let (nf2, _) = extract_any_archive(&distinct_nsc, &out_distinct_nsc, None, |_, _, _, _| {}).unwrap();
+            assert_eq!(nf2, 6);
+            assert_eq!(fs::read(out_distinct_nsc.join("I.txt")).unwrap(), b"ASCII_UPPER_I");
+            assert_eq!(fs::read(out_distinct_nsc.join("\u{0131}.txt")).unwrap(), b"DOTLESS_LOWER_I");
+            assert_eq!(fs::read(out_distinct_nsc.join("\u{03C3}.txt")).unwrap(), b"GREEK_SIGMA");
+            assert_eq!(fs::read(out_distinct_nsc.join("\u{03C2}.txt")).unwrap(), b"GREEK_FINAL_SIGMA");
+        }
+
+        // 3. P2: Выборочная распаковка ZIP не требует пароль для чужой зашифрованной записи
+        let mixed_zip = base.join("mixed_enc.zip");
+        {
+            let f = fs::File::create(&mixed_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let enc_opts = zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, "topsecret");
+            zw.start_file("secret.txt", enc_opts).unwrap();
+            zw.write_all(b"classified data").unwrap();
+            let pub_opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("public.txt", pub_opts).unwrap();
+            zw.write_all(b"public data").unwrap();
+            zw.finish().unwrap();
+        }
+        let out_pub = base.join("out_pub_zip");
+        let (pf, _) = crate::archive::extract_selected_from_archive(
+            &mixed_zip,
+            &out_pub,
+            None,
+            &["public.txt".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(pf, 1);
+        assert_eq!(fs::read(out_pub.join("public.txt")).unwrap(), b"public data");
+
+        let err_sec = crate::archive::extract_selected_from_archive(
+            &mixed_zip,
+            &out_pub,
+            None,
+            &["secret.txt".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err_sec, "PASSWORD_REQUIRED");
+
+        // 4. P2: Однофайловый NS12 учитывает фильтр при выборочном извлечении
+        let ns12_path = base.join("single.bin.nsc");
+        let ns12_payload = b"single stream ns12 content";
+        let (ns12_comp, _) = compress_bytes_with_progress(ns12_payload, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        fs::write(&ns12_path, &ns12_comp).unwrap();
+        let out_ns12 = base.join("out_ns12");
+        assert!(crate::archive::extract_selected_from_archive(
+            &ns12_path,
+            &out_ns12,
+            None,
+            &["other.bin".to_string()],
+            |_, _, _, _| {}
+        )
+        .is_err());
+        assert!(!out_ns12.join("single.bin").exists());
+        let (nf, nb) = crate::archive::extract_selected_from_archive(
+            &ns12_path,
+            &out_ns12,
+            None,
+            &["single.bin".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!((nf, nb as usize), (1, ns12_payload.len()));
+        assert_eq!(fs::read(out_ns12.join("single.bin")).unwrap(), ns12_payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_round4_regression_suite() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("nscomp_audit_r4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. P1: Однофайловый STREAM.NSC (заглавное расширение) в ту же папку НЕ перезаписывает исходный архив!
+        let ns12_payload = b"important payload inside uppercase .NSC stream!";
+        let (ns12_comp, _) = compress_bytes_with_progress(ns12_payload, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+        let upper_nsc = base.join("STREAM.NSC");
+        fs::write(&upper_nsc, &ns12_comp).unwrap();
+        let (f1, b1) = extract_any_archive(&upper_nsc, &base, None, |_, _, _, _| {}).unwrap();
+        assert_eq!((f1, b1 as usize), (1, ns12_payload.len()));
+        assert_eq!(fs::read(&upper_nsc).unwrap(), ns12_comp, "source STREAM.NSC must remain intact!");
+        assert_eq!(fs::read(base.join("STREAM")).unwrap(), ns12_payload);
+
+        // И файл без .nsc в ту же папку извлекается в .out, не трогая исходник
+        let no_ext_nsc = base.join("RAWDATA");
+        fs::write(&no_ext_nsc, &ns12_comp).unwrap();
+        extract_any_archive(&no_ext_nsc, &base, None, |_, _, _, _| {}).unwrap();
+        assert_eq!(fs::read(&no_ext_nsc).unwrap(), ns12_comp);
+        assert_eq!(fs::read(base.join("RAWDATA.out")).unwrap(), ns12_payload);
+
+        // Unicode-имя без расширения (например, "🧩a" = 5 байт UTF-8) не вызывает панику при просмотре и извлечении
+        let emoji_nsc = base.join("🧩a");
+        fs::write(&emoji_nsc, &ns12_comp).unwrap();
+        let einfo = list_any_archive(&emoji_nsc, None).unwrap();
+        assert_eq!(einfo.entries[0].path, "🧩a.out");
+        extract_any_archive(&emoji_nsc, &base, None, |_, _, _, _| {}).unwrap();
+        assert_eq!(fs::read(base.join("🧩a.out")).unwrap(), ns12_payload);
+
+        // 2. P2: Явно переданный пустой пароль Some("") отклоняется с ошибкой
+        let src_f = base.join("secret_src.txt");
+        fs::write(&src_f, b"must be encrypted if -p was given").unwrap();
+        let err_empty_pwd = create_nsc_archive(
+            &[src_f.clone()],
+            &base.join("empty_pwd.nsc"),
+            CompressMode::Auto,
+            1_048_576,
+            Some(""),
+            |_, _, _, _| {},
+        )
+        .unwrap_err();
+        assert!(err_empty_pwd.contains("Пароль не может быть пустым"), "unexpected: {}", err_empty_pwd);
+
+        // 3. P2: Выбор нескольких путей [existing, missing] в ZIP, TAR, TAR.GZ и NSCA возвращает ошибку!
+        let multi_nsc = base.join("multi_sel.nsc");
+        create_nsc_archive(&[src_f.clone()], &multi_nsc, CompressMode::Auto, 1_048_576, None, |_, _, _, _| {}).unwrap();
+        let multi_zip = base.join("multi_sel.zip");
+        {
+            let f = fs::File::create(&multi_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("ok.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"ok").unwrap();
+            zw.finish().unwrap();
+        }
+        let multi_tar = base.join("multi_sel.tar");
+        {
+            let f = fs::File::create(&multi_tar).unwrap();
+            let mut tb = tar::Builder::new(f);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(2);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "ok.txt", &b"ok"[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        let multi_tgz = base.join("multi_sel.tar.gz");
+        {
+            let tb = fs::read(&multi_tar).unwrap();
+            let f = fs::File::create(&multi_tgz).unwrap();
+            let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            gz.write_all(&tb).unwrap();
+            gz.finish().unwrap();
+        }
+        let out_ms = base.join("out_ms");
+        let err_nsc = crate::archive::extract_selected_from_archive(
+            &multi_nsc,
+            &out_ms,
+            None,
+            &["secret_src.txt".to_string(), "missing.txt".to_string()],
+            |_, _, _, _| {},
+        )
+        .unwrap_err();
+        assert!(err_nsc.contains("missing.txt"), "unexpected: {}", err_nsc);
+        for arc in [&multi_zip, &multi_tar, &multi_tgz] {
+            let err = crate::archive::extract_selected_from_archive(
+                arc,
+                &out_ms,
+                None,
+                &["ok.txt".to_string(), "missing.txt".to_string()],
+                |_, _, _, _| {},
+            )
+            .unwrap_err();
+            assert!(err.contains("missing.txt"), "arc={} unexpected: {}", arc.display(), err);
+        }
+
+        // 4. P2: test_any_archive на TAR.GZ с испорченным CRC32 в трейлере GZIP возвращает ошибку!
+        let mut bad_tgz_bytes = fs::read(&multi_tgz).unwrap();
+        let len_tgz = bad_tgz_bytes.len();
+        bad_tgz_bytes[len_tgz - 8] ^= 0xFF; // портим CRC32 в трейлере GZIP (TAR внутри остаётся валидным!)
+        let bad_tgz = base.join("bad_crc_trailer.tar.gz");
+        fs::write(&bad_tgz, &bad_tgz_bytes).unwrap();
+        assert!(
+            crate::archive::test_any_archive(&bad_tgz, None, |_, _, _, _| {}).is_err(),
+            "corrupted GZIP trailer CRC32 in TAR.GZ must fail test_any_archive!"
+        );
+        assert!(!out_ms.exists(), "после ошибки фильтра вновь созданный out_ms должен быть удалён");
+        fs::create_dir_all(&out_ms).unwrap();
+        let target = out_ms.join("ok.txt");
+        fs::write(&target, b"previous contents").unwrap();
+        assert!(extract_any_archive(&bad_tgz, &out_ms, None, |_, _, _, _| {}).is_err());
+        assert!(crate::archive::extract_selected_from_archive(
+            &bad_tgz, &out_ms, None, &["ok.txt".into()], |_, _, _, _| {},
+        ).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"previous contents");
+        assert!(fs::read_dir(&out_ms).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with(".nscomp_tmp_")
+        }));
+
+        // 5. P2: Повреждённый NS12 с переполнением meta_len (varint = u64::MAX) не паникует!
+        for flag in [1u8, 2u8, 5u8] {
+            let mut bad_ns12 = Vec::new();
+            bad_ns12.extend_from_slice(b"NS12");
+            bad_ns12.extend_from_slice(&100u64.to_le_bytes()); // orig_len
+            bad_ns12.push(flag);
+            // LEB128 для u64::MAX (10 байт: 9x 0xFF + 0x01)
+            bad_ns12.extend_from_slice(&[0xFF; 9]);
+            bad_ns12.push(0x01);
+            bad_ns12.extend_from_slice(&[0x00; 16]);
+            assert!(
+                decompress_bytes_with_progress(&bad_ns12, |_, _, _, _| {}).is_err(),
+                "flag={} must return Err without panic",
+                flag
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extraction_preserves_source_for_full_and_selected_modes() {
+        use crate::archive::extract_selected_from_archive;
+        use std::io::Write;
+
+        let base = std::env::temp_dir().join(format!("nscomp_extract_source_{}", std::process::id()));
+        let source_dir = base.join("inputs");
+        fs::create_dir_all(&source_dir).unwrap();
+        let payload = b"ordinary archived file";
+
+        for ext in ["nsc", "zip", "7z", "tar", "tar.gz"] {
+            let name = format!("archive.{ext}");
+            let source = source_dir.join(&name);
+            let archive = base.join(&name);
+            fs::write(&source, payload).unwrap();
+            match ext {
+                "nsc" => {
+                    create_nsc_archive(&[source], &archive, CompressMode::Auto, 1_048_576, None, |_, _, _, _| {}).unwrap();
+                }
+                "zip" => {
+                    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+                    zip.start_file(&name, zip::write::SimpleFileOptions::default()).unwrap();
+                    zip.write_all(payload).unwrap();
+                    zip.finish().unwrap();
+                }
+                "7z" => sevenz_rust2::compress_to_path(&source, &archive).unwrap(),
+                _ => {
+                    let mut tar = tar::Builder::new(Vec::new());
+                    tar.append_path_with_name(&source, &name).unwrap();
+                    let mut data = tar.into_inner().unwrap();
+                    if ext == "tar.gz" {
+                        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                        gzip.write_all(&data).unwrap();
+                        data = gzip.finish().unwrap();
+                    }
+                    fs::write(&archive, data).unwrap();
+                }
+            }
+
+            let original = fs::read(&archive).unwrap();
+            let full = extract_any_archive(&archive, &base, None, |_, _, _, _| {});
+            assert!(full.unwrap_err().contains("совпадает с исходным архивом"), "{ext}");
+            assert_eq!(fs::read(&archive).unwrap(), original);
+            let selected = extract_selected_from_archive(&archive, &base, None, &[name], |_, _, _, _| {});
+            assert!(selected.unwrap_err().contains("совпадает с исходным архивом"), "{ext}");
+            assert_eq!(fs::read(&archive).unwrap(), original);
+        }
+
+        let mut text = [b'x'; 600];
+        text[257..262].copy_from_slice(b"ustar");
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&text).unwrap();
+        let archive = base.join("plain.txt.gz");
+        fs::write(&archive, gzip.finish().unwrap()).unwrap();
+        assert_eq!(list_any_archive(&archive, None).unwrap().format, "GZIP");
+        assert_eq!(extract_any_archive(&archive, &base, None, |_, _, _, _| {}).unwrap(), (1, 600));
+        assert_eq!(fs::read(base.join("plain.txt")).unwrap(), text);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_round5_regression_suite() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("nscomp_audit_r5_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. P1: write_atomic_distinct_file отклоняет совпадение входного и выходного пути (защита CLI c/d)
+        let src = base.join("same.bin");
+        fs::write(&src, b"KEEP_SOURCE_INTACT").unwrap();
+        let err_same = crate::archive::write_atomic_distinct_file(&src, &src, b"OVERWRITE").unwrap_err();
+        assert!(err_same.contains("совпадает с исходным"), "unexpected: {}", err_same);
+        assert_eq!(fs::read(&src).unwrap(), b"KEEP_SOURCE_INTACT");
+
+        // 2. P2: Ошибочный выбор [existing, missing] в ZIP и TAR НЕ изменяет уже существующий файл в папке назначения!
+        let zip_path = base.join("atomic_sel.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("ok.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"NEW_DATA_SHOULD_NOT_LAND").unwrap();
+            zw.finish().unwrap();
+        }
+        let tar_path = base.join("atomic_sel.tar");
+        {
+            let f = fs::File::create(&tar_path).unwrap();
+            let mut tb = tar::Builder::new(f);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(24);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "ok.txt", &b"NEW_DATA_SHOULD_NOT_LAND"[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        for (idx, arc) in [&zip_path, &tar_path].iter().enumerate() {
+            let out_dir = base.join(format!("out_atomic_{}", idx));
+            fs::create_dir_all(&out_dir).unwrap();
+            let existing = out_dir.join("ok.txt");
+            fs::write(&existing, b"OLD_PRECIOUS_FILE").unwrap();
+            let err = crate::archive::extract_selected_from_archive(
+                arc,
+                &out_dir,
+                None,
+                &["ok.txt".to_string(), "missing.txt".to_string()],
+                |_, _, _, _| {},
+            )
+            .unwrap_err();
+            assert!(err.contains("missing.txt"), "unexpected: {}", err);
+            assert_eq!(fs::read(&existing).unwrap(), b"OLD_PRECIOUS_FILE");
+
+            // 3. P2: Явный пустой фильтр "" отклоняется с ошибкой, а не распаковывает архив целиком
+            let err_empty = crate::archive::extract_selected_from_archive(
+                arc,
+                &out_dir,
+                None,
+                &["".to_string()],
+                |_, _, _, _| {},
+            )
+            .unwrap_err();
+            assert!(err_empty.contains("Пустой путь в фильтре"), "unexpected: {}", err_empty);
+            assert_eq!(fs::read(&existing).unwrap(), b"OLD_PRECIOUS_FILE");
+        }
+
+        // 4. P2: Огромный orig_len (usize::MAX) в заголовке NS12 Precomp/LRM возвращает Err без паники (try_reserve_exact)
+        let mut oom_ns12 = Vec::new();
+        oom_ns12.extend_from_slice(b"NS12");
+        oom_ns12.extend_from_slice(&u64::MAX.to_le_bytes()); // orig_len = u64::MAX
+        oom_ns12.push(2u8); // stream_flags = Precomp
+        // meta_len = 2, meta = [1 (count), 0 (kind=Preflate)], exp_len = 0
+        oom_ns12.extend_from_slice(&[2, 1, 0, 0]);
+        assert!(decompress_bytes_with_progress(&oom_ns12, |_, _, _, _| {}).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

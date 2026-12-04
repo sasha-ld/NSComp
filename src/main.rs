@@ -33,23 +33,29 @@ fn print_usage() {
     println!("  -m MODE                                                   Пресет скорости: fast | normal (по умолч.) | ultra");
     println!("  -b MB                                                     Размер блока 1..64 МБ (по умолч.: fast=4, normal=32, ultra=64)");
     println!("  -p PASS                                                   Пароль (шифрует имена файлов и данные)");
+    println!("  -p=PASS                                                   Пароль, совпадающий с именем флага (например, -p=-m)");
 }
 
-fn parse_preset(s: &str) -> CompressMode {
-    match s.to_ascii_lowercase().as_str() {
+fn parse_preset(s: &str) -> Option<CompressMode> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "normal" | "auto" => CompressMode::Auto,
         "fast" | "f" => CompressMode::Fast,
         "ultra" | "u" | "max" => CompressMode::Ultra,
         "lzp" => CompressMode::Lzp,
         "bwt" | "bwt_ns" => CompressMode::BwtNs,
-        _ => CompressMode::Auto,
-    }
+        _ => return None,
+    })
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 {
+    if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help" | "help") {
         print_usage();
         return;
+    }
+    if args.len() < 3 {
+        print_usage();
+        std::process::exit(1);
     }
 
     let mut block_mb_opt: Option<usize> = None;
@@ -58,14 +64,38 @@ fn main() {
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "-b" && i + 1 < args.len() {
-            block_mb_opt = Some(args[i + 1].parse::<usize>().unwrap_or(32).clamp(1, 64));
-            i += 2;
-        } else if args[i] == "-p" && i + 1 < args.len() {
-            password = Some(args[i + 1].clone());
-            i += 2;
-        } else if args[i] == "-m" && i + 1 < args.len() {
-            preset_mode = parse_preset(&args[i + 1]);
+        if let Some(value) = args[i].strip_prefix("-p=") {
+            password = Some(value.to_owned());
+            i += 1;
+        } else if matches!(args[i].as_str(), "-b" | "-p" | "-m") {
+            let value = args.get(i + 1).filter(|value| {
+                !matches!(value.as_str(), "-b" | "-p" | "-m" | "-h" | "--help")
+                    && !value.starts_with("-p=")
+            });
+            let Some(value) = value else {
+                eprintln!("Ошибка: флаг {} требует значение", args[i]);
+                std::process::exit(1);
+            };
+            match args[i].as_str() {
+                "-b" => {
+                    let Ok(block_mb @ 1..=64) = value.parse::<usize>() else {
+                        eprintln!("Ошибка: размер блока -b должен быть целым числом от 1 до 64 МБ");
+                        std::process::exit(1);
+                    };
+                    block_mb_opt = Some(block_mb);
+                }
+                "-p" => {
+                    password = Some(value.clone());
+                }
+                "-m" => {
+                    let Some(mode) = parse_preset(value) else {
+                        eprintln!("Ошибка: неизвестный режим сжатия '{}'", value);
+                        std::process::exit(1);
+                    };
+                    preset_mode = mode;
+                }
+                _ => unreachable!(),
+            }
             i += 2;
         } else {
             positional.push(&args[i]);
@@ -75,10 +105,21 @@ fn main() {
 
     if positional.len() < 2 {
         print_usage();
-        return;
+        std::process::exit(1);
     }
 
     let cmd = positional[0];
+    if password.as_deref() == Some("") {
+        eprintln!("Ошибка: пароль не может быть пустым");
+        std::process::exit(1);
+    }
+    if password.is_some() && !matches!(cmd, "a" | "l" | "x") {
+        eprintln!(
+            "Ошибка: флаг -p (шифрование/пароль) поддерживается только для контейнерных команд a, l и x (команда '{}' работает с сырым потоком NS12)",
+            cmd
+        );
+        std::process::exit(1);
+    }
     let block_mb = block_mb_opt.unwrap_or(match preset_mode {
         CompressMode::Fast | CompressMode::Lzp => 4,
         CompressMode::Ultra => 64,
@@ -90,7 +131,7 @@ fn main() {
         "a" => {
             if positional.len() < 3 {
                 print_usage();
-                return;
+                std::process::exit(1);
             }
             let out_path = Path::new(positional[1]);
             let inputs: Vec<PathBuf> = positional[2..].iter().map(PathBuf::from).collect();
@@ -160,7 +201,7 @@ fn main() {
         "x" => {
             if positional.len() < 3 {
                 print_usage();
-                return;
+                std::process::exit(1);
             }
             let arc = Path::new(positional[1]);
             let dest = Path::new(positional[2]);
@@ -191,19 +232,34 @@ fn main() {
         "c" | "cn" | "cf" => {
             if positional.len() < 3 {
                 print_usage();
-                return;
+                std::process::exit(1);
+            }
+            let in_path = Path::new(positional[1]);
+            let out_path = Path::new(positional[2]);
+            if let Err(e) = archive::ensure_distinct_paths(in_path, out_path) {
+                eprintln!("Ошибка: {}", e);
+                std::process::exit(1);
             }
             let mode = match cmd {
                 "cn" => CompressMode::BwtNs,
                 "cf" => CompressMode::Lzp,
                 _ => preset_mode,
             };
-            let data = fs::read(positional[1]).expect("Не удалось прочитать входной файл");
+            let data = match fs::read(in_path) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Ошибка чтения {}: {}", in_path.display(), e);
+                    std::process::exit(1);
+                }
+            };
             let t0 = Instant::now();
             let (comp, stats) =
                 codec::compress_bytes_with_progress(&data, mode, block_size, |_, _, _, _| {});
             let dt = t0.elapsed().as_secs_f64();
-            fs::write(positional[2], &comp).expect("Не удалось записать архив");
+            if let Err(e) = archive::write_atomic_distinct_file(in_path, out_path, &comp) {
+                eprintln!("Ошибка: {}", e);
+                std::process::exit(1);
+            }
 
             let ratio = if data.is_empty() { 0.0 } else { comp.len() as f64 / data.len() as f64 * 100.0 };
             let bpb = if data.is_empty() { 0.0 } else { comp.len() as f64 * 8.0 / data.len() as f64 };
@@ -216,14 +272,34 @@ fn main() {
         "d" => {
             if positional.len() < 3 {
                 print_usage();
-                return;
+                std::process::exit(1);
             }
-            let data = fs::read(positional[1]).expect("Не удалось прочитать архив");
+            let in_path = Path::new(positional[1]);
+            let out_path = Path::new(positional[2]);
+            if let Err(e) = archive::ensure_distinct_paths(in_path, out_path) {
+                eprintln!("Ошибка: {}", e);
+                std::process::exit(1);
+            }
+            let data = match fs::read(in_path) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Ошибка чтения {}: {}", in_path.display(), e);
+                    std::process::exit(1);
+                }
+            };
             let t0 = Instant::now();
-            let dec = codec::decompress_bytes_with_progress(&data, |_, _, _, _| {})
-                .expect("Ошибка распаковки");
+            let dec = match codec::decompress_bytes_with_progress(&data, |_, _, _, _| {}) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Ошибка распаковки: {}", e);
+                    std::process::exit(1);
+                }
+            };
             let dt = t0.elapsed().as_secs_f64();
-            fs::write(positional[2], &dec).expect("Не удалось записать выходной файл");
+            if let Err(e) = archive::write_atomic_distinct_file(in_path, out_path, &dec) {
+                eprintln!("Ошибка: {}", e);
+                std::process::exit(1);
+            }
             let speed = (dec.len() as f64 / 1_048_576.0) / dt.max(0.0001);
             println!(
                 "Распаковано: {} -> {} байт за {:.1} мс ({:.1} МБ/с)",
@@ -236,15 +312,26 @@ fn main() {
                 "tf" => CompressMode::Lzp,
                 _ => preset_mode,
             };
-            let data = fs::read(positional[1]).expect("Не удалось прочитать файл");
+            let data = match fs::read(positional[1]) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Ошибка чтения {}: {}", positional[1], e);
+                    std::process::exit(1);
+                }
+            };
             let t0 = Instant::now();
             let (comp, stats) =
                 codec::compress_bytes_with_progress(&data, mode, block_size, |_, _, _, _| {});
             let dt_c = t0.elapsed().as_secs_f64();
 
             let t1 = Instant::now();
-            let dec = codec::decompress_bytes_with_progress(&comp, |_, _, _, _| {})
-                .expect("Ошибка распаковки");
+            let dec = match codec::decompress_bytes_with_progress(&comp, |_, _, _, _| {}) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Ошибка распаковки: {}", e);
+                    std::process::exit(1);
+                }
+            };
             let dt_d = t1.elapsed().as_secs_f64();
 
             let ok = dec == data;
@@ -257,6 +344,9 @@ fn main() {
             );
             if !ok { std::process::exit(1); }
         }
-        _ => print_usage(),
+        _ => {
+            print_usage();
+            std::process::exit(1);
+        }
     }
 }

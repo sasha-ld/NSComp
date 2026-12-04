@@ -1,1015 +1,1920 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NSComp (NS12) — Интерактивный визуализатор BWT-NS (DualProb + barrier + ewma_gap + last_after)</title>
-  <style>
-    :root {
-      --bg: #0b1120;
-      --panel: #111827;
-      --panel2: #1e293b;
-      --border: #334155;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --blue: #38bdf8;
-      --green: #4ade80;
-      --amber: #fbbf24;
-      --purple: #c084fc;
-      --red: #f87171;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 20px 16px 60px;
-      background: var(--bg);
-      color: var(--text);
-      font-family: "Segoe UI", system-ui, sans-serif;
-    }
-    .wrap { max-width: min(1480px, 96vw); margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
-    header {
-      background: linear-gradient(135deg, #0f172a, #1e1b4b);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 18px 22px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 10px;
-    }
-    header h1 { margin: 0; font-size: 21px; color: #fff; }
-    header p { margin: 4px 0 0; font-size: 13px; color: #cbd5e1; }
-    .badge {
-      padding: 5px 12px;
-      border-radius: 999px;
-      background: #1e3a8a;
-      color: #93c5fd;
-      font-size: 12px;
-      font-weight: 700;
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
-    }
-    .card-title {
-      font-size: 12.5px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.6px;
-      color: var(--blue);
-      margin-bottom: 10px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 4px 12px;
-    }
-    .controls-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-    }
-    input[type="text"] {
-      flex: 1 1 280px;
-      padding: 8px 11px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--panel2);
-      color: #fff;
-      font-family: "Consolas", monospace;
-      font-size: 13.5px;
-      outline: none;
-    }
-    input[type="text"]:focus { border-color: var(--blue); }
-    select, button {
-      padding: 7px 12px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--panel2);
-      color: var(--text);
-      font-size: 12.5px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button:hover:not(:disabled) { background: #293548; }
-    button:disabled { opacity: 0.4; cursor: not-allowed; }
-    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
-    button.primary:hover:not(:disabled) { background: #1d4ed8; }
-    button.green { background: #16a34a; border-color: #16a34a; color: #fff; }
-    label.chk {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12.5px;
-      color: #cbd5e1;
-      cursor: pointer;
-    }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NSComp v0.30.0 — Интерактивный визуализатор движка</title>
+<style>
+  :root {
+    --bg: #0b0f1a;
+    --panel: #131929;
+    --panel-2: #192238;
+    --panel-3: #0f1524;
+    --border: #25314d;
+    --border-hi: #3a4d78;
+    --text: #e6ecf8;
+    --muted: #8b9bb8;
+    --accent: #6366f1;
+    --accent-2: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --purple: #a855f7;
+    --teal: #14b8a6;
+    --mono: ui-monospace, 'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+    --sans: system-ui, -apple-system, 'Segoe UI', Roboto, Inter, sans-serif;
+  }
 
-    /* Блок BWT + RLE */
-    .stage-strip {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      font-family: "Consolas", monospace;
-      font-size: 12.5px;
-    }
-    .stage-pill {
-      background: #0f172a;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 7px 10px;
-      flex: 1 1 240px;
-    }
-    .stage-pill .lbl { color: var(--muted); font-size: 11px; font-family: "Segoe UI", sans-serif; margin-bottom: 3px; }
-    .stage-pill .val { color: #f8fafc; overflow-wrap: anywhere; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.45; }
+  body { min-height: 100vh; }
 
-    /* Объяснение текущего шага */
-    .explain {
-      background: #0f172a;
-      border-left: 4px solid var(--amber);
-      border-radius: 8px;
-      padding: 10px 14px;
-      font-size: 13.5px;
-      color: #fef3c7;
-      line-height: 1.5;
-    }
-    .explain strong { color: var(--amber); }
+  .wrap { max-width: 1420px; margin: 0 auto; padding: 18px 20px 44px; }
 
-    /* Поле fixed[0..m] */
-    .cells {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 5px;
-    }
-    .cell {
-      width: 44px;
-      padding: 4px 2px;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: #0f172a;
-      text-align: center;
-      font-family: "Consolas", monospace;
-      transition: transform 0.12s, border-color 0.12s;
-    }
-    .cell .idx { font-size: 10px; color: var(--muted); }
-    .cell .ch { font-size: 15px; font-weight: 700; color: #e2e8f0; height: 20px; line-height: 20px; }
-    .cell .ex { font-size: 10px; color: #60a5fa; height: 13px; }
-    .cell.cur { border-color: var(--amber); background: #451a03; transform: scale(1.08); box-shadow: 0 0 0 2px rgba(251,191,36,0.35); }
-    .cell.prefilled { border-color: #2563eb; background: #172554; }
-    .cell.done { border-color: #15803d; background: #052e16; }
-    .cell.target { border-color: var(--purple); background: #3b0764; box-shadow: 0 0 0 2px rgba(192,132,252,0.4); }
+  /* Header */
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 14px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
+  }
+  .brand { display: flex; flex-direction: column; gap: 4px; }
+  .brand-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 1.42rem; font-weight: 700; letter-spacing: -0.02em; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+    font-size: 0.74rem; font-weight: 600; background: rgba(99,102,241,0.16); color: #a5b4fc;
+    border: 1px solid rgba(99,102,241,0.35);
+  }
+  .badge-teal {
+    background: rgba(20,184,166,0.14); color: #5eead4; border-color: rgba(20,184,166,0.35);
+  }
+  .subtitle { color: var(--muted); font-size: 0.88rem; }
 
-    /* Две колонки: numbers и symbols */
-    .grid2 {
-      display: grid;
-      grid-template-columns: minmax(360px, 420px) 1fr;
-      gap: 14px;
-    }
-    @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  /* Tabs */
+  .tabs {
+    display: inline-flex; gap: 6px; padding: 5px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px;
+  }
+  .tab-btn {
+    border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 0.88rem;
+    font-weight: 600; padding: 8px 15px; border-radius: 8px; cursor: pointer;
+    transition: background .15s, color .15s;
+    display: inline-flex; align-items: center; gap: 7px;
+  }
+  .tab-btn:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+  .tab-btn.active {
+    background: linear-gradient(135deg, rgba(99,102,241,0.28), rgba(56,189,248,0.2));
+    color: #fff; box-shadow: inset 0 0 0 1px rgba(99,102,241,0.5);
+  }
+  .tab-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
-    .num-list { display: flex; flex-wrap: wrap; gap: 6px; }
-    .num-item {
-      padding: 6px 10px;
-      border-radius: 8px;
-      border: 1px solid #1d4ed8;
-      background: #172554;
-      font-family: "Consolas", monospace;
-      font-size: 12.5px;
-      text-align: center;
-    }
-    .num-item small { display: block; font-size: 10px; color: #93c5fd; }
-    .num-item.skipped {
-      border-color: #475569;
-      background: #0f172a;
-      color: #64748b;
-      text-decoration: line-through;
-    }
-    .num-item.hit {
-      border-color: var(--green);
-      background: #14532d;
-      color: #fff;
-      font-weight: 700;
-    }
+  /* Cards & Panels */
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 15px 16px; margin-bottom: 14px;
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 0.88rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    color: #c7d2fe; margin: 0 0 11px;
+  }
+  .card-title small {
+    text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--muted); font-size: 0.78rem;
+  }
 
-    .sym-grid { display: flex; flex-wrap: wrap; gap: 7px; }
-    .sym-card {
-      padding: 6px 9px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: #0f172a;
-      font-family: "Consolas", monospace;
-      font-size: 12px;
-      min-width: 118px;
-    }
-    .sym-card.blocked {
-      opacity: 0.45;
-      border-style: dashed;
-      border-color: #7f1d1d;
-      background: #1c1012;
-    }
-    .sym-card.eligible {
-      border-color: #0284c7;
-      background: #0c233a;
-    }
-    .sym-card.chosen {
-      border-color: var(--green);
-      background: #14532d;
-      box-shadow: 0 0 0 2px rgba(74,222,128,0.35);
-    }
-    .sym-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
-    .sym-char { font-size: 14px; font-weight: 800; color: #fff; }
-    .sym-rank {
-      font-size: 10.5px;
-      padding: 1px 5px;
-      border-radius: 4px;
-      background: #1e3a8a;
-      color: #bfdbfe;
-      font-weight: 700;
-    }
-    .sym-card.blocked .sym-rank { background: #7f1d1d; color: #fecaca; }
-    .sym-card.chosen .sym-rank { background: #16a34a; color: #fff; }
-    .sym-meta { font-size: 10.5px; color: #94a3b8; line-height: 1.35; }
+  /* Shared Input + Scoreboard */
+  .input-grid { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: start; }
+  textarea.src-input {
+    width: 100%; min-height: 64px; max-height: 150px; resize: vertical;
+    background: var(--panel-3); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px; font-family: var(--mono); font-size: 0.9rem;
+    outline: none; transition: border-color .15s;
+  }
+  textarea.src-input:focus { border-color: var(--accent); }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+  .preset-btn {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    border-radius: 8px; padding: 5px 10px; font-size: 0.79rem; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .preset-btn:hover { border-color: var(--accent-2); background: rgba(56,189,248,0.12); }
 
-    /* Потоки токенов */
-    .tokens { display: flex; flex-wrap: wrap; gap: 4px; font-family: "Consolas", monospace; font-size: 11.5px; }
-    .tok { padding: 2px 6px; border-radius: 5px; font-weight: 600; }
-    .tok-run { background: #14532d; color: #86efac; }
-    .tok-num { background: #1e3a8a; color: #93c5fd; }
-    .tok-sym { background: #78350f; color: #fde68a; }
-    .tok-end { background: #4c1d95; color: #e9d5ff; }
-    .tok-rank { background: #0f766e; color: #99f6e4; }
-    .tok-zero { background: #064e3b; color: #6ee7b7; border: 1px dashed #34d399; }
+  /* Auto-mode scoreboard */
+  .scoreboard {
+    display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 10px; margin-top: 12px;
+  }
+  .score-box {
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 11px;
+    padding: 10px 12px; position: relative; transition: border-color .15s, transform .15s;
+  }
+  .score-box.winner {
+    border-color: var(--green); background: linear-gradient(180deg, rgba(34,197,94,0.12), var(--panel-3));
+  }
+  .score-label { font-size: 0.74rem; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .score-val { font-family: var(--mono); font-size: 1.15rem; font-weight: 700; margin-top: 3px; }
+  .score-sub { font-size: 0.73rem; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+  .win-pill {
+    font-size: 0.65rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    background: rgba(34,197,94,0.2); color: #86efac; border: 1px solid rgba(34,197,94,0.45);
+    padding: 1px 6px; border-radius: 999px;
+  }
+  .adv-banner {
+    margin-top: 10px; padding: 10px 14px; border-radius: 11px;
+    background: linear-gradient(90deg, rgba(34,197,94,0.14), rgba(56,189,248,0.10));
+    border: 1px solid rgba(34,197,94,0.4);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 0.85rem;
+  }
+  .adv-banner strong { color: #86efac; }
+  .adv-pills { display: flex; flex-wrap: wrap; gap: 7px; font-family: var(--mono); font-size: 0.78rem; }
+  .adv-pill {
+    padding: 3px 8px; border-radius: 7px; background: rgba(15,21,36,0.8);
+    border: 1px solid rgba(34,197,94,0.35); color: #bbf7d0;
+  }
+  .adv-pill.neutral { border-color: var(--border); color: var(--muted); }
 
-    .stats-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      font-size: 13px;
-      color: #cbd5e1;
-    }
-    .stat-box {
-      background: #0f172a;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 7px 12px;
-    }
-    .stat-box b { color: var(--blue); font-family: "Consolas", monospace; }
-    .size-banner {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: 10px;
-    }
-    .size-card {
-      background: #0f172a;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 14px;
-    }
-    .size-card.accent {
-      border-color: #16a34a;
-      background: linear-gradient(135deg, #052e16, #0f172a);
-    }
-    .size-card .s-lbl {
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      color: var(--muted);
-      margin-bottom: 4px;
-    }
-    .size-card .s-val {
-      font-family: "Consolas", monospace;
-      font-size: 20px;
-      font-weight: 800;
-      color: #fff;
-    }
-    .size-card.accent .s-val { color: var(--green); }
-    .size-card .s-sub {
-      font-size: 11.5px;
-      color: #94a3b8;
-      margin-top: 2px;
-      font-family: "Consolas", monospace;
-    }
-  </style>
+  /* Tab panes */
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  /* Pipeline Tab */
+  .profile-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr)); gap: 8px; margin-bottom: 16px;
+  }
+  .profile-btn {
+    text-align: left; background: var(--panel-2); border: 1px solid var(--border); border-radius: 11px;
+    padding: 10px 11px; color: var(--text); cursor: pointer; transition: all .15s;
+  }
+  .profile-btn:hover { border-color: var(--border-hi); transform: translateY(-1px); }
+  .profile-btn.active {
+    border-color: var(--accent-2);
+    background: linear-gradient(135deg, rgba(56,189,248,0.16), rgba(99,102,241,0.14));
+    box-shadow: 0 0 0 1px rgba(56,189,248,0.35);
+  }
+  .profile-name { font-weight: 700; font-size: 0.86rem; }
+  .profile-ext { font-family: var(--mono); font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
+
+  .pipe-flow {
+    display: grid; grid-template-columns: repeat(6, minmax(150px, 1fr)); gap: 10px; align-items: stretch;
+  }
+  .pipe-stage {
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px; display: flex; flex-direction: column; gap: 6px; position: relative;
+    transition: border-color .2s, background .2s, opacity .2s;
+  }
+  .pipe-stage.active-stage {
+    border-color: var(--accent-2); background: linear-gradient(180deg, rgba(56,189,248,0.11), var(--panel-3));
+  }
+  .pipe-stage.bypass-stage { opacity: 0.48; border-style: dashed; }
+  .pipe-num {
+    font-family: var(--mono); font-size: 0.7rem; color: var(--accent-2); font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.05em;
+  }
+  .pipe-title { font-weight: 700; font-size: 0.92rem; }
+  .pipe-chip {
+    display: inline-block; align-self: flex-start; font-family: var(--mono); font-size: 0.72rem;
+    padding: 2px 7px; border-radius: 6px; background: rgba(99,102,241,0.18); color: #c7d2fe;
+    border: 1px solid rgba(99,102,241,0.35);
+  }
+  .pipe-chip.green { background: rgba(34,197,94,0.16); color: #86efac; border-color: rgba(34,197,94,0.4); }
+  .pipe-chip.amber { background: rgba(245,158,11,0.16); color: #fcd34d; border-color: rgba(245,158,11,0.4); }
+  .pipe-chip.purple { background: rgba(168,85,247,0.16); color: #d8b4fe; border-color: rgba(168,85,247,0.4); }
+  .pipe-desc { font-size: 0.8rem; color: var(--muted); }
+
+  .pipe-detail-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; margin-top: 14px; }
+  .kv-list { display: grid; gap: 8px; }
+  .kv-row {
+    display: flex; justify-content: space-between; gap: 12px; padding: 8px 10px;
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 9px; font-size: 0.84rem;
+  }
+  .kv-row span:first-child { color: var(--muted); }
+  .kv-row span:last-child { font-family: var(--mono); font-weight: 600; text-align: right; }
+
+  .precomp-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .ptag {
+    font-family: var(--mono); font-size: 0.74rem; padding: 4px 8px; border-radius: 7px;
+    background: var(--panel-3); border: 1px solid var(--border); color: var(--muted);
+  }
+  .ptag.on {
+    border-color: var(--teal); color: #5eead4; background: rgba(20,184,166,0.14); font-weight: 600;
+  }
+
+  /* Controls toolbar */
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 12px;
+  }
+  .btn-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    border-radius: 9px; padding: 7px 12px; font: inherit; font-size: 0.84rem; font-weight: 600;
+    cursor: pointer; transition: all .15s;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--accent-2); background: rgba(56,189,248,0.14); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, #4f46e5, #0284c7); border-color: rgba(129,140,248,0.6); color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .ctrl-pill {
+    display: inline-flex; align-items: center; gap: 7px; background: var(--panel-3);
+    border: 1px solid var(--border); border-radius: 9px; padding: 5px 10px; font-size: 0.82rem; color: var(--muted);
+  }
+  .ctrl-pill select, .ctrl-pill input[type="range"] {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 2px 6px; font-family: var(--mono); font-size: 0.8rem;
+  }
+  .step-counter { font-family: var(--mono); font-size: 0.84rem; color: #a5b4fc; font-weight: 700; }
+
+  /* Tape & Cells */
+  .tape {
+    display: flex; flex-wrap: wrap; gap: 4px; font-family: var(--mono); font-size: 0.84rem;
+    max-height: 155px; overflow-y: auto; padding: 6px; background: var(--panel-3);
+    border: 1px solid var(--border); border-radius: 10px;
+  }
+  .cell {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 26px;
+    padding: 0 5px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--border);
+    color: var(--text); position: relative; font-size: 0.82rem;
+  }
+  .cell.done { opacity: 0.55; }
+  .cell.cur { background: rgba(99,102,241,0.32); border-color: #818cf8; color: #fff; font-weight: 700; }
+  .cell.match-dst { background: rgba(34,197,94,0.25); border-color: var(--green); color: #bbf7d0; font-weight: 700; }
+  .cell.match-src { background: rgba(245,158,11,0.24); border-color: var(--amber); color: #fde68a; font-weight: 700; }
+  .cell.rep-dst { background: rgba(168,85,247,0.28); border-color: var(--purple); color: #f3e8ff; font-weight: 700; }
+  .cell.lit-dst { background: rgba(56,189,248,0.25); border-color: var(--accent-2); color: #e0f2fe; font-weight: 700; }
+
+  /* BWT-NS v3 grids */
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .three-col { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+
+  .fixed-strip {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px;
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 10px;
+    font-family: var(--mono);
+  }
+  .fslot {
+    display: flex; flex-direction: column; align-items: center; min-width: 36px; padding: 5px 6px;
+    border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .fslot.hi { border-color: var(--green); background: rgba(34,197,94,0.18); }
+  .fslot.prev { border-color: var(--amber); background: rgba(245,158,11,0.14); }
+  .fslot-idx { font-size: 0.65rem; color: var(--muted); }
+  .fslot-ch { font-size: 0.9rem; font-weight: 700; }
+  .barrier-line {
+    width: 3px; height: 42px; background: var(--rose); border-radius: 3px;
+    box-shadow: 0 0 8px rgba(244,63,94,0.7); margin: 0 2px; position: relative;
+  }
+
+  .token-stream {
+    display: flex; flex-wrap: wrap; gap: 5px; max-height: 150px; overflow-y: auto;
+    padding: 8px; background: var(--panel-3); border: 1px solid var(--border); border-radius: 10px;
+    font-family: var(--mono); font-size: 0.77rem;
+  }
+  .tok {
+    padding: 3px 7px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-2);
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .tok.op-new { border-color: rgba(56,189,248,0.5); color: #7dd3fc; background: rgba(56,189,248,0.12); }
+  .tok.op-num { border-color: rgba(34,197,94,0.5); color: #86efac; background: rgba(34,197,94,0.12); }
+  .tok.op-run { border-color: rgba(245,158,11,0.5); color: #fcd34d; background: rgba(245,158,11,0.12); }
+  .tok.sym-bar { border-color: rgba(244,63,94,0.55); color: #fda4af; background: rgba(244,63,94,0.12); }
+  .tok.sym-raw { border-color: rgba(168,85,247,0.5); color: #d8b4fe; background: rgba(168,85,247,0.12); }
+  .tok.lz-lit { border-color: rgba(56,189,248,0.5); color: #7dd3fc; background: rgba(56,189,248,0.12); }
+  .tok.lz-match { border-color: rgba(34,197,94,0.5); color: #86efac; background: rgba(34,197,94,0.12); }
+  .tok.lz-rep { border-color: rgba(168,85,247,0.55); color: #e9d5ff; background: rgba(168,85,247,0.16); }
+  .tok.lz-srep { border-color: rgba(20,184,166,0.55); color: #5eead4; background: rgba(20,184,166,0.14); }
+  .tok.cur-tok { box-shadow: 0 0 0 2px #fff; font-weight: 700; }
+
+  .log-box {
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 13px; font-size: 0.87rem; min-height: 62px;
+  }
+  .log-box code {
+    font-family: var(--mono); background: rgba(99,102,241,0.16); padding: 1px 5px; border-radius: 4px;
+    color: #c7d2fe;
+  }
+
+  /* Rep0..3 cards */
+  .rep-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .rep-card {
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 11px; font-family: var(--mono);
+  }
+  .rep-card.active-rep { border-color: var(--purple); background: rgba(168,85,247,0.16); }
+  .rep-card-lbl { font-size: 0.72rem; color: var(--muted); }
+  .rep-card-val { font-size: 1.08rem; font-weight: 700; margin-top: 2px; }
+
+  /* Comparison table */
+  table.cmp-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+  table.cmp-table th, table.cmp-table td {
+    text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border);
+  }
+  table.cmp-table th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; }
+  table.cmp-table td:last-child, table.cmp-table th:last-child { text-align: right; font-family: var(--mono); }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.76rem; color: var(--muted); margin-top: 8px; }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .leg-sw { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+
+  @media (max-width: 1100px) {
+    .pipe-flow { grid-template-columns: repeat(3, 1fr); }
+    .scoreboard { grid-template-columns: repeat(2, 1fr); }
+    .two-col, .pipe-detail-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 700px) {
+    .pipe-flow { grid-template-columns: 1fr; }
+    .three-col, .rep-grid { grid-template-columns: repeat(2, 1fr); }
+    .input-grid { grid-template-columns: 1fr; }
+  }
+</style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <div>
-      <h1>NSComp (NS12) — Визуализатор алгоритма <code>BWT-NS</code></h1>
-      <p>Наглядный пошаговый разбор: <b>BWT</b> → <b>RLE</b> → <b>numbers (пропуск pos+1)</b> + <b>symbols (barrier + ewma_gap + last_after)</b> → <b>DualProb Range Coder</b></p>
+    <div class="brand">
+      <div class="brand-row">
+        <h1>NSComp v0.30.0 — Визуализатор движка</h1>
+        <span class="badge">NS12 / NSCA Stream</span>
+        <span class="badge badge-teal">Multi-Engine · DualProb RC · GPL-3.0</span>
+      </div>
+      <div class="subtitle">Интерактивный разбор конвейера v0.30.0, пошаговый BWT-NS v3 (Numbers + Symbols) и DP-парсер LZ-DualProb (GetOptimum + rep0..3)</div>
     </div>
-    <div class="badge">A. Ksenofontov · NS12</div>
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="pipeline" role="tab">
+        <span class="tab-dot" style="background:var(--accent-2)"></span>Конвейер v0.30.0
+      </button>
+      <button class="tab-btn" data-tab="bwt" role="tab">
+        <span class="tab-dot" style="background:var(--green)"></span>BWT-NS v3
+      </button>
+      <button class="tab-btn" data-tab="lz" role="tab">
+        <span class="tab-dot" style="background:var(--purple)"></span>LZ-DualProb (GetOptimum)
+      </button>
+    </nav>
   </header>
 
-  <div class="card">
-    <div class="controls-row">
-      <input type="text" id="inputStr" value="abracadabra abracadabra" placeholder="Введите текст для визуализации..." />
-      <select id="presetSelect">
-        <option value="">Примеры...</option>
-        <option value="banana">banana</option>
-        <option value="abracadabra abracadabra">abracadabra ×2</option>
-        <option value="abababababababab">Чередование: abababab...</option>
-        <option value='{"id":1,"ok":true},{"id":2,"ok":true}'>JSON-фрагмент</option>
-        <option value="the cat sat on the mat and the rat">Текст: the cat sat...</option>
-        <option value='{"user":"alex","role":"admin","active":true},{"user":"ivan","role":"admin","active":true},{"user":"olga","role":"admin","active":true}'>Длинный JSON (140 Б)</option>
-      </select>
-      <select id="numCapSelect" title="Размер ближнего окна numbers">
-        <option value="0">NUM_CAP = 0 (1 слот · XML/LZP)</option>
-        <option value="2" selected>NUM_CAP = 2 (3 слота · текст/JSON)</option>
-        <option value="3">NUM_CAP = 3 (4 слота · шаффл)</option>
-        <option value="5">NUM_CAP = 5 (6 слотов · v2/код)</option>
-      </select>
-      <label class="chk"><input type="checkbox" id="chkBwt" checked /> Применить BWT</label>
-      <button class="primary" id="btnBuild">Запустить</button>
-    </div>
-    <div class="controls-row" style="margin-top: 10px;">
-      <button id="btnStart">⏮ Начало</button>
-      <button id="btnPrev">◀ Шаг назад</button>
-      <button class="green" id="btnPlay">▶ Старт</button>
-      <button id="btnNext">Шаг вперёд ▶</button>
-      <button id="btnEnd">Конец ⏭</button>
-      <label class="chk" style="margin-left:8px;">Скорость:
-        <input type="range" id="speedRange" min="150" max="1500" value="700" style="width:100px;" />
-      </label>
-      <span id="stepCounter" style="margin-left:auto; font-family:Consolas,monospace; color:#38bdf8; font-weight:700;">Шаг 0 / 0</span>
-    </div>
-  </div>
-
-  <!-- Сводка размеров: Исходный -> Конечный -->
-  <div class="size-banner" id="sizeBanner"></div>
-
-  <!-- BWT + RLE -->
-  <div class="card">
-    <div class="card-title"><span>1. Преобразование BWT и схлопывание серий (RLE)</span><span id="bwtMeta" style="color:#94a3b8;font-size:11.5px;"></span></div>
-    <div class="stage-strip">
-      <div class="stage-pill"><div class="lbl">Исходная строка</div><div class="val" id="origView"></div></div>
-      <div class="stage-pill"><div class="lbl">После BWT (одинаковые буквы склеились)</div><div class="val" id="bwtView"></div></div>
-      <div class="stage-pill"><div class="lbl">RLE: run_chars (соседи никогда не равны!)</div><div class="val" id="rleView"></div></div>
-    </div>
-  </div>
-
-  <!-- Объяснение текущего шага -->
-  <div class="explain" id="explainBox">Нажмите «Шаг вперёд» или «Старт», чтобы увидеть работу алгоритма.</div>
-
-  <!-- Поле fixed -->
-  <div class="card">
+  <!-- Shared Input & Auto-Mode Scoreboard (shown on BWT and LZ tabs, optional quick access) -->
+  <section class="card" id="sharedInputCard">
     <div class="card-title">
-      <span>2. Поле ячеек <code>fixed[0..m]</code> (сверху номер, в центре буква, снизу <code>+extra</code>)</span>
-      <span style="font-size:11px; color:#94a3b8;">🟡 текущий pos · 🔵 предсказан заранее · 🟣 цель NUM(k) · 🟢 пройден</span>
+      <span>Входная строка для живой симуляции (BWT-NS v3 vs LZ-DualProb)</span>
+      <small id="inputStats">0 символов</small>
     </div>
-    <div class="cells" id="cellsArea"></div>
-  </div>
+    <div class="input-grid">
+      <div>
+        <textarea id="srcInput" class="src-input" spellcheck="false">bananabanana_cabana_bananabanana_cabana_bananabanana_cabana_bananabanana_cabana_bananabanana</textarea>
+        <div class="presets">
+          <button class="preset-btn" data-preset="banana">Бананы (BWT-NS)</button>
+          <button class="preset-btn" data-preset="abab">Чередование abab (барьер)</button>
+          <button class="preset-btn" data-preset="rust">Код Rust (LZ-DualProb)</button>
+          <button class="preset-btn" data-preset="json">JSON API (повторы ключей)</button>
+          <button class="preset-btn" data-preset="log">Логи сервера (LRM + rep)</button>
+          <button class="preset-btn" data-preset="ru">Русский текст (UTF-8)</button>
+          <button class="preset-btn" data-preset="emoji">Unicode / Эмодзи 🧩🧩</button>
+        </div>
+      </div>
+    </div>
 
-  <!-- numbers и symbols -->
-  <div class="grid2">
-    <div class="card">
-      <div class="card-title"><span style="white-space:nowrap;">3. Окно <code>numbers</code> (<span id="numCapLabel">NUM_CAP = 2</span>)</span><span style="font-size:11px;color:#94a3b8;white-space:nowrap;"><code>pos+1</code> пропущен!</span></div>
-      <div class="num-list" id="numbersArea"></div>
+    <div class="scoreboard" id="scoreboard">
+      <div class="score-box" id="sbBwt">
+        <div class="score-label"><span>BWT-NS v3 (DualProb)</span><span class="win-pill" id="winBwt" style="display:none">AUTO</span></div>
+        <div class="score-val" id="sbBwtVal">—</div>
+        <div class="score-sub" id="sbBwtSub">—</div>
+      </div>
+      <div class="score-box" id="sbLzOpt">
+        <div class="score-label"><span>LZ-DualProb (GetOptimum)</span><span class="win-pill" id="winLzOpt" style="display:none">AUTO</span></div>
+        <div class="score-val" id="sbLzOptVal">—</div>
+        <div class="score-sub" id="sbLzOptSub">—</div>
+      </div>
+      <div class="score-box" id="sbLzGreedy">
+        <div class="score-label"><span>LZ-DualProb (Greedy)</span></div>
+        <div class="score-val" id="sbLzGreedyVal">—</div>
+        <div class="score-sub" id="sbLzGreedySub">—</div>
+      </div>
+      <div class="score-box" id="sbMtf">
+        <div class="score-label"><span>BWT+MTF (без RLE0, DualProb)</span></div>
+        <div class="score-val" id="sbMtfVal">—</div>
+        <div class="score-sub" id="sbMtfSub">—</div>
+      </div>
+      <div class="score-box" id="sbShannon">
+        <div class="score-label"><span>Шеннон Order-0 (без контекста)</span></div>
+        <div class="score-val" id="sbShannonVal">—</div>
+        <div class="score-sub" id="sbShannonSub">—</div>
+      </div>
     </div>
+    <div class="adv-banner" id="advBanner">
+      <span id="advText">Выберите пресет или введите текст, чтобы увидеть преимущество NSComp v0.30.0.</span>
+      <div class="adv-pills" id="advPills"></div>
+    </div>
+    <div style="margin-top:8px; font-size:0.75rem; color:var(--muted);">
+      Примечание: учебная посимвольная модель на том же DualProb RC в браузере (с реальным весом UTF-8 байтов, но без заголовка контейнера NSCA и без Precomp-фильтров). База BWT+MTF показана в учебном варианте без RLE0 (в bzip2 поверх MTF добавляется RLE0). Точные размеры файлов <code>.nsc</code> замеряются через CLI <code>nscomp</code>.
+    </div>
+  </section>
+
+  <!-- ==================== TAB 1: PIPELINE v0.30.0 ==================== -->
+  <section class="tab-pane active" id="tab-pipeline">
     <div class="card">
       <div class="card-title">
-        <span>4. Очередь <code>symbols</code> (отсечение <code>barrier</code> + рейтинг <code>Bar + ewma_gap</code>)</span>
+        <span>Выберите тип входных данных — посмотрите маршрут в NSComp v0.30.0</span>
+        <small>Content-Aware Routing · 100% lossless roundtrip</small>
       </div>
-      <div class="sym-grid" id="symbolsArea"></div>
-    </div>
-  </div>
+      <div class="profile-grid" id="profileGrid"></div>
 
-  <!-- Потоки токенов и статистика -->
-  <div class="card">
-    <div class="card-title"><span>5. Выходные потоки токенов и сравнение с классическим MTF</span></div>
-    <div style="margin-bottom:8px;">
-      <div style="font-size:11.5px;color:#94a3b8;margin-bottom:4px;"><code>op_tokens</code> (RUNA, RUNB, SYM, END, NUM0..5):</div>
-      <div class="tokens" id="opTokensArea"></div>
+      <div class="pipe-flow" id="pipeFlow"></div>
+
+      <div class="pipe-detail-grid">
+        <div class="card" style="margin:0; background:var(--panel-2);">
+          <div class="card-title">
+            <span id="profDetailTitle">Разбор маршрута</span>
+            <small id="profDetailBadge">—</small>
+          </div>
+          <p id="profDetailText" style="margin:0 0 12px; font-size:0.88rem; color:var(--text);"></p>
+          <div style="font-size:0.78rem; color:var(--muted); margin-bottom:4px;">Активные препроцессоры (Precomp-слой):</div>
+          <div class="precomp-tags" id="precompTags"></div>
+        </div>
+
+        <div class="card" style="margin:0; background:var(--panel-2);">
+          <div class="card-title">
+            <span>Параметры выбранного профиля</span>
+            <small>Архитектура NS12 / NSCA</small>
+          </div>
+          <div class="kv-list" id="profKv"></div>
+        </div>
+      </div>
     </div>
-    <div style="margin-bottom:10px;">
-      <div style="font-size:11.5px;color:#94a3b8;margin-bottom:4px;"><code>sym_tokens</code> (ранги из eligible; при 1 кандидате — 0 бит!):</div>
-      <div class="tokens" id="symTokensArea"></div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Сравнение основных движков внутри NSComp v0.30.0</span>
+        <small>Автовыбор по реальному весу блока (или явный режим CLI)</small>
+      </div>
+      <table class="cmp-table">
+        <thead>
+          <tr>
+            <th>Движок / Слой</th>
+            <th>Как работает</th>
+            <th>Где выигрывает</th>
+            <th>Модель энтропии</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Precomp-фильтры</strong></td>
+            <td>Биективно раскрывают внутренние форматы (Deflate, PNG 2D, JPEG DCT, WAV LPC, MP3, GGUF Q4_K/Q6_K, BCJ-Planar)</td>
+            <td>DOCX, XLSX, PDF, PNG, JPEG, WAV, MP3, GGUF, EXE/DLL</td>
+            <td>Подготовка потока</td>
+          </tr>
+          <tr>
+            <td><strong>LRM 8M</strong></td>
+            <td>Long-Range Matcher: находит длинные повторы на дистанции до 8 МБ до разбиения на чанки</td>
+            <td>Бэкапы, логи, TAR-потоки, коллекции похожих файлов</td>
+            <td>Вынос дальних матчей</td>
+          </tr>
+          <tr>
+            <td><strong>BWT-NS v3</strong></td>
+            <td>SA-IS BWT → RLE(RUNA/RUNB) → две очереди <code>numbers</code> + <code>symbols</code> с адаптивным барьером</td>
+            <td>Естественный текст, HTML/XML, DNA, отсортированные данные</td>
+            <td>DualProb RC</td>
+          </tr>
+          <tr>
+            <td><strong>LZ-DualProb (GetOptimum)</strong></td>
+            <td>DP-парсер оптимального разбиения, 4 слота повтора <code>rep0..rep3</code>, 16 <code>pos_state</code>, Q20 SSE</td>
+            <td>Исходный код, JSON, бинарные структуры, таблицы, после Precomp</td>
+            <td>DualProb RC + SSE</td>
+          </tr>
+          <tr>
+            <td><strong>Fast RAW</strong></td>
+            <td>Оценка энтропии / проба блока — мгновенный bypass без лишней траты CPU</td>
+            <td>MP4, MKV, зашифрованные файлы, случайные данные</td>
+            <td>Store (без потерь)</td>
+          </tr>
+          <tr>
+            <td><strong>NSCA Stream + AEAD</strong></td>
+            <td>Solid-контейнер, таблица чанков с быстрым seek, CRC32 на файл, Argon2id + ChaCha20-Poly1305</td>
+            <td>Многофайловые архивы, выборочное извлечение, защита паролем</td>
+            <td>Контейнер + шифрование</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
-    <div class="stats-row" id="statsArea"></div>
-  </div>
+  </section>
+
+  <!-- ==================== TAB 2: BWT-NS v3 ==================== -->
+  <section class="tab-pane" id="tab-bwt">
+    <div class="card">
+      <div class="toolbar">
+        <div class="btn-group">
+          <button class="btn" id="bwtFirst" title="В начало">⏮</button>
+          <button class="btn" id="bwtPrev" title="Шаг назад">◀</button>
+          <button class="btn btn-primary" id="bwtPlay">▶ Старт</button>
+          <button class="btn" id="bwtNext" title="Шаг вперёд">▶</button>
+          <button class="btn" id="bwtLast" title="В конец">⏭</button>
+          <span class="step-counter" id="bwtStepLabel">Шаг 0 / 0</span>
+        </div>
+        <div class="btn-group">
+          <label class="ctrl-pill">
+            <input type="checkbox" id="bwtToggle" checked> Применять BWT
+          </label>
+          <label class="ctrl-pill">
+            NUM_CAP:
+            <select id="numCapSelect">
+              <option value="16">16</option>
+              <option value="32" selected>32</option>
+              <option value="64">64</option>
+              <option value="128">128</option>
+            </select>
+          </label>
+          <label class="ctrl-pill">
+            Скорость:
+            <input type="range" id="bwtSpeed" min="80" max="1200" step="40" value="420">
+          </label>
+        </div>
+      </div>
+
+      <div class="log-box" id="bwtLog">Нажмите «▶ Старт» или «▶» для пошагового прохода по алгоритму BWT-NS v3.</div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <div class="card-title">
+          <span>1. Исходный поток</span>
+          <small id="bwtOrigInfo">—</small>
+        </div>
+        <div class="tape" id="bwtOrigTape"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">
+          <span>2. Поток после BWT (и RLE-группировки)</span>
+          <small id="bwtTransInfo">—</small>
+        </div>
+        <div class="tape" id="bwtTransTape"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>3. Стек недавних символов <code>fixed[0..m]</code> и адаптивный барьер</span>
+        <small id="bwtBarrierInfo">barrier = 0 · ewma_gap = 0.0 · last_after = —</small>
+      </div>
+      <div class="fixed-strip" id="bwtFixedStrip"></div>
+      <div class="legend">
+        <span class="leg-item"><span class="leg-sw" style="background:rgba(34,197,94,0.6)"></span>Текущий символ (поднят в голову)</span>
+        <span class="leg-item"><span class="leg-sw" style="background:rgba(245,158,11,0.6)"></span>Предыдущая позиция</span>
+        <span class="leg-item"><span class="leg-sw" style="background:var(--rose)"></span>Адаптивный барьер (делит частую «голову» и редкий «хвост»)</span>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <div class="card-title">
+          <span>4a. Очередь <code>op_tokens</code> (numbers + RUNA/RUNB)</span>
+          <small id="bwtOpInfo">0 токенов · 0.0 бит</small>
+        </div>
+        <div class="token-stream" id="bwtOpStream"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">
+          <span>4b. Очередь <code>sym_tokens</code> (symbols + barrier)</span>
+          <small id="bwtSymInfo">0 токенов · 0.0 бит</small>
+        </div>
+        <div class="token-stream" id="bwtSymStream"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 3: LZ-DUALPROB (GETOPTIMUM) ==================== -->
+  <section class="tab-pane" id="tab-lz">
+    <div class="card">
+      <div class="toolbar">
+        <div class="btn-group">
+          <button class="btn" id="lzFirst" title="В начало">⏮</button>
+          <button class="btn" id="lzPrev" title="Шаг назад">◀</button>
+          <button class="btn btn-primary" id="lzPlay">▶ Старт</button>
+          <button class="btn" id="lzNext" title="Шаг вперёд">▶</button>
+          <button class="btn" id="lzLast" title="В конец">⏭</button>
+          <span class="step-counter" id="lzStepLabel">Шаг 0 / 0</span>
+        </div>
+        <div class="btn-group">
+          <label class="ctrl-pill">
+            Парсер:
+            <select id="lzModeSelect">
+              <option value="dp" selected>GetOptimum (DP)</option>
+              <option value="greedy">Greedy (жадный)</option>
+            </select>
+          </label>
+          <label class="ctrl-pill">
+            Скорость:
+            <input type="range" id="lzSpeed" min="80" max="1200" step="40" value="420">
+          </label>
+        </div>
+      </div>
+
+      <div class="log-box" id="lzLog">Нажмите «▶ Старт» или «▶», чтобы увидеть, как LZ-DualProb (GetOptimum) выбирает LIT / MATCH / REP0..3.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>1. Скользящее окно и текущее совпадение на ленте</span>
+        <small id="lzTapeInfo">pos_state = 0 · lossless check: OK</small>
+      </div>
+      <div class="tape" id="lzTape"></div>
+      <div class="legend">
+        <span class="leg-item"><span class="leg-sw" style="background:rgba(56,189,248,0.65)"></span>LIT (литерал)</span>
+        <span class="leg-item"><span class="leg-sw" style="background:rgba(34,197,94,0.65)"></span>MATCH (новое совпадение)</span>
+        <span class="leg-item"><span class="leg-sw" style="background:rgba(168,85,247,0.7)"></span>REP0..3 / SREP (повтор дистанции)</span>
+        <span class="leg-item"><span class="leg-sw" style="background:rgba(245,158,11,0.7)"></span>Источник матча в окне (pos − dist)</span>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <div class="card-title">
+          <span>2. Регистры повторных дистанций <code>rep0..rep3</code> (LRU)</span>
+          <small id="lzContextInfo">pos_state (pos &amp; 15): 0</small>
+        </div>
+        <div class="rep-grid" id="lzRepGrid"></div>
+        <div style="margin-top:12px;">
+          <table class="cmp-table" id="lzCompareTable">
+            <thead>
+              <tr><th>Стратегия парсинга</th><th>Токенов</th><th>Оценка DualProb</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>GetOptimum (DP)</strong> — минимальная битовая цена</td>
+                <td id="lzCmpDpTok">—</td>
+                <td id="lzCmpDpBits">—</td>
+              </tr>
+              <tr>
+                <td><strong>Greedy</strong> — самый длинный матч на каждом шаге</td>
+                <td id="lzCmpGrTok">—</td>
+                <td id="lzCmpGrBits">—</td>
+              </tr>
+              <tr>
+                <td><strong>Выигрыш DP против Greedy</strong></td>
+                <td id="lzCmpDeltaTok">—</td>
+                <td id="lzCmpDeltaBits">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>3. Поток токенов LZ-DualProb и стоимость в битах</span>
+          <small id="lzStreamInfo">0 токенов · 0.0 бит</small>
+        </div>
+        <div class="token-stream" id="lzTokenStream" style="max-height:220px;"></div>
+      </div>
+    </div>
+  </section>
 </div>
 
 <script>
-  let NUM_CAP = 2;
+(() => {
+  'use strict';
 
-  // Точная модель DualProb из NS12 (считает реальную стоимость в битах и байтах Range Coder)
-  function makeDualProb(init12) {
-    const v = init12 << 4;
-    return { fast: v, slow: v };
+  // ======================== SAFE UTILITIES (100% Unicode / XSS safe) ========================
+  const MAX_CODEPOINTS = 1200;
+  const UTF8_ENC = new TextEncoder();
+
+  function utf8Bytes(s) {
+    return UTF8_ENC.encode(s);
   }
-  function dpProb(dp) {
-    const p = (dp.fast + dp.slow) >>> 5;
-    return p < 1 ? 1 : (p > 4095 ? 4095 : p);
+
+  function escHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
-  function dpUpdate(dp, bit) {
+
+  function truncateCodePoints(str, limit = MAX_CODEPOINTS) {
+    const arr = Array.from(str);
+    return arr.length > limit ? arr.slice(0, limit).join('') : str;
+  }
+
+  function formatChar(ch) {
+    if (ch === ' ') return '␣';
+    if (ch === '\n') return '↵';
+    if (ch === '\t') return '⇥';
+    if (ch === '\r') return '␍';
+    return ch;
+  }
+
+  // ======================== DUALPROB ENTROPY MODEL (matches src/codec.rs) ========================
+  function makeDualProb() { return { f: 1 << 14, s: 1 << 14 }; }
+  function dpProb(p) { return ((p.f + p.s) >> 1) / 32768; }
+  function dpUpdate(p, bit) {
     if (bit) {
-      dp.fast += (65535 - dp.fast) >>> 4;
-      dp.slow += (65535 - dp.slow) >>> 7;
+      p.f += (32768 - p.f) >> 4;
+      p.s += (32768 - p.s) >> 7;
     } else {
-      dp.fast -= dp.fast >>> 4;
-      dp.slow -= dp.slow >>> 7;
+      p.f -= p.f >> 4;
+      p.s -= p.s >> 7;
     }
   }
-  function dpCostAndUpdate(dp, bit) {
-    const p = dpProb(dp) / 4096.0;
-    const bits = -Math.log2(bit ? p : (1.0 - p));
-    dpUpdate(dp, bit);
-    return bits;
-  }
-  function symLenCtx(el) {
-    if (el <= 2) return 0;
-    if (el <= 4) return 1;
-    if (el <= 8) return 2;
-    if (el <= 16) return 3;
-    if (el <= 32) return 4;
-    return 5;
-  }
-  function gapBucket(g) {
-    if (g <= 3) return 0;
-    if (g <= 7) return 1;
-    if (g <= 15) return 2;
-    if (g <= 31) return 3;
-    if (g <= 63) return 4;
-    return 5;
-  }
-  function runBucket(r) {
-    if (r <= 4) return 0;
-    if (r <= 16) return 1;
-    if (r <= 48) return 2;
-    return 3;
-  }
-  function rankOctave(rem) {
-    return Math.floor(Math.log2(rem + 2)) - 1;
+  function dpCostAndUpdate(p, bit) {
+    const pr = Math.min(Math.max(dpProb(p), 1 / 32768), 1 - 1 / 32768);
+    const cost = -Math.log2(bit ? pr : 1 - pr);
+    dpUpdate(p, bit);
+    return cost;
   }
 
-  function makeModel() {
-    const arr = (n, init) => Array.from({ length: n }, () => makeDualProb(init));
-    return {
-      rank0: arr(24, 2048),
-      rank1: arr(6, 1536),
-      rank2: arr(6, 1280),
-      rank3: arr(6, 1024),
-      rankOct: arr(7, 2048),
-      rankMsb: arr(7, 2048),
-      hasRun: arr(16, 1024),
-      runDigit: arr(16, 2048),
-      runCont: arr(16, 1024),
-      isNum: arr(48, 2048),
-      numIdx: arr(30, 1536),
-      isEnd: arr(2, 32),
-      r0Hist: 0
-    };
+  function makeBitTree(bits) {
+    const arr = new Array(1 << bits);
+    for (let i = 0; i < arr.length; i++) arr[i] = makeDualProb();
+    return arr;
   }
 
-  function encodeRankBits(model, rank, elLen) {
-    let bits = 0;
-    const elB = symLenCtx(elLen);
-    const isR0 = rank === 0;
-    bits += dpCostAndUpdate(model.rank0[elB * 4 + model.r0Hist], isR0);
-    model.r0Hist = ((model.r0Hist << 1) | (isR0 ? 1 : 0)) & 3;
-    if (isR0 || elLen === 2) return bits;
-    const isR1 = rank === 1;
-    bits += dpCostAndUpdate(model.rank1[elB], isR1);
-    if (isR1 || elLen === 3) return bits;
-    const isR2 = rank === 2;
-    bits += dpCostAndUpdate(model.rank2[elB], isR2);
-    if (isR2 || elLen === 4) return bits;
-    const isR3 = rank === 3;
-    bits += dpCostAndUpdate(model.rank3[elB], isR3);
-    if (isR3 || elLen === 5) return bits;
-    const rem = rank - 4;
-    const maxRem = elLen - 5;
-    const oct = rankOctave(rem);
-    const maxOct = rankOctave(maxRem);
-    for (let o = 0; o < maxOct; o++) {
-      const eq = oct === o;
-      bits += dpCostAndUpdate(model.rankOct[o], eq);
-      if (eq) break;
+  function dpTreeCostAndUpdate(tree, bits, val) {
+    let ctx = 1;
+    let cost = 0;
+    for (let i = bits - 1; i >= 0; i--) {
+      const bit = (val >> i) & 1;
+      cost += dpCostAndUpdate(tree[ctx], bit);
+      ctx = (ctx << 1) | bit;
     }
-    const base = (2 << oct) - 2;
-    const b = oct + 1;
-    const half = 1 << (b - 1);
-    const off = rem - base;
-    const maxOff = Math.min(maxRem - base, (1 << b) - 1);
-    if (maxOff >= half) {
-      bits += dpCostAndUpdate(model.rankMsb[oct], off >= half);
-      if (b > 1) bits += (b - 1);
-    } else if (b > 1) {
-      bits += (b - 1);
-    }
-    return bits;
+    return cost;
   }
 
+  function dpUnaryCostAndUpdate(probs, val, maxCap) {
+    let cost = 0;
+    const lim = Math.min(val, maxCap);
+    for (let i = 0; i < lim; i++) {
+      cost += dpCostAndUpdate(probs[Math.min(i, probs.length - 1)], 1);
+    }
+    if (val < maxCap) {
+      cost += dpCostAndUpdate(probs[Math.min(val, probs.length - 1)], 0);
+    }
+    return cost;
+  }
+
+  // ======================== SHANNON & MTF & BWT (Unicode codepoint safe) ========================
   function shannonBits(str) {
-    const cnt = {};
-    for (const c of str) cnt[c] = (cnt[c] || 0) + 1;
-    const n = str.length;
+    const chars = Array.from(str);
+    const n = chars.length;
+    if (n === 0) return 0;
+    const freq = new Map();
+    for (const c of chars) freq.set(c, (freq.get(c) || 0) + 1);
     let h = 0;
-    for (const k in cnt) {
-      const p = cnt[k] / n;
-      h -= cnt[k] * Math.log2(p);
+    for (const count of freq.values()) {
+      const p = count / n;
+      h -= p * Math.log2(p);
     }
-    return h;
-  }
-
-  function fmtChar(c) {
-    if (c === ' ') return '␣';
-    if (c === '\n') return '↵';
-    if (c === '\t') return '⇥';
-    return c;
+    return h * n;
   }
 
   function bwtTransform(str) {
-    const n = str.length;
-    if (n <= 1) return { bwt: str, primary: 0 };
-    const s = str + '\0';
-    const rot = [];
-    for (let i = 0; i <= n; i++) rot.push(i);
-    rot.sort((a, b) => {
-      for (let k = 0; k <= n; k++) {
-        const ca = s.charCodeAt((a + k) % (n + 1));
-        const cb = s.charCodeAt((b + k) % (n + 1));
+    const chars = Array.from(str);
+    const n = chars.length;
+    if (n === 0) return { bwt: '', primaryIndex: 0 };
+    const idx = new Array(n);
+    for (let i = 0; i < n; i++) idx[i] = i;
+    idx.sort((a, b) => {
+      for (let k = 0; k < n; k++) {
+        const ca = chars[(a + k) % n].codePointAt(0);
+        const cb = chars[(b + k) % n].codePointAt(0);
         if (ca !== cb) return ca - cb;
       }
       return 0;
     });
-    let out = '';
-    let primary = 0;
-    for (let i = 0; i <= n; i++) {
-      const p = rot[i];
-      if (p === 0) primary = i;
-      else out += str[p - 1];
+    let primaryIndex = 0;
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      if (idx[i] === 0) primaryIndex = i;
+      out[i] = chars[(idx[i] + n - 1) % n];
     }
-    return { bwt: out, primary };
+    return { bwt: out.join(''), primaryIndex };
   }
 
   function computeMtfStats(str) {
-    const alpha = Array.from(new Set(str.split(''))).sort();
-    const mtf = [...alpha];
-    const mtfModel = makeModel();
-    let zeros = 0, sumIdx = 0, bits = 0;
-    for (const ch of str) {
-      const idx = mtf.indexOf(ch);
-      if (idx === 0) zeros++;
-      sumIdx += idx;
-      if (mtf.length > 1) {
-        bits += encodeRankBits(mtfModel, idx, mtf.length);
-      }
-      if (idx > 0) {
-        mtf.splice(idx, 1);
-        mtf.unshift(ch);
+    const chars = Array.from(str);
+    const uniq = Array.from(new Set(chars)).sort((a, b) => a.codePointAt(0) - b.codePointAt(0));
+    const list = uniq.slice();
+    const alphaBits = uniq.length <= 1 ? 0 : Math.ceil(Math.log2(uniq.length));
+    let zeros = 0;
+    let sumIdx = 0;
+    // Честное сравнение тем же DualProb RC (без RLE0 и без контекста предыдущего шага),
+    // плюс реальный UTF-8 вес каждого уникального символа алфавита (как в NS).
+    let mtfBits = 0;
+    for (const u of uniq) mtfBits += utf8Bytes(u).length * 8;
+    const pZero = makeDualProb();
+    const pSmall = Array.from({ length: 12 }, () => makeDualProb());
+    const pTree = makeBitTree(Math.max(1, alphaBits));
+    for (const c of chars) {
+      const pos = list.indexOf(c);
+      if (pos === 0) {
+        zeros++;
+        mtfBits += dpCostAndUpdate(pZero, 1);
+      } else {
+        sumIdx += pos;
+        mtfBits += dpCostAndUpdate(pZero, 0);
+        const v = pos - 1;
+        if (v < 8) {
+          mtfBits += dpUnaryCostAndUpdate(pSmall, v, 8);
+        } else {
+          const maxVal = (1 << Math.max(1, alphaBits)) - 1;
+          mtfBits += dpUnaryCostAndUpdate(pSmall, 8, 8)
+            + dpTreeCostAndUpdate(pTree, Math.max(1, alphaBits), Math.min(v, maxVal));
+        }
+        list.splice(pos, 1);
+        list.unshift(c);
       }
     }
-    return { zeros, sumIdx, bits, bytes: Math.ceil(bits / 8) };
+    return { zeros, sumIdx, total: chars.length, mtfBits };
   }
 
-  function pushRunAB(extra) {
-    const res = [];
-    let e = extra;
-    while (e > 0) {
-      if (e % 2 === 1) { res.push('RUNA'); e = (e - 1) / 2; }
-      else { res.push('RUNB'); e = (e - 2) / 2; }
-    }
-    return res;
-  }
+  // ======================== BWT-NS v3 SIMULATION ========================
+  function buildBwtNsSimulation(str, useBwt, numCap) {
+    const srcChars = Array.from(str);
+    const bwtRes = useBwt ? bwtTransform(str) : { bwt: str, primaryIndex: 0 };
+    const bwtChars = Array.from(bwtRes.bwt);
 
-  function buildSimulation(rawStr, useBwt) {
-    const { bwt, primary } = useBwt ? bwtTransform(rawStr) : { bwt: rawStr, primary: 0 };
+    // RLE stage (collapses runs into head symbol + runExtra encoded via RUNA/RUNB)
     const runChars = [];
     const runExtra = [];
+    const runStarts = [];
+    const runLens = [];
     let i = 0;
-    while (i < bwt.length) {
-      const ch = bwt[i];
-      let j = i + 1;
-      while (j < bwt.length && bwt[j] === ch) j++;
-      runChars.push(ch);
-      runExtra.push(j - i - 1);
-      i = j;
+    while (i < bwtChars.length) {
+      const c = bwtChars[i];
+      let len = 1;
+      while (i + len < bwtChars.length && bwtChars[i + len] === c) len++;
+      runChars.push(c);
+      runExtra.push(len - 1);
+      runStarts.push(i);
+      runLens.push(len);
+      i += len;
     }
 
-    const m = runChars.length;
-    const nextOcc = new Array(m).fill(-1);
-    const lastSeen = {};
-    for (let p = m - 1; p >= 0; p--) {
-      const ch = runChars[p];
-      nextOcc[p] = lastSeen[ch] !== undefined ? lastSeen[ch] : -1;
-      lastSeen[ch] = p;
-    }
+    // DualProb models for BWT-NS v3 (после RLE pos всегда >= 1, кодируем v = pos - 1 с контекстом prevCtx)
+    const pIsNew = makeDualProb();
+    const pHasRun = Array.from({ length: 4 }, () => makeDualProb());
+    const pRunBit = Array.from({ length: 8 }, () => makeDualProb());
+    const pNumCtx = Array.from({ length: 4 }, () => Array.from({ length: 10 }, () => makeDualProb()));
+    const pNumTree = makeBitTree(6);
 
-    const unique = Array.from(new Set(runChars)).sort();
-    const symbols = unique.map(c => ({ ch: c, barrier: -1 }));
-    const fixed = new Array(m).fill(null);
-    const numbers = [];
-    let freePtr = 0;
-    const prevPos = {};
-    const ewmaGap = {};
-    const ewmaRun = {};
-    const lastAfter = {};
-    unique.forEach(c => { prevPos[c] = -1; ewmaGap[c] = 64; ewmaRun[c] = 0; lastAfter[c] = [null, null]; });
-
-    const model = makeModel();
-    let totalBits = 0;
-    let prevCh = null;
-    let prevHadRun = false;
-    let prevWasNum = false;
-
+    const fixed = [];
+    let barrier = 0;
+    let ewmaGap = 2.0;
+    let lastAfter = null;
+    let prevCtx = 0;
     const opTokens = [];
     const symTokens = [];
-    const snapshots = [];
+    let opBitsTotal = 0;
+    let symBitsTotal = 0;
+    const steps = [];
 
-    for (let pos = 0; pos < m; pos++) {
-      const ch = runChars[pos];
-      const nextPos = nextOcc[pos];
-      let stepBits = 0;
+    for (let r = 0; r < runChars.length; r++) {
+      const ch = runChars[r];
+      const extra = runExtra[r];
+      const pos = fixed.indexOf(ch);
+      let prevPos = pos;
+      let desc = '';
 
-      while (numbers.length <= NUM_CAP + 1 && freePtr < m) {
-        numbers.push(freePtr++);
-      }
+      if (pos === -1) {
+        const cNew = dpCostAndUpdate(pIsNew, 1);
+        const cSym = utf8Bytes(ch).length * 8.0; // реальный UTF-8 вес нового символа в sym_tokens
+        opBitsTotal += cNew;
+        symBitsTotal += cSym;
+        opTokens.push({ kind: 'op-new', label: 'NEW', bits: cNew });
+        symTokens.push({ kind: 'sym-raw', label: `RAW(${formatChar(ch)})`, bits: cSym });
 
-      const fromSym = fixed[pos] === null;
-      let chosenInfo = null;
-      let eligibleCards = [];
+        fixed.unshift(ch);
+        barrier = Math.min(fixed.length, Math.max(1, Math.round(ewmaGap)));
+        prevCtx = 3;
+        desc = `Символ <code>${escHtml(formatChar(ch))}</code> встретился впервые: в <code>op_tokens</code> пишем <code>NEW</code> (${cNew.toFixed(2)} бит), в <code>sym_tokens</code> — сырые UTF-8 байты (${cSym.toFixed(1)} бит). Помещаем в <code>fixed[0]</code>.`;
+      } else {
+        const cNew = dpCostAndUpdate(pIsNew, 0);
+        // После RLE подряд одинаковых символов нет → pos >= 1, кодируем (pos - 1)
+        const v = Math.max(0, pos - 1);
+        const probs = pNumCtx[prevCtx];
+        if (pos < numCap) {
+          const cNum = v < 8
+            ? dpUnaryCostAndUpdate(probs, v, 8)
+            : dpUnaryCostAndUpdate(probs, 8, 8) + dpTreeCostAndUpdate(pNumTree, 6, Math.min(v - 8, 63));
+          opBitsTotal += cNew + cNum;
+          opTokens.push({ kind: 'op-num', label: `NUM(${pos})`, bits: cNew + cNum });
 
-      if (fromSym) {
-        numbers.shift(); // remove pos
-        const la = prevCh !== null ? lastAfter[prevCh] : [null, null];
-        const allCards = [];
-        let elOrder = 0;
-        for (let k = symbols.length - 1; k >= 0; k--) {
-          const s = symbols[k];
-          const blocked = s.barrier >= pos;
-          let sc = s.barrier < 0 ? 1e9 : (pos - s.barrier) + ewmaGap[s.ch];
-          if (s.barrier >= 0 && pos > 0) {
-            if (s.ch === la[0]) sc = Math.floor(sc / 4);
-            else if (s.ch === la[1]) sc = Math.floor((sc * 2) / 3);
-          }
-          allCards.push({
-            symIdx: k,
-            ch: s.ch,
-            barrier: s.barrier,
-            ewma: ewmaGap[s.ch],
-            blocked,
-            score: sc,
-            lifoOrder: blocked ? 9999 : elOrder++
-          });
-        }
-        const elig = allCards.filter(x => !x.blocked);
-        elig.sort((a, b) => a.score !== b.score ? a.score - b.score : a.lifoOrder - b.lifoOrder);
-        elig.forEach((item, r) => item.rank = r);
-        const winner = elig.find(x => x.ch === ch);
-        eligibleCards = allCards;
-
-        if (elig.length === 1) {
-          symTokens.push({ text: '0 бит', zero: true });
-          chosenInfo = { rank: 0, elLen: 1, zeroBit: true, score: winner.score, ewma: winner.ewma };
+          const isBelow = pos < barrier;
+          desc = `Символ <code>${escHtml(formatChar(ch))}</code> на индексе <code>fixed[${pos}]</code> (${isBelow ? `в частой голове &lt; barrier(${barrier})` : `за барьером ≥ ${barrier}`}). После RLE индекс <code>0</code> невозможен — кодируем <code>pos−1=${v}</code> за <code>${(cNew + cNum).toFixed(2)}</code> бит; в <code>sym_tokens</code> ничего не пишется.`;
         } else {
-          stepBits += encodeRankBits(model, winner.rank, elig.length);
-          symTokens.push({ text: `r=${winner.rank}/${elig.length}`, zero: false });
-          chosenInfo = { rank: winner.rank, elLen: elig.length, zeroBit: false, score: winner.score, ewma: winner.ewma };
+          const cEsc = dpUnaryCostAndUpdate(probs, 8, 8) + dpTreeCostAndUpdate(pNumTree, 6, 63);
+          const cSym = 8.0;
+          opBitsTotal += cNew + cEsc;
+          symBitsTotal += cSym;
+          opTokens.push({ kind: 'op-num', label: `ESC(${pos})`, bits: cNew + cEsc });
+          symTokens.push({ kind: 'sym-raw', label: `IDX(${pos})`, bits: cSym });
+          desc = `Индекс <code>${pos} ≥ NUM_CAP(${numCap})</code>: уходит через escape в <code>sym_tokens</code>.`;
         }
 
-        symbols.splice(winner.symIdx, 1);
-        fixed[pos] = ch;
-        while (numbers.length <= NUM_CAP + 1 && freePtr < m) {
-          numbers.push(freePtr++);
+        fixed.splice(pos, 1);
+        fixed.unshift(ch);
+        ewmaGap = ewmaGap * 0.78 + (pos + 1) * 0.22;
+        barrier = Math.min(fixed.length, Math.max(1, Math.round(ewmaGap)));
+        lastAfter = fixed.length > 1 ? fixed[1] : null;
+        prevCtx = Math.min(3, v);
+      }
+
+      // RUNA/RUNB for extra repetitions
+      if (extra > 0) {
+        let cRun = dpCostAndUpdate(pHasRun[prevCtx], 1);
+        let rem = extra;
+        let bitIdx = 0;
+        const runBits = [];
+        while (rem > 0) {
+          const b = (rem - 1) & 1;
+          runBits.push(b ? 'B' : 'A');
+          cRun += dpCostAndUpdate(pRunBit[Math.min(bitIdx, pRunBit.length - 1)], b);
+          rem = (rem - 1) >> 1;
+          bitIdx++;
         }
+        opBitsTotal += cRun;
+        opTokens.push({ kind: 'op-run', label: `RUN+${extra}(${runBits.join('')})`, bits: cRun });
+        desc += ` Серия из <code>${extra + 1}</code> одинаковых символов сжата через <code>RUNA/RUNB</code> (${cRun.toFixed(2)} бит).`;
       } else {
-        for (let k = symbols.length - 1; k >= 0; k--) {
-          const s = symbols[k];
-          eligibleCards.push({
-            symIdx: k, ch: s.ch, barrier: s.barrier, ewma: ewmaGap[s.ch],
-            blocked: s.barrier >= pos, score: s.barrier < 0 ? 1e9 : (pos - s.barrier) + ewmaGap[s.ch],
-            rank: null
-          });
-        }
+        opBitsTotal += dpCostAndUpdate(pHasRun[prevCtx], 0);
       }
 
-      if (pos > 0 && prevCh !== null) {
-        const la = lastAfter[prevCh];
-        if (la[0] !== ch) { la[1] = la[0]; la[0] = ch; }
-      }
-      prevCh = ch;
-
-      if (prevPos[ch] >= 0) {
-        const g = pos - prevPos[ch];
-        ewmaGap[ch] = Math.floor((ewmaGap[ch] * 3 + g) / 4);
-      }
-      prevPos[ch] = pos;
-
-      // RLE extra + DualProb bits
-      const rawExtra = runExtra[pos];
-      const hadRun = rawExtra > 0;
-      const runCtx = (fromSym ? 8 : 0) + runBucket(ewmaRun[ch]) * 2 + (prevHadRun ? 1 : 0);
-      stepBits += dpCostAndUpdate(model.hasRun[runCtx], hadRun);
-      const runToks = pushRunAB(rawExtra);
-      if (hadRun) {
-        let ex = rawExtra, depth = 0;
-        while (true) {
-          let dBit;
-          if (ex % 2 === 1) { ex = (ex - 1) / 2; dBit = false; }
-          else { ex = (ex - 2) / 2; dBit = true; }
-          const dIdx = Math.min(depth, 15);
-          stepBits += dpCostAndUpdate(model.runDigit[dIdx], dBit);
-          const cont = ex > 0;
-          stepBits += dpCostAndUpdate(model.runCont[dIdx], cont);
-          if (!cont) break;
-          depth++;
-        }
-        for (const rt of runToks) opTokens.push({ text: rt, cls: 'tok-run' });
-      }
-      ewmaRun[ch] = Math.floor((ewmaRun[ch] * 3 + Math.min(rawExtra, 64) * 16) / 4);
-      prevHadRun = hadRun;
-
-      // Отображение окна numbers до удаления target
-      const numView = [];
-      let vIdx = 0;
-      let hitRaw = -1;
-      let hitValid = -1;
-      for (let ri = 0; ri < numbers.length; ri++) {
-        const slot = numbers[ri];
-        if (slot === pos + 1) {
-          numView.push({ slot, skipped: true, vIdx: null, hit: false });
-          continue;
-        }
-        if (vIdx > NUM_CAP) break;
-        const isHit = (slot === nextPos);
-        if (isHit) { hitRaw = ri; hitValid = vIdx; }
-        numView.push({ slot, skipped: false, vIdx, hit: isHit });
-        vIdx++;
-      }
-
-      const availSlots = vIdx;
-      const gB = gapBucket(ewmaGap[ch]);
-      const numCtx = (((fromSym ? 1 : 0) * 2 + (hadRun ? 1 : 0)) * 2 + (prevWasNum ? 1 : 0)) * 6 + gB;
-
-      let actionText = '';
-      let targetCell = -1;
-      if (availSlots > 0) {
-        const isNum = hitRaw >= 0;
-        stepBits += dpCostAndUpdate(model.isNum[numCtx], isNum);
-        if (isNum) {
-          for (let k = 0; k < availSlots - 1; k++) {
-            const eq = hitValid === k;
-            stepBits += dpCostAndUpdate(model.numIdx[k * 6 + gB], eq);
-            if (eq) break;
-          }
-          numbers.splice(hitRaw, 1);
-          fixed[nextPos] = ch;
-          targetCell = nextPos;
-          opTokens.push({ text: `NUM(${hitValid})`, cls: 'tok-num' });
-          actionText = `Следующая <b>${fmtChar(ch)}</b> в ячейке <code>${nextPos}</code> — попала в ближний прицел под номером <code>NUM(${hitValid})</code>! Заранее заполняем <code>fixed[${nextPos}] = ${fmtChar(ch)}</code>.`;
-          prevWasNum = true;
-        } else {
-          const isEnd = nextPos === -1;
-          stepBits += dpCostAndUpdate(model.isEnd[fromSym ? 1 : 0], isEnd);
-          if (isEnd) {
-            opTokens.push({ text: 'END', cls: 'tok-end' });
-            actionText = `Буква <b>${fmtChar(ch)}</b> больше не встретится → пишем <code>END</code>.`;
-          } else {
-            let barrier = pos;
-            let vv = 0;
-            for (const slot of numbers) {
-              if (slot === pos + 1) continue;
-              if (vv > NUM_CAP) break;
-              barrier = slot;
-              vv++;
-            }
-            symbols.push({ ch, barrier });
-            opTokens.push({ text: 'SYM', cls: 'tok-sym' });
-            actionText = `Следующая <b>${fmtChar(ch)}</b> далеко (ячейка <code>${nextPos}</code>) → пишем <code>SYM</code> и отправляем в <code>symbols</code> с барьером <code>barrier = ${barrier}</code>.`;
-          }
-          prevWasNum = false;
-        }
-      } else {
-        opTokens.push({ text: 'END', cls: 'tok-end' });
-        actionText = `Свободных слотов больше нет → <code>END</code> (<b>0 бит!</b>).`;
-        prevWasNum = false;
-      }
-
-      totalBits += stepBits;
-
-      let resolveText = '';
-      if (!fromSym) {
-        resolveText = `Ячейка <code>${pos}</code> уже была заполнена заранее (<b>${fmtChar(ch)}</b>) → <b>0 бит!</b>`;
-      } else if (chosenInfo.zeroBit) {
-        resolveText = `Ячейка <code>${pos}</code> пустая, но в <code>eligible</code> ровно 1 кандидат (<b>${fmtChar(ch)}</b>) → <b>0 бит!</b>`;
-      } else {
-        resolveText = `Ячейка <code>${pos}</code> пустая → выбрали <b>${fmtChar(ch)}</b> из ${chosenInfo.elLen} кандидатов (ранг <b>${chosenInfo.rank}</b>, <code>ewma_gap=${chosenInfo.ewma}</code>).`;
-      }
-      if (rawExtra > 0) {
-        resolveText += ` Длина серии +${rawExtra} → <code>${runToks.join(', ')}</code>.`;
-      }
-      resolveText += ` <span style="color:#4ade80;font-family:Consolas,monospace;">(+${stepBits.toFixed(2)} бит)</span>`;
-
-      snapshots.push({
-        pos, ch, targetCell,
-        stepBits, cumBits: totalBits,
-        fixed: [...fixed],
-        numView,
-        eligibleCards,
-        opTokens: [...opTokens],
-        symTokens: [...symTokens],
-        explain: resolveText + ' ' + actionText
+      steps.push({
+        runIndex: r,
+        ch,
+        extra,
+        runStart: runStarts[r],
+        runLen: runLens[r],
+        prevPos,
+        fixedSnap: fixed.slice(0, 24),
+        fixedLen: fixed.length,
+        barrier,
+        ewmaGap,
+        lastAfter,
+        opCount: opTokens.length,
+        symCount: symTokens.length,
+        opBits: opBitsTotal,
+        symBits: symBitsTotal,
+        desc
       });
     }
 
-    const origBytes = new TextEncoder().encode(rawStr).length;
-    const finalBits = totalBits;
-    const finalBytes = Math.ceil(finalBits / 8);
-    const shannon = shannonBits(rawStr);
-
     return {
-      rawStr, origBytes, finalBits, finalBytes, shannon,
-      bwt, primary, useBwt,
-      runChars, runExtra, snapshots,
-      mtf: computeMtfStats(bwt)
+      srcChars,
+      bwtChars,
+      bwt: bwtRes.bwt,
+      primaryIndex: bwtRes.primaryIndex,
+      runChars,
+      runExtra,
+      opTokens,
+      symTokens,
+      opBitsTotal,
+      symBitsTotal,
+      totalBits: opBitsTotal + symBitsTotal,
+      steps
     };
   }
 
-  let sim = null;
-  let curStep = 0;
-  let timer = null;
+  // ======================== LZ-DUALPROB (GETOPTIMUM & GREEDY) ========================
+  // Оценка стоимости токена, согласованная с реальным DualProb RC-деревом (16 pos_state, rep0..3)
+  function estimateLzTokenStaticBits(kind, len, dist, repIdx, ch) {
+    if (kind === 'LIT') return 1.0 + utf8Bytes(ch || 'a').length * 7.6;
+    if (kind === 'SREP') return 3.8;
+    if (kind === 'REP') return ([9.2, 10.2, 11.2, 11.2][repIdx] || 11.2);
+    const slot = Math.min(31, Math.floor(Math.log2(Math.max(1, dist))));
+    return 12.8 + Math.max(0, slot - 1);
+  }
 
-  function renderStep() {
-    if (!sim || sim.snapshots.length === 0) return;
-    const snap = sim.snapshots[curStep];
-    document.getElementById('stepCounter').textContent = `Шаг ${curStep + 1} / ${sim.snapshots.length}`;
-    document.getElementById('explainBox').innerHTML = snap.explain;
-
-    // Cells
-    const cellsArea = document.getElementById('cellsArea');
-    cellsArea.innerHTML = '';
-    for (let i = 0; i < sim.runChars.length; i++) {
-      const div = document.createElement('div');
-      let cls = 'cell';
-      if (i === snap.pos) cls += ' cur';
-      else if (i === snap.targetCell) cls += ' target';
-      else if (i < snap.pos) cls += ' done';
-      else if (snap.fixed[i] !== null) cls += ' prefilled';
-      div.className = cls;
-      div.innerHTML = `
-        <div class="idx">${i}</div>
-        <div class="ch">${snap.fixed[i] !== null ? fmtChar(snap.fixed[i]) : '·'}</div>
-        <div class="ex">${sim.runExtra[i] > 0 ? '+' + sim.runExtra[i] : ''}</div>
-      `;
-      cellsArea.appendChild(div);
-    }
-
-    // Numbers
-    const numArea = document.getElementById('numbersArea');
-    numArea.innerHTML = '';
-    if (snap.numView.length === 0) {
-      numArea.innerHTML = '<span style="color:#64748b;font-size:12.5px;">Окно пустое</span>';
-    } else {
-      for (const n of snap.numView) {
-        const d = document.createElement('div');
-        d.className = 'num-item' + (n.skipped ? ' skipped' : '') + (n.hit ? ' hit' : '');
-        d.innerHTML = n.skipped
-          ? `яч. ${n.slot}<small>pos+1 (пропуск)</small>`
-          : `яч. ${n.slot}<small>NUM(${n.vIdx})</small>`;
-        numArea.appendChild(d);
+  function findBestMatchesAt(chars, pos, maxWindow = 512, maxLen = 64) {
+    const n = chars.length;
+    const start = Math.max(0, pos - maxWindow);
+    const bestByLen = new Map(); // len -> smallest dist
+    for (let j = pos - 1; j >= start; j--) {
+      if (chars[j] !== chars[pos]) continue;
+      let l = 1;
+      const limit = Math.min(maxLen, n - pos);
+      while (l < limit && chars[j + l] === chars[pos + l]) l++;
+      if (l >= 2) {
+        const dist = pos - j;
+        for (let k = 2; k <= l; k++) {
+          if (!bestByLen.has(k)) bestByLen.set(k, dist);
+        }
+        if (l === limit) break;
       }
     }
+    return bestByLen;
+  }
 
-    // Symbols
-    const symArea = document.getElementById('symbolsArea');
-    symArea.innerHTML = '';
-    if (snap.eligibleCards.length === 0) {
-      symArea.innerHTML = '<span style="color:#64748b;font-size:12.5px;">Очередь symbols пуста</span>';
-    } else {
-      // Сначала eligible по рангу, потом blocked
-      const sorted = [...snap.eligibleCards].sort((a, b) => {
-        if (a.blocked !== b.blocked) return a.blocked ? 1 : -1;
-        return (a.rank ?? 999) - (b.rank ?? 999);
-      });
-      for (const c of sorted) {
-        const isChosen = (!c.blocked && c.ch === snap.ch && c.rank !== null);
-        const d = document.createElement('div');
-        d.className = 'sym-card ' + (c.blocked ? 'blocked' : isChosen ? 'chosen' : 'eligible');
-        const badge = c.blocked ? '🔒 barrier' : (c.rank !== null ? `rank #${c.rank}` : 'доступен');
-        const scoreTxt = c.barrier < 0 ? 'старт' : c.score;
-        d.innerHTML = `
-          <div class="sym-top"><span class="sym-char">${fmtChar(c.ch)}</span><span class="sym-rank">${badge}</span></div>
-          <div class="sym-meta">bar: ${c.barrier} · gap: ${c.ewma}<br>score: ${scoreTxt}</div>
-        `;
-        symArea.appendChild(d);
+  function parseLzGreedy(chars) {
+    const n = chars.length;
+    const reps = [1, 1, 1, 1];
+    const tokens = [];
+    let pos = 0;
+    while (pos < n) {
+      // Check rep matches first
+      let bestRepIdx = -1;
+      let bestRepLen = 0;
+      for (let r = 0; r < 4; r++) {
+        const d = reps[r];
+        if (d > 0 && d <= pos) {
+          let l = 0;
+          const limit = Math.min(64, n - pos);
+          while (l < limit && chars[pos - d + l] === chars[pos + l]) l++;
+          if (l > bestRepLen) {
+            bestRepLen = l;
+            bestRepIdx = r;
+          }
+        }
       }
-    }
 
-    // Tokens
-    const opArea = document.getElementById('opTokensArea');
-    opArea.innerHTML = snap.opTokens.map(t => `<span class="tok ${t.cls}">${t.text}</span>`).join('');
-    const symTokArea = document.getElementById('symTokensArea');
-    symTokArea.innerHTML = snap.symTokens.map(t => `<span class="tok ${t.zero ? 'tok-zero' : 'tok-rank'}">${t.text}</span>`).join('');
+      const matches = findBestMatchesAt(chars, pos);
+      let bestMatchLen = 0;
+      let bestMatchDist = 0;
+      for (const [l, d] of matches.entries()) {
+        if (l > bestMatchLen) {
+          bestMatchLen = l;
+          bestMatchDist = d;
+        }
+      }
 
-    // Size banner (Исходный -> Конечный)
-    const ratio = sim.origBytes > 0 ? (sim.finalBytes / sim.origBytes * 100) : 0;
-    const saved = 100 - ratio;
-    const bpb = sim.origBytes > 0 ? (sim.finalBits / sim.origBytes) : 0;
-    const curBytes = (snap.cumBits / 8).toFixed(1);
-    const mtfDiffBits = sim.finalBits - sim.mtf.bits;
-    const mtfDiffPct = sim.mtf.bits > 0 ? (mtfDiffBits / sim.mtf.bits * 100) : 0;
-    const mtfDiffLabel = mtfDiffBits <= 0
-      ? `NS экономит ${(-mtfDiffBits).toFixed(1)} бит (−${(-mtfDiffPct).toFixed(1)}%)`
-      : `MTF меньше на ${mtfDiffBits.toFixed(1)} бит (+${mtfDiffPct.toFixed(1)}%)`;
-    document.getElementById('sizeBanner').innerHTML = `
-      <div class="size-card">
-        <div class="s-lbl">Исходный размер</div>
-        <div class="s-val">${sim.origBytes} Б</div>
-        <div class="s-sub">${sim.rawStr.length} симв. · ${sim.origBytes * 8} бит</div>
-      </div>
-      <div class="size-card accent">
-        <div class="s-lbl">Конечный размер (NS12)</div>
-        <div class="s-val">${sim.finalBytes} Б <span style="font-size:13px;font-weight:600;">(${ratio.toFixed(1)}%)</span></div>
-        <div class="s-sub">${sim.finalBits.toFixed(1)} бит · ${bpb.toFixed(2)} бит/байт · ${saved >= 0 ? '−' + saved.toFixed(1) + '%' : '+' + (-saved).toFixed(1) + '%'}</div>
-      </div>
-      <div class="size-card">
-        <div class="s-lbl">NS vs классический MTF</div>
-        <div class="s-val">${sim.finalBits.toFixed(0)} <span style="font-size:14px;color:#94a3b8;font-weight:600;">vs</span> ${sim.mtf.bits.toFixed(0)} <span style="font-size:13px;font-weight:600;">бит</span></div>
-        <div class="s-sub" style="color:${mtfDiffBits <= 0 ? 'var(--green)' : 'var(--amber)'};">${mtfDiffLabel}</div>
-      </div>
-      <div class="size-card">
-        <div class="s-lbl">Накоплено к шагу ${curStep + 1}</div>
-        <div class="s-val">${curBytes} Б</div>
-        <div class="s-sub">${snap.cumBits.toFixed(1)} бит (+${snap.stepBits.toFixed(2)} на этом шаге)</div>
-      </div>
-      <div class="size-card">
-        <div class="s-lbl">Энтропия Шеннона (Order-0)</div>
-        <div class="s-val">${Math.ceil(sim.shannon / 8)} Б</div>
-        <div class="s-sub">${sim.shannon.toFixed(1)} бит (${(sim.shannon / Math.max(1, sim.origBytes)).toFixed(2)} бит/байт)</div>
-      </div>
-    `;
-
-    // Stats
-    const num0Cnt = snap.opTokens.filter(t => t.text === 'NUM(0)').length;
-    const zeroBitCnt = snap.symTokens.filter(t => t.zero).length;
-    document.getElementById('statsArea').innerHTML = `
-      <div class="stat-box">Исходный размер: <b>${sim.origBytes} Б</b> → Конечный (поток NS12): <b>${sim.finalBytes} Б</b> (${bpb.toFixed(2)} бит/байт)</div>
-      <div class="stat-box">NS vs MTF (DualProb): <b>${sim.finalBits.toFixed(1)} бит</b> (${sim.finalBytes} Б) против <b>${sim.mtf.bits.toFixed(1)} бит</b> (${sim.mtf.bytes} Б)</div>
-      <div class="stat-box">Серий RLE: <b>${sim.runChars.length}</b></div>
-      <div class="stat-box">Токенов op: <b>${snap.opTokens.length}</b> (NUM(0): <b>${num0Cnt}</b>)</div>
-      <div class="stat-box">Токенов sym: <b>${snap.symTokens.length - zeroBitCnt}</b> (0-бит пропусков: <b>${zeroBitCnt}</b>)</div>
-      <div class="stat-box">MTF индексы: <b>${sim.mtf.zeros}</b> нулей, сумма индексов <b>${sim.mtf.sumIdx}</b></div>
-    `;
-  }
-
-  function rebuild() {
-    stopPlay();
-    const raw = document.getElementById('inputStr').value || 'banana';
-    const useBwt = document.getElementById('chkBwt').checked;
-    NUM_CAP = Number(document.getElementById('numCapSelect').value);
-    document.getElementById('numCapLabel').textContent = `NUM_CAP = ${NUM_CAP}`;
-    sim = buildSimulation(raw.slice(0, 1200), useBwt);
-    curStep = 0;
-
-    document.getElementById('origView').textContent = sim.rawStr.split('').map(fmtChar).join('');
-    document.getElementById('bwtView').textContent = sim.bwt.split('').map(fmtChar).join('');
-    document.getElementById('bwtMeta').textContent = useBwt ? `primary = ${sim.primary}` : 'BWT выключен';
-    document.getElementById('rleView').textContent = sim.runChars.map((c, idx) =>
-      sim.runExtra[idx] > 0 ? `${fmtChar(c)}×${sim.runExtra[idx] + 1}` : fmtChar(c)
-    ).join(' ');
-
-    renderStep();
-  }
-
-  function stopPlay() {
-    if (timer) { clearInterval(timer); timer = null; }
-    document.getElementById('btnPlay').textContent = '▶ Старт';
-  }
-
-  document.getElementById('btnBuild').onclick = rebuild;
-  document.getElementById('chkBwt').onchange = rebuild;
-  document.getElementById('numCapSelect').onchange = rebuild;
-  document.getElementById('presetSelect').onchange = (e) => {
-    if (e.target.value) {
-      document.getElementById('inputStr').value = e.target.value;
-      rebuild();
-    }
-  };
-  document.getElementById('btnStart').onclick = () => { stopPlay(); curStep = 0; renderStep(); };
-  document.getElementById('btnEnd').onclick = () => { stopPlay(); curStep = sim.snapshots.length - 1; renderStep(); };
-  document.getElementById('btnPrev').onclick = () => { stopPlay(); if (curStep > 0) { curStep--; renderStep(); } };
-  document.getElementById('btnNext').onclick = () => { stopPlay(); if (curStep < sim.snapshots.length - 1) { curStep++; renderStep(); } };
-  document.getElementById('btnPlay').onclick = () => {
-    if (timer) { stopPlay(); return; }
-    if (curStep >= sim.snapshots.length - 1) curStep = 0;
-    document.getElementById('btnPlay').textContent = '⏸ Пауза';
-    const delay = 1650 - Number(document.getElementById('speedRange').value);
-    timer = setInterval(() => {
-      if (curStep < sim.snapshots.length - 1) {
-        curStep++;
-        renderStep();
+      if (bestRepLen >= 2 && bestRepLen >= bestMatchLen) {
+        const d = reps[bestRepIdx];
+        tokens.push({ kind: 'REP', pos, len: bestRepLen, dist: d, repIdx: bestRepIdx });
+        reps.splice(bestRepIdx, 1);
+        reps.unshift(d);
+        pos += bestRepLen;
+      } else if (bestMatchLen >= 2) {
+        tokens.push({ kind: 'MATCH', pos, len: bestMatchLen, dist: bestMatchDist, repIdx: -1 });
+        reps.pop();
+        reps.unshift(bestMatchDist);
+        pos += bestMatchLen;
+      } else if (bestRepIdx === 0 && bestRepLen === 1) {
+        tokens.push({ kind: 'SREP', pos, len: 1, dist: reps[0], repIdx: 0 });
+        pos += 1;
       } else {
-        stopPlay();
+        tokens.push({ kind: 'LIT', pos, len: 1, dist: 0, repIdx: -1, ch: chars[pos] });
+        pos += 1;
       }
-    }, delay);
+    }
+    return tokens;
+  }
+
+  function parseLzGetOptimum(chars) {
+    const n = chars.length;
+    if (n === 0) return [];
+    // Forward DP with rep-state propagation (mirrors GetOptimum in NSComp LZ-DualProb)
+    const dpCost = new Float64Array(n + 1);
+    dpCost.fill(Infinity);
+    dpCost[0] = 0;
+    const prevPos = new Int32Array(n + 1).fill(-1);
+    const chosen = new Array(n + 1).fill(null);
+    const repState = new Array(n + 1);
+    repState[0] = [1, 1, 1, 1];
+
+    for (let i = 0; i < n; i++) {
+      const baseCost = dpCost[i];
+      if (!Number.isFinite(baseCost)) continue;
+      const reps = repState[i];
+
+      // 1) Literal transition
+      {
+        const c = baseCost + estimateLzTokenStaticBits('LIT', 1, 0, -1, chars[i]);
+        if (c < dpCost[i + 1]) {
+          dpCost[i + 1] = c;
+          prevPos[i + 1] = i;
+          chosen[i + 1] = { kind: 'LIT', pos: i, len: 1, dist: 0, repIdx: -1, ch: chars[i] };
+          repState[i + 1] = reps.slice();
+        }
+      }
+
+      // 2) Short-rep (rep0, len=1)
+      if (reps[0] <= i && chars[i - reps[0]] === chars[i]) {
+        const c = baseCost + estimateLzTokenStaticBits('SREP', 1, reps[0], 0);
+        if (c < dpCost[i + 1]) {
+          dpCost[i + 1] = c;
+          prevPos[i + 1] = i;
+          chosen[i + 1] = { kind: 'SREP', pos: i, len: 1, dist: reps[0], repIdx: 0 };
+          repState[i + 1] = reps.slice();
+        }
+      }
+
+      // 3) Rep matches (rep0..rep3, len >= 2)
+      for (let r = 0; r < 4; r++) {
+        const d = reps[r];
+        if (d <= 0 || d > i) continue;
+        let maxL = 0;
+        const limit = Math.min(64, n - i);
+        while (maxL < limit && chars[i - d + maxL] === chars[i + maxL]) maxL++;
+        for (let l = 2; l <= maxL; l++) {
+          const c = baseCost + estimateLzTokenStaticBits('REP', l, d, r);
+          if (c < dpCost[i + l]) {
+            dpCost[i + l] = c;
+            prevPos[i + l] = i;
+            chosen[i + l] = { kind: 'REP', pos: i, len: l, dist: d, repIdx: r };
+            const nextReps = reps.slice();
+            nextReps.splice(r, 1);
+            nextReps.unshift(d);
+            repState[i + l] = nextReps;
+          }
+        }
+      }
+
+      // 4) Normal LZ matches (len >= 2)
+      const matches = findBestMatchesAt(chars, i);
+      for (const [l, d] of matches.entries()) {
+        const c = baseCost + estimateLzTokenStaticBits('MATCH', l, d, -1);
+        if (c < dpCost[i + l]) {
+          dpCost[i + l] = c;
+          prevPos[i + l] = i;
+          chosen[i + l] = { kind: 'MATCH', pos: i, len: l, dist: d, repIdx: -1 };
+          const nextReps = reps.slice();
+          nextReps.pop();
+          nextReps.unshift(d);
+          repState[i + l] = nextReps;
+        }
+      }
+    }
+
+    // Backtrack optimal token path
+    const tokens = [];
+    let cur = n;
+    while (cur > 0 && chosen[cur]) {
+      tokens.push(chosen[cur]);
+      cur = prevPos[cur];
+    }
+    tokens.reverse();
+    return tokens;
+  }
+
+  function decodeLzTokens(tokens) {
+    const out = [];
+    for (const t of tokens) {
+      if (t.kind === 'LIT') {
+        out.push(t.ch);
+      } else {
+        const start = out.length - t.dist;
+        for (let k = 0; k < t.len; k++) {
+          out.push(out[start + k]);
+        }
+      }
+    }
+    return out.join('');
+  }
+
+  function buildLzSimulation(str, mode) {
+    const chars = Array.from(str);
+    const rawTokens = mode === 'dp' ? parseLzGetOptimum(chars) : parseLzGreedy(chars);
+
+    // Score with DualProb RC contexts (16 pos_states)
+    const pIsMatch = Array.from({ length: 16 }, () => makeDualProb());
+    const pIsRep = Array.from({ length: 16 }, () => makeDualProb());
+    const pIsSrep = Array.from({ length: 16 }, () => makeDualProb());
+    const pRepG0 = Array.from({ length: 16 }, () => makeDualProb());
+    const pRepG1 = Array.from({ length: 16 }, () => makeDualProb());
+    const pRepG2 = Array.from({ length: 16 }, () => makeDualProb());
+    const pLitTree = makeBitTree(8);
+    const pLenTree = makeBitTree(6);
+    const pDistSlot = makeBitTree(5);
+
+    const reps = [1, 1, 1, 1];
+    let totalBits = 0;
+    const tokens = [];
+    const steps = [];
+
+    for (let idx = 0; idx < rawTokens.length; idx++) {
+      const t = rawTokens[idx];
+      const ps = t.pos & 15;
+      let cost = 0;
+      let desc = '';
+      let activeRep = -1;
+
+      if (t.kind === 'LIT') {
+        cost += dpCostAndUpdate(pIsMatch[ps], 0);
+        for (const b of utf8Bytes(t.ch)) {
+          cost += dpTreeCostAndUpdate(pLitTree, 8, b);
+        }
+        desc = `Позиция <code>${t.pos}</code> (<code>pos_state=${ps}</code>): выгодного совпадения нет — кодируем литерал <code>${escHtml(formatChar(t.ch))}</code> за <code>${cost.toFixed(2)}</code> бит.`;
+      } else if (t.kind === 'SREP') {
+        cost += dpCostAndUpdate(pIsMatch[ps], 1);
+        cost += dpCostAndUpdate(pIsRep[ps], 1);
+        cost += dpCostAndUpdate(pRepG0[ps], 0);
+        cost += dpCostAndUpdate(pIsSrep[ps], 1);
+        activeRep = 0;
+        desc = `Позиция <code>${t.pos}</code>: <strong>Short-Rep (SREP)</strong> — 1 символ на дистанции <code>rep0=${t.dist}</code> без кодирования длины (<code>${cost.toFixed(2)}</code> бит).`;
+      } else if (t.kind === 'REP') {
+        cost += dpCostAndUpdate(pIsMatch[ps], 1);
+        cost += dpCostAndUpdate(pIsRep[ps], 1);
+        if (t.repIdx === 0) {
+          cost += dpCostAndUpdate(pRepG0[ps], 0);
+          cost += dpCostAndUpdate(pIsSrep[ps], 0);
+        } else {
+          cost += dpCostAndUpdate(pRepG0[ps], 1);
+          if (t.repIdx === 1) {
+            cost += dpCostAndUpdate(pRepG1[ps], 0);
+          } else {
+            cost += dpCostAndUpdate(pRepG1[ps], 1);
+            cost += dpCostAndUpdate(pRepG2[ps], t.repIdx === 2 ? 0 : 1);
+          }
+        }
+        cost += dpTreeCostAndUpdate(pLenTree, 6, Math.min(t.len - 2, 63));
+        activeRep = t.repIdx;
+        const d = reps[t.repIdx];
+        reps.splice(t.repIdx, 1);
+        reps.unshift(d);
+        desc = `Позиция <code>${t.pos}</code>: <strong>REP${t.repIdx}</strong> — повтор дистанции <code>d=${t.dist}</code> длиной <code>len=${t.len}</code> за <code>${cost.toFixed(2)}</code> бит. Дистанция поднимается в <code>rep0</code>.`;
+      } else {
+        cost += dpCostAndUpdate(pIsMatch[ps], 1);
+        cost += dpCostAndUpdate(pIsRep[ps], 0);
+        cost += dpTreeCostAndUpdate(pLenTree, 6, Math.min(t.len - 2, 63));
+        const slot = Math.min(31, Math.floor(Math.log2(Math.max(1, t.dist))));
+        cost += dpTreeCostAndUpdate(pDistSlot, 5, slot) + Math.max(0, slot - 1);
+        reps.pop();
+        reps.unshift(t.dist);
+        activeRep = 0;
+        desc = `Позиция <code>${t.pos}</code>: <strong>MATCH(d=${t.dist}, len=${t.len})</strong> за <code>${cost.toFixed(2)}</code> бит. Новая дистанция сдвигает стек <code>rep0..rep3</code>.`;
+      }
+
+      totalBits += cost;
+      const tok = { ...t, bits: cost, posState: ps };
+      tokens.push(tok);
+      steps.push({
+        tokIndex: idx,
+        tok,
+        posState: ps,
+        repsSnap: reps.slice(),
+        activeRep,
+        cumBits: totalBits,
+        desc
+      });
+    }
+
+    const reconstructed = decodeLzTokens(tokens);
+    return {
+      chars,
+      mode,
+      tokens,
+      steps,
+      totalBits,
+      losslessOk: reconstructed === str
+    };
+  }
+
+  // ======================== PIPELINE v0.30.0 PROFILES ========================
+  const PRECOMP_ALL = [
+    'NS-Deflate (Preflate)',
+    'PNG-2D (Subtract-Green + Paeth/MED)',
+    'NS-JPEG (SOF0/SOF2 DCT)',
+    'NS-WAV-LPC (Mid-Side + LPC)',
+    'NS-MP3 (Layer III Repacker)',
+    'NS-GGUF (Q4_K/Q6_K + Float32 Planar)',
+    'BCJ-Planar (x86-64/ARM64)',
+    'BMP RGB Planar'
+  ];
+
+  const PROFILES = [
+    {
+      id: 'text',
+      name: 'Текст / Код / JSON',
+      ext: '.txt .rs .json .csv .log',
+      precomp: [],
+      lrm: 'Активен (окно 8 МБ)',
+      chunking: 'Content-Aware (адаптивные чанки)',
+      engine: 'Auto: BWT-NS v3 или LZ-DualProb',
+      engineChip: 'green',
+      entropy: 'DualProb RC + Q20 SSE',
+      container: 'NSCA Stream Solid + CRC32',
+      detail: 'Для чистого текста, HTML и ДНК автовыбор обычно предпочитает BWT-NS v3 (группировка контекстов через SA-IS BWT + адаптивный барьер). Для исходного кода, JSON и структурированных логов часто побеждает LZ-DualProb (GetOptimum + rep0..3). LRM 8M заранее выносит дальние повторы.',
+      bypassPrecomp: true,
+      bypassLrm: false,
+      kv: [
+        ['Слой Precomp', 'Пропущен (сырой текст)'],
+        ['Дальние повторы', 'LRM 8M (до 8 МБ)'],
+        ['Основной движок', 'BWT-NS v3 ↔ LZ-DualProb'],
+        ['Выбор движка', 'Авто по реальному весу блока']
+      ]
+    },
+    {
+      id: 'office',
+      name: 'DOCX / XLSX / PDF',
+      ext: '.docx .xlsx .pptx .pdf .zip',
+      precomp: ['NS-Deflate (Preflate)'],
+      lrm: 'Активен после распаковки XML',
+      chunking: 'По секциям + XML-поток',
+      engine: 'LZ-DualProb GetOptimum / BWT-NS v3',
+      engineChip: 'green',
+      entropy: 'DualProb RC + коррекция Preflate',
+      container: 'NSCA Stream Solid + CRC32',
+      detail: 'NS-Deflate биективно разбирает сжатые Deflate-потоки внутри офисных документов и PDF, сохраняя минимальный поток коррекций (Preflate) для 100% побитового восстановления. Раскрытый XML и шрифты затем сжимаются в solid-потоке намного плотнее исходного ZIP/Deflate.',
+      bypassPrecomp: false,
+      bypassLrm: false,
+      kv: [
+        ['Precomp', 'NS-Deflate (Preflate)'],
+        ['Гарантия', '100% побитовый roundtrip'],
+        ['Основной движок', 'LZ-DualProb / BWT-NS v3'],
+        ['Типичный эффект', '−20%…−65% от размера DOCX/XLSX']
+      ]
+    },
+    {
+      id: 'png',
+      name: 'PNG изображения',
+      ext: '.png',
+      precomp: ['NS-Deflate (Preflate)', 'PNG-2D (Subtract-Green + Paeth/MED)'],
+      lrm: 'Опционально (для атласов/спрайтов)',
+      chunking: 'Планарные каналы R/G/B/A',
+      engine: 'LZ-DualProb GetOptimum',
+      engineChip: 'purple',
+      entropy: 'DualProb RC + 16 pos_state',
+      container: 'NSCA Stream Solid + CRC32',
+      detail: 'PNG-2D распаковывает IDAT, применяет декорреляцию каналов (Subtract-Green), перестраивает пиксели в планарный вид и использует 2D-предикторы (Paeth / MED). Остатки предсказания с низкой энтропией передаются в LZ-DualProb.',
+      bypassPrecomp: false,
+      bypassLrm: false,
+      kv: [
+        ['Precomp', 'PNG-2D + NS-Deflate'],
+        ['Преобразование', 'Subtract-Green + Planar + MED'],
+        ['Основной движок', 'LZ-DualProb GetOptimum'],
+        ['Гарантия', 'Побитовое восстановление PNG']
+      ]
+    },
+    {
+      id: 'jpeg',
+      name: 'JPEG фотографии',
+      ext: '.jpg .jpeg',
+      precomp: ['NS-JPEG (SOF0/SOF2 DCT)'],
+      lrm: 'Минимальный (DCT-коэффициенты)',
+      chunking: 'По сканам / компонентам YCbCr',
+      engine: 'LZ-DualProb / Контекстный RC',
+      engineChip: 'purple',
+      entropy: 'DualProb RC по DCT-контекстам',
+      container: 'NSCA Stream Solid + CRC32',
+      detail: 'NS-JPEG декодирует Хаффман-поток Baseline (SOF0) и Progressive (SOF2) JPEG до квантованных DCT-коэффициентов и переупаковывает их адаптивным DualProb RC без единой потери качества или метаданных EXIF.',
+      bypassPrecomp: false,
+      bypassLrm: true,
+      kv: [
+        ['Precomp', 'NS-JPEG (SOF0 / SOF2)'],
+        ['Уровень работы', 'DCT-коэффициенты (lossless)'],
+        ['Метаданные EXIF', 'Сохраняются побайтно'],
+        ['Типичный эффект', '−15%…−25% от размера JPG']
+      ]
+    },
+    {
+      id: 'wav',
+      name: 'WAV аудио (PCM)',
+      ext: '.wav (16/24-bit PCM)',
+      precomp: ['NS-WAV-LPC (Mid-Side + LPC)'],
+      lrm: 'Пропущен (аудио-остатки)',
+      chunking: 'Покадровый LPC-поток',
+      engine: 'LZ-DualProb / Rice-DualProb',
+      engineChip: 'purple',
+      entropy: 'DualProb RC по остаткам LPC',
+      container: 'NSCA Stream Solid + CRC32',
+      detail: 'NS-WAV-LPC переводит стереоканалы в Mid-Side и строит линейное предсказание (LPC) для 16- и 24-битного PCM. Вместо полных сэмплов кодируются только малые ошибки предсказания, что даёт сжатие уровня специализированных аудиокодеков.',
+      bypassPrecomp: false,
+      bypassLrm: true,
+      kv: [
+        ['Precomp', 'NS-WAV-LPC (16/24-bit)'],
+        ['Декорреляция', 'Mid-Side + Linear Prediction'],
+        ['Основной движок', 'DualProb RC по остаткам'],
+        ['Гарантия', '100% lossless PCM']
+      ]
+    },
+    {
+      id: 'mp3',
+      name: 'MP3 аудио',
+      ext: '.mp3 (MPEG-1 Layer III)',
+      precomp: ['NS-MP3 (Layer III Repacker)'],
+      lrm: 'Пропущен',
+      chunking: 'По фреймам MP3',
+      engine: 'DualProb RC',
+      engineChip: 'purple',
+      entropy: 'Контекстный DualProb RC',
+      container: 'NSCA Stream Solid + CRC32',
+      detail: 'Биективный репакер NS-MP3 разбирает фреймы MPEG-1 Layer III (side info + Huffman-данные) и перекодирует их более сильной вероятностной моделью DualProb с точным восстановлением исходного MP3-файла.',
+      bypassPrecomp: false,
+      bypassLrm: true,
+      kv: [
+        ['Precomp', 'NS-MP3 Repacker'],
+        ['Формат', 'MPEG-1 Layer III'],
+        ['Основной движок', 'DualProb RC'],
+        ['Гарантия', 'Побитовое восстановление MP3']
+      ]
+    },
+    {
+      id: 'gguf',
+      name: 'GGUF нейросети (LLM)',
+      ext: '.gguf (Q4_K / Q6_K / F32)',
+      precomp: ['NS-GGUF (Q4_K/Q6_K + Float32 Planar)'],
+      lrm: 'Активен на метаданных и тензорах',
+      chunking: 'По тензорам и битовым плоскостям',
+      engine: 'LZ-DualProb GetOptimum',
+      engineChip: 'purple',
+      entropy: 'DualProb RC',
+      container: 'NSCA Stream Solid + CRC32',
+      detail: 'NS-GGUF разделяет квантованные блоки Q4_K / Q6_K и тензоры Float32 на отдельные планарные потоки (экспоненты, масштабы, кванты), устраняя перемешивание разнородных байтов перед подачей в LZ-DualProb.',
+      bypassPrecomp: false,
+      bypassLrm: false,
+      kv: [
+        ['Precomp', 'NS-GGUF (Q4_K, Q6_K, F32)'],
+        ['Трансформация', 'Разделение масштабов и плоскостей'],
+        ['Основной движок', 'LZ-DualProb GetOptimum'],
+        ['Гарантия', 'Побитовое восстановление весов']
+      ]
+    },
+    {
+      id: 'exe',
+      name: 'Исполняемые EXE / DLL',
+      ext: '.exe .dll .so .bin',
+      precomp: ['BCJ-Planar (x86-64/ARM64)'],
+      lrm: 'Активен (8 МБ)',
+      chunking: 'Content-Aware по секциям (.text/.rdata)',
+      engine: 'LZ-DualProb GetOptimum',
+      engineChip: 'purple',
+      entropy: 'DualProb RC + 16 pos_state',
+      container: 'NSCA Stream Solid + CRC32',
+      detail: 'BCJ-Planar нормализует относительные адреса переходов CALL/JMP (x86-64 / ARM64) в абсолютные, превращая разные байты одинаковых вызовов в повторяющиеся последовательности. Content-Aware Chunking отделяет код от ресурсов.',
+      bypassPrecomp: false,
+      bypassLrm: false,
+      kv: [
+        ['Precomp', 'BCJ-Planar (x86-64 / ARM64)'],
+        ['Чанкинг', 'Content-Aware по секциям'],
+        ['Основной движок', 'LZ-DualProb GetOptimum'],
+        ['Дальние повторы', 'LRM 8M']
+      ]
+    },
+    {
+      id: 'mp4',
+      name: 'MP4 / Видео / Шифротекст',
+      ext: '.mp4 .mkv .zst .7z',
+      precomp: [],
+      lrm: 'Пропущен (высокая энтропия)',
+      chunking: 'Быстрый блок без рекомпрессии',
+      engine: 'Fast RAW (Store)',
+      engineChip: 'amber',
+      entropy: 'Bypass (без потерь времени)',
+      container: 'NSCA Stream + CRC32 (+ AEAD)',
+      detail: 'Для уже сжатого видео или зашифрованных файлов адаптивный детектор мгновенно определяет высокую энтропию и переключает блок в режим Fast RAW — без лишней нагрузки на CPU и без раздувания архива.',
+      bypassPrecomp: true,
+      bypassLrm: true,
+      kv: [
+        ['Precomp', 'Пропущен'],
+        ['Дальние повторы', 'Пропущен'],
+        ['Основной движок', 'Fast RAW (Store)'],
+        ['Плюс', 'Максимальная скорость записи']
+      ]
+    }
+  ];
+
+  // ======================== PRESETS ========================
+  const PRESETS = {
+    banana: 'bananabanana_cabana_bananabanana_cabana_bananabanana_cabana_bananabanana_cabana_bananabanana',
+    abab: 'abababababababababababababababababababab_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcd',
+    rust: 'fn compress_block(src: &[u8], out: &mut Vec<u8>) -> Result<usize> {\n  let mut out_len = encode_block(src, out)?;\n  if out_len >= src.len() { return encode_raw(src, out); }\n  Ok(out_len)\n}\nfn decompress_block(src: &[u8], out: &mut Vec<u8>) -> Result<usize> {\n  let mut out_len = decode_block(src, out)?;\n  Ok(out_len)\n}',
+    json: '{"items":[{"id":101,"engine":"bwt-ns","status":"ok"},{"id":102,"engine":"lz-dualprob","status":"ok"},{"id":103,"engine":"bwt-ns","status":"ok"},{"id":104,"engine":"lz-dualprob","status":"ok"},{"id":105,"engine":"bwt-ns","status":"ok"}]}',
+    log: '[2026-12-03 09:00:01] INFO worker=01 chunk=1024 engine=LZ-DualProb ratio=0.412\n[2026-12-03 09:00:02] INFO worker=01 chunk=1024 engine=LZ-DualProb ratio=0.410\n[2026-12-03 09:00:03] INFO worker=02 chunk=1024 engine=BWT-NS-v3 ratio=0.398\n[2026-12-03 09:00:04] INFO worker=02 chunk=1024 engine=BWT-NS-v3 ratio=0.395',
+    ru: 'NSComp v0.30.0 объединяет BWT-NS v3 с адаптивным барьером и LZ-DualProb с оптимальным DP-парсером. NSComp v0.30.0 автоматически выбирает лучший движок для каждого блока!',
+    emoji: '🧩🧩🧩🚀✨🧩🧩🚀✨🧩🧩🧩🚀✨🧩🧩🚀✨🧩🧩🧩'
   };
 
-  rebuild();
+  // ======================== APP STATE ========================
+  const state = {
+    tab: 'pipeline',
+    profileId: 'text',
+    text: '',
+    // BWT-NS v3
+    bwtSim: null,
+    bwtStep: 0,
+    bwtTimer: null,
+    // LZ-DualProb
+    lzOptSim: null,
+    lzGreedySim: null,
+    lzMode: 'dp',
+    lzStep: 0,
+    lzTimer: null
+  };
+
+  // DOM helpers
+  const $ = (id) => document.getElementById(id);
+
+  function stopTimers() {
+    if (state.bwtTimer) { clearInterval(state.bwtTimer); state.bwtTimer = null; $('bwtPlay').textContent = '▶ Старт'; }
+    if (state.lzTimer) { clearInterval(state.lzTimer); state.lzTimer = null; $('lzPlay').textContent = '▶ Старт'; }
+  }
+
+  // ======================== RENDER PIPELINE TAB ========================
+  function renderPipeline() {
+    const grid = $('profileGrid');
+    grid.innerHTML = PROFILES.map((p) => `
+      <button class="profile-btn ${p.id === state.profileId ? 'active' : ''}" data-profile="${p.id}">
+        <div class="profile-name">${escHtml(p.name)}</div>
+        <div class="profile-ext">${escHtml(p.ext)}</div>
+      </button>
+    `).join('');
+
+    grid.querySelectorAll('.profile-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.profileId = btn.dataset.profile;
+        renderPipeline();
+      });
+    });
+
+    const prof = PROFILES.find((p) => p.id === state.profileId) || PROFILES[0];
+
+    const stages = [
+      {
+        num: 'Шаг 1 · Вход',
+        title: prof.name,
+        chip: prof.ext,
+        chipCls: '',
+        desc: 'Анализ сигнатур (magic bytes), структуры и энтропии входного потока.',
+        active: true,
+        bypass: false
+      },
+      {
+        num: 'Шаг 2 · Precomp',
+        title: prof.bypassPrecomp ? 'Без Precomp' : 'Биективный Precomp',
+        chip: prof.precomp.length ? prof.precomp[0].split(' ')[0] : 'Bypass',
+        chipCls: prof.bypassPrecomp ? '' : 'green',
+        desc: prof.precomp.length ? prof.precomp.join(' + ') : 'Специализированный препроцессор не требуется.',
+        active: !prof.bypassPrecomp,
+        bypass: prof.bypassPrecomp
+      },
+      {
+        num: 'Шаг 3 · LRM 8M',
+        title: 'Long-Range Matcher',
+        chip: prof.bypassLrm ? 'Bypass' : 'Окно 8 МБ',
+        chipCls: prof.bypassLrm ? '' : 'purple',
+        desc: prof.lrm,
+        active: !prof.bypassLrm,
+        bypass: prof.bypassLrm
+      },
+      {
+        num: 'Шаг 4 · Chunking',
+        title: 'Разбиение на чанки',
+        chip: 'Content-Aware',
+        chipCls: '',
+        desc: prof.chunking,
+        active: true,
+        bypass: false
+      },
+      {
+        num: 'Шаг 5 · Движок',
+        title: 'Адаптивный кодек',
+        chip: prof.engine,
+        chipCls: prof.engineChip,
+        desc: prof.entropy,
+        active: true,
+        bypass: false
+      },
+      {
+        num: 'Шаг 6 · Контейнер',
+        title: 'NSCA + Защита',
+        chip: 'Argon2id + AEAD',
+        chipCls: 'green',
+        desc: prof.container + ' · ChaCha20-Poly1305 при заданном пароле.',
+        active: true,
+        bypass: false
+      }
+    ];
+
+    $('pipeFlow').innerHTML = stages.map((s) => `
+      <div class="pipe-stage ${s.bypass ? 'bypass-stage' : (s.active ? 'active-stage' : '')}">
+        <div class="pipe-num">${escHtml(s.num)}</div>
+        <div class="pipe-title">${escHtml(s.title)}</div>
+        <span class="pipe-chip ${s.chipCls}">${escHtml(s.chip)}</span>
+        <div class="pipe-desc">${escHtml(s.desc)}</div>
+      </div>
+    `).join('');
+
+    $('profDetailTitle').textContent = `Маршрут: ${prof.name}`;
+    $('profDetailBadge').textContent = prof.engine;
+    $('profDetailText').textContent = prof.detail;
+
+    $('precompTags').innerHTML = PRECOMP_ALL.map((name) => {
+      const on = prof.precomp.includes(name);
+      return `<span class="ptag ${on ? 'on' : ''}">${escHtml(name)}</span>`;
+    }).join('');
+
+    $('profKv').innerHTML = prof.kv.map(([k, v]) => `
+      <div class="kv-row"><span>${escHtml(k)}</span><span>${escHtml(v)}</span></div>
+    `).join('');
+  }
+
+  // ======================== RENDER SCOREBOARD ========================
+  function renderScoreboard() {
+    const chars = Array.from(state.text);
+    const n = chars.length;
+    const rawByteLen = utf8Bytes(state.text).length;
+    const rawBits = rawByteLen * 8;
+    const shBits = shannonBits(state.text);
+    const mtf = computeMtfStats(state.bwtSim ? state.bwtSim.bwt : state.text);
+
+    const bwtBits = state.bwtSim ? state.bwtSim.totalBits : 0;
+    const lzOptBits = state.lzOptSim ? state.lzOptSim.totalBits : 0;
+    const lzGrBits = state.lzGreedySim ? state.lzGreedySim.totalBits : 0;
+
+    $('inputStats').textContent = `${n} символов (Unicode) · ${rawByteLen} Б UTF-8 (${rawBits} бит RAW)`;
+
+    const fmtBpc = (bits) => n > 0 ? `${(bits / n).toFixed(2)} бит/симв` : '0.00 бит/симв';
+
+    $('sbBwtVal').textContent = `${bwtBits.toFixed(1)} бит`;
+    $('sbBwtSub').textContent = `${fmtBpc(bwtBits)} · ${state.bwtSim ? state.bwtSim.runChars.length : 0} RLE-серий`;
+
+    $('sbLzOptVal').textContent = `${lzOptBits.toFixed(1)} бит`;
+    $('sbLzOptSub').textContent = `${fmtBpc(lzOptBits)} · ${state.lzOptSim ? state.lzOptSim.tokens.length : 0} токенов`;
+
+    $('sbLzGreedyVal').textContent = `${lzGrBits.toFixed(1)} бит`;
+    $('sbLzGreedySub').textContent = `${fmtBpc(lzGrBits)} · ${state.lzGreedySim ? state.lzGreedySim.tokens.length : 0} токенов`;
+
+    $('sbMtfVal').textContent = `${mtf.mtfBits.toFixed(1)} бит`;
+    $('sbMtfSub').textContent = `нулей: ${mtf.zeros}/${mtf.total} · Σidx=${mtf.sumIdx}`;
+
+    $('sbShannonVal').textContent = `${shBits.toFixed(1)} бит`;
+    $('sbShannonSub').textContent = `${fmtBpc(shBits)} (без контекста)`;
+
+    // Auto-mode winner between BWT-NS v3 and LZ-DualProb GetOptimum
+    const bwtWins = n > 0 && bwtBits <= lzOptBits;
+    $('sbBwt').classList.toggle('winner', bwtWins);
+    $('sbLzOpt').classList.toggle('winner', n > 0 && !bwtWins);
+    $('winBwt').style.display = bwtWins ? 'inline-block' : 'none';
+    $('winLzOpt').style.display = (n > 0 && !bwtWins) ? 'inline-block' : 'none';
+
+    // Advantage banner
+    if (n === 0) {
+      $('advText').textContent = 'Введите текст или выберите пресет для сравнения движков.';
+      $('advPills').innerHTML = '';
+      return;
+    }
+    const bestBits = Math.min(bwtBits, lzOptBits);
+    const bestName = bwtWins ? 'BWT-NS v3' : 'LZ-DualProb (GetOptimum)';
+    const ratio = bestBits > 0 ? (rawBits / bestBits) : 0;
+    const saveRaw = rawBits > 0 ? ((1 - bestBits / rawBits) * 100) : 0;
+    const saveMtf = mtf.mtfBits > 0 ? ((1 - bestBits / mtf.mtfBits) * 100) : 0;
+    const saveSh = shBits > 0 ? ((1 - bestBits / shBits) * 100) : 0;
+    const saveGreedy = lzGrBits > 0 ? (lzGrBits - lzOptBits) : 0;
+
+    $('advText').innerHTML = `<strong>Преимущество NSComp Auto (${escHtml(bestName)}):</strong> ${bestBits.toFixed(1)} бит вместо ${rawBits} бит RAW (сжатие в <strong>${ratio.toFixed(2)}×</strong>).`;
+    const pills = [
+      `<span class="adv-pill">−${saveRaw.toFixed(1)}% к RAW</span>`,
+      saveMtf > 0
+        ? `<span class="adv-pill">−${saveMtf.toFixed(1)}% к классич. BWT+MTF</span>`
+        : `<span class="adv-pill neutral">${saveMtf.toFixed(1)}% к MTF</span>`,
+      saveSh > 0
+        ? `<span class="adv-pill">−${saveSh.toFixed(1)}% ниже Order-0 Шеннона</span>`
+        : `<span class="adv-pill neutral">короткий вход (Order-0: ${shBits.toFixed(1)}b)</span>`
+    ];
+    if (saveGreedy > 0.05) {
+      pills.push(`<span class="adv-pill">DP выиграл у Greedy −${saveGreedy.toFixed(1)} бит</span>`);
+    }
+    $('advPills').innerHTML = pills.join('');
+  }
+
+  // ======================== RENDER BWT-NS v3 TAB ========================
+  function renderBwtStep() {
+    const sim = state.bwtSim;
+    if (!sim) return;
+    const total = sim.steps.length;
+    const stepIdx = Math.max(0, Math.min(state.bwtStep, total));
+    state.bwtStep = stepIdx;
+    $('bwtStepLabel').textContent = `Шаг ${stepIdx} / ${total}`;
+
+    const cur = stepIdx > 0 ? sim.steps[stepIdx - 1] : null;
+    $('bwtOrigInfo').textContent = `${sim.srcChars.length} симв · primaryIdx = ${sim.primaryIndex}`;
+    $('bwtTransInfo').textContent = `${sim.bwtChars.length} симв → ${sim.runChars.length} RLE-серий`;
+
+    // Original tape (cap visual cells at 240 for crisp UI)
+    const maxVis = 240;
+    $('bwtOrigTape').innerHTML = sim.srcChars.slice(0, maxVis).map((c) =>
+      `<span class="cell">${escHtml(formatChar(c))}</span>`
+    ).join('') + (sim.srcChars.length > maxVis ? `<span class="cell">…+${sim.srcChars.length - maxVis}</span>` : '');
+
+    // BWT tape with current RLE run highlighted
+    const curStart = cur ? cur.runStart : -1;
+    const curEnd = cur ? cur.runStart + cur.runLen : -1;
+    $('bwtTransTape').innerHTML = sim.bwtChars.slice(0, maxVis).map((c, idx) => {
+      let cls = 'cell';
+      if (cur && idx >= curStart && idx < curEnd) cls += ' cur';
+      else if (cur && idx < curStart) cls += ' done';
+      return `<span class="${cls}">${escHtml(formatChar(c))}</span>`;
+    }).join('') + (sim.bwtChars.length > maxVis ? `<span class="cell">…+${sim.bwtChars.length - maxVis}</span>` : '');
+
+    // Fixed stack + barrier
+    if (!cur) {
+      $('bwtBarrierInfo').textContent = 'barrier = 0 · ewma_gap = 2.00 · last_after = —';
+      $('bwtFixedStrip').innerHTML = '<span style="color:var(--muted); font-size:0.82rem;">Стек fixed[] пуст — сделайте первый шаг.</span>';
+      $('bwtOpStream').innerHTML = '';
+      $('bwtSymStream').innerHTML = '';
+      $('bwtOpInfo').textContent = '0 токенов · 0.0 бит';
+      $('bwtSymInfo').textContent = '0 токенов · 0.0 бит';
+      $('bwtLog').innerHTML = 'Готово к пошаговой симуляции <strong>BWT-NS v3</strong>. Нажмите <code>▶</code> или <code>▶ Старт</code>.';
+      return;
+    }
+
+    $('bwtBarrierInfo').textContent = `barrier = ${cur.barrier} · ewma_gap = ${cur.ewmaGap.toFixed(2)} · last_after = ${cur.lastAfter ? formatChar(cur.lastAfter) : '—'} · unique = ${cur.fixedLen}`;
+
+    let fixedHtml = '';
+    for (let i = 0; i < cur.fixedSnap.length; i++) {
+      if (i === cur.barrier) {
+        fixedHtml += '<div class="barrier-line" title="Адаптивный барьер"></div>';
+      }
+      const cls = i === 0 ? 'fslot hi' : (i === cur.prevPos ? 'fslot prev' : 'fslot');
+      fixedHtml += `<div class="${cls}"><span class="fslot-idx">${i}</span><span class="fslot-ch">${escHtml(formatChar(cur.fixedSnap[i]))}</span></div>`;
+    }
+    if (cur.barrier >= cur.fixedSnap.length && cur.fixedSnap.length > 0) {
+      fixedHtml += '<div class="barrier-line" title="Адаптивный барьер"></div>';
+    }
+    $('bwtFixedStrip').innerHTML = fixedHtml;
+
+    const visOps = sim.opTokens.slice(0, cur.opCount);
+    const visSyms = sim.symTokens.slice(0, cur.symCount);
+    $('bwtOpInfo').textContent = `${visOps.length} токенов · ${cur.opBits.toFixed(1)} бит`;
+    $('bwtSymInfo').textContent = `${visSyms.length} токенов · ${cur.symBits.toFixed(1)} бит`;
+
+    $('bwtOpStream').innerHTML = visOps.slice(-120).map((t, idx, arr) =>
+      `<span class="tok ${t.kind} ${idx === arr.length - 1 ? 'cur-tok' : ''}">${escHtml(t.label)} <small>${t.bits.toFixed(1)}b</small></span>`
+    ).join('');
+
+    $('bwtSymStream').innerHTML = visSyms.slice(-120).map((t, idx, arr) =>
+      `<span class="tok ${t.kind} ${idx === arr.length - 1 ? 'cur-tok' : ''}">${escHtml(t.label)} <small>${t.bits.toFixed(1)}b</small></span>`
+    ).join('');
+
+    $('bwtLog').innerHTML = cur.desc;
+  }
+
+  // ======================== RENDER LZ-DUALPROB TAB ========================
+  function getActiveLzSim() {
+    return state.lzMode === 'dp' ? state.lzOptSim : state.lzGreedySim;
+  }
+
+  function renderLzStep() {
+    const sim = getActiveLzSim();
+    if (!sim) return;
+    const total = sim.steps.length;
+    const stepIdx = Math.max(0, Math.min(state.lzStep, total));
+    state.lzStep = stepIdx;
+    $('lzStepLabel').textContent = `Шаг ${stepIdx} / ${total}`;
+
+    // Comparison table
+    const opt = state.lzOptSim;
+    const gr = state.lzGreedySim;
+    $('lzCmpDpTok').textContent = opt ? opt.tokens.length : '—';
+    $('lzCmpDpBits').textContent = opt ? `${opt.totalBits.toFixed(1)} бит` : '—';
+    $('lzCmpGrTok').textContent = gr ? gr.tokens.length : '—';
+    $('lzCmpGrBits').textContent = gr ? `${gr.totalBits.toFixed(1)} бит` : '—';
+    if (opt && gr) {
+      const dTok = gr.tokens.length - opt.tokens.length;
+      const dBits = gr.totalBits - opt.totalBits;
+      $('lzCmpDeltaTok').textContent = (dTok >= 0 ? `−${dTok}` : `+${-dTok}`);
+      $('lzCmpDeltaBits').textContent = `${dBits >= 0 ? '−' : '+'}${Math.abs(dBits).toFixed(1)} бит`;
+    }
+
+    const cur = stepIdx > 0 ? sim.steps[stepIdx - 1] : null;
+    const reps = cur ? cur.repsSnap : [1, 1, 1, 1];
+    const activeRep = cur ? cur.activeRep : -1;
+
+    $('lzTapeInfo').textContent = `pos_state = ${cur ? cur.posState : 0} · lossless roundtrip: ${sim.losslessOk ? 'OK (100%)' : 'ERR'}`;
+    $('lzContextInfo').textContent = `pos_state (pos & 15): ${cur ? cur.posState : 0}`;
+
+    // Render tape with current token + source window highlight
+    const maxVis = 260;
+    const dstStart = cur ? cur.tok.pos : -1;
+    const dstEnd = cur ? cur.tok.pos + cur.tok.len : -1;
+    const srcStart = (cur && cur.tok.kind !== 'LIT') ? cur.tok.pos - cur.tok.dist : -1;
+    const srcEnd = (cur && cur.tok.kind !== 'LIT') ? srcStart + cur.tok.len : -1;
+
+    $('lzTape').innerHTML = sim.chars.slice(0, maxVis).map((c, idx) => {
+      let cls = 'cell';
+      if (cur && idx >= dstStart && idx < dstEnd) {
+        if (cur.tok.kind === 'LIT') cls += ' lit-dst';
+        else if (cur.tok.kind === 'MATCH') cls += ' match-dst';
+        else cls += ' rep-dst';
+      } else if (cur && idx >= srcStart && idx < srcEnd) {
+        cls += ' match-src';
+      } else if (cur && idx < dstStart) {
+        cls += ' done';
+      }
+      return `<span class="${cls}" title="pos=${idx}">${escHtml(formatChar(c))}</span>`;
+    }).join('') + (sim.chars.length > maxVis ? `<span class="cell">…+${sim.chars.length - maxVis}</span>` : '');
+
+    // Rep0..3 cards
+    $('lzRepGrid').innerHTML = reps.map((val, idx) => `
+      <div class="rep-card ${idx === activeRep ? 'active-rep' : ''}">
+        <div class="rep-card-lbl">rep${idx}</div>
+        <div class="rep-card-val">d = ${val}</div>
+      </div>
+    `).join('');
+
+    // Token stream
+    const visToks = sim.tokens.slice(0, stepIdx);
+    $('lzStreamInfo').textContent = `${visToks.length} токенов · ${cur ? cur.cumBits.toFixed(1) : '0.0'} бит`;
+    $('lzTokenStream').innerHTML = visToks.slice(-140).map((t, idx, arr) => {
+      let cls = 'lz-lit';
+      let label = '';
+      if (t.kind === 'LIT') { cls = 'lz-lit'; label = `LIT(${formatChar(t.ch)})`; }
+      else if (t.kind === 'MATCH') { cls = 'lz-match'; label = `M(d=${t.dist},l=${t.len})`; }
+      else if (t.kind === 'REP') { cls = 'lz-rep'; label = `REP${t.repIdx}(d=${t.dist},l=${t.len})`; }
+      else { cls = 'lz-srep'; label = `SREP(d=${t.dist})`; }
+      return `<span class="tok ${cls} ${idx === arr.length - 1 ? 'cur-tok' : ''}">${escHtml(label)} <small>${t.bits.toFixed(1)}b</small></span>`;
+    }).join('');
+
+    $('lzLog').innerHTML = cur
+      ? cur.desc
+      : `Готово к пошаговой симуляции <strong>LZ-DualProb (${state.lzMode === 'dp' ? 'GetOptimum DP' : 'Greedy'})</strong>. Нажмите <code>▶</code> или <code>▶ Старт</code>.`;
+  }
+
+  // ======================== REBUILD ALL SIMULATIONS ========================
+  function rebuildAll() {
+    stopTimers();
+    const raw = $('srcInput').value;
+    const clean = truncateCodePoints(raw, MAX_CODEPOINTS);
+    if (clean !== raw) $('srcInput').value = clean;
+    state.text = clean;
+
+    const useBwt = $('bwtToggle').checked;
+    const numCap = parseInt($('numCapSelect').value, 10) || 32;
+
+    state.bwtSim = buildBwtNsSimulation(state.text, useBwt, numCap);
+    state.lzOptSim = buildLzSimulation(state.text, 'dp');
+    state.lzGreedySim = buildLzSimulation(state.text, 'greedy');
+
+    state.bwtStep = Math.min(state.bwtSim.steps.length, 1);
+    state.lzStep = Math.min(getActiveLzSim().steps.length, 1);
+
+    renderScoreboard();
+    renderBwtStep();
+    renderLzStep();
+  }
+
+  // ======================== WIRE UI EVENTS ========================
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      stopTimers();
+      state.tab = btn.dataset.tab;
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${state.tab}`));
+    });
+  });
+
+  document.querySelectorAll('.preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.preset;
+      if (PRESETS[key] !== undefined) {
+        $('srcInput').value = PRESETS[key];
+        rebuildAll();
+      }
+    });
+  });
+
+  let inputDebounce = null;
+  $('srcInput').addEventListener('input', () => {
+    clearTimeout(inputDebounce);
+    inputDebounce = setTimeout(rebuildAll, 140);
+  });
+
+  $('bwtToggle').addEventListener('change', rebuildAll);
+  $('numCapSelect').addEventListener('change', rebuildAll);
+  $('lzModeSelect').addEventListener('change', () => {
+    stopTimers();
+    state.lzMode = $('lzModeSelect').value;
+    state.lzStep = Math.min(getActiveLzSim().steps.length, 1);
+    renderLzStep();
+  });
+
+  // BWT playback controls
+  $('bwtFirst').addEventListener('click', () => { stopTimers(); state.bwtStep = 0; renderBwtStep(); });
+  $('bwtPrev').addEventListener('click', () => { stopTimers(); state.bwtStep = Math.max(0, state.bwtStep - 1); renderBwtStep(); });
+  $('bwtNext').addEventListener('click', () => { stopTimers(); state.bwtStep = Math.min(state.bwtSim.steps.length, state.bwtStep + 1); renderBwtStep(); });
+  $('bwtLast').addEventListener('click', () => { stopTimers(); state.bwtStep = state.bwtSim.steps.length; renderBwtStep(); });
+  $('bwtPlay').addEventListener('click', () => {
+    if (state.bwtTimer) { stopTimers(); return; }
+    if (state.bwtStep >= state.bwtSim.steps.length) state.bwtStep = 0;
+    $('bwtPlay').textContent = '⏸ Пауза';
+    const ms = parseInt($('bwtSpeed').value, 10) || 420;
+    state.bwtTimer = setInterval(() => {
+      if (state.bwtStep >= state.bwtSim.steps.length) { stopTimers(); return; }
+      state.bwtStep++;
+      renderBwtStep();
+    }, ms);
+  });
+
+  // LZ playback controls
+  $('lzFirst').addEventListener('click', () => { stopTimers(); state.lzStep = 0; renderLzStep(); });
+  $('lzPrev').addEventListener('click', () => { stopTimers(); state.lzStep = Math.max(0, state.lzStep - 1); renderLzStep(); });
+  $('lzNext').addEventListener('click', () => { stopTimers(); state.lzStep = Math.min(getActiveLzSim().steps.length, state.lzStep + 1); renderLzStep(); });
+  $('lzLast').addEventListener('click', () => { stopTimers(); state.lzStep = getActiveLzSim().steps.length; renderLzStep(); });
+  $('lzPlay').addEventListener('click', () => {
+    if (state.lzTimer) { stopTimers(); return; }
+    const sim = getActiveLzSim();
+    if (state.lzStep >= sim.steps.length) state.lzStep = 0;
+    $('lzPlay').textContent = '⏸ Пауза';
+    const ms = parseInt($('lzSpeed').value, 10) || 420;
+    state.lzTimer = setInterval(() => {
+      if (state.lzStep >= sim.steps.length) { stopTimers(); return; }
+      state.lzStep++;
+      renderLzStep();
+    }, ms);
+  });
+
+  // Initial render
+  renderPipeline();
+  rebuildAll();
+})();
 </script>
 </body>
 </html>

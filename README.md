@@ -7,7 +7,7 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
 ## Key Features
 - **Hybrid `NS12` Compression Engine (`v0.30.0`, 100% backward-compatible with `v0.18–v0.29` and `NS11`):**
   - **Quantized LLM Weights (`GGUF`) → `NS-GGUF` (`mode = 9`, `v0.30.0`):**
-    - Self-detecting multi-threaded block codec for **`Q4_K`** (144 B superblocks, deterministic `q_zero` nibble context) and **`Q6_K`** (210 B superblocks, signed `FP16` scale + ZigZag `i8` + reconstructed 6-bit weights) — works across **all chunks** of multi-GB `.gguf` models without requiring a `"GGUF"` header (`16.5–18.3 MiB/s/core`, **2×+ more bytes saved than `7-Zip`** on `Qwen3.6-35B-Q4_K_M`!)
+    - Self-detecting multi-threaded block codec for **`Q4_K`** (144 B superblocks, deterministic `q_zero` nibble context) and **`Q6_K`** (210 B superblocks, signed `FP16` scale + ZigZag `i8` + reconstructed 6-bit weights) — works across **all chunks** of multi-GB `.gguf` models without requiring a `"GGUF"` header (`16.5–18.3 MiB/s/core`, **2×+ more bytes saved than `7-Zip`** on quantized `Q4_K_M` models!)
   - **Text / JSON / Code / Office / PDF / PNG / WAV / Float32 / x86-64 & ARM64 Code → `BWT-NS v3.1` (`mode = 7`, `mode = 8` Multi-Ray, `mode = 5`, `mode = 6`):**
     - BWT run-collapsing + `pos + 1` skip + tuned `NUM_CAP = 0` (Pre-LZP/XML) / `2` (text/JSON) / `3` (shuffled) / `5` (`BCJ-Planar` binary) + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + **Order-2 Markov `last_after2[prev2, prev]` + Order-1 `last_after[prev]`** priority scoring
     - **Q20 Logistic Mixers (`LogMix2/3/4`) + 17-point SSE** (`v0.28.0`) + adaptive binary tree `rank_bits[oct][node]` + 3-bit `r0_hist`/`run_hist`/`num_hist` + character-class `run_digit`/`run_cont`
@@ -16,7 +16,7 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
     - **`BCJ-Planar` (`mode = 5` x86-64 & `mode = 6` ARM64)**: bijectively extracts x86-64 `rel32` displacements (`E8/E9`, `0F 80..8F Jcc`, `48/4C 8D RIP-LEA`, `FF 15/25`, rejecting unlinked zero relocations & index tables via backward-call density) and **ARM64 `BL`/`B` (26-bit) + `ADRP` (21-bit)** into planar streams, all compressed with `BWT-NS v3.1` — beats `7-Zip` by **−6.74 MB (−5.50%)** on a 385 MB x86-64 DLL!
     - **`IEEE-754 Float32-Planar` (`v0.19`)**: bijective `rotate_left(1)` (aligning the full 8-bit exponent into 1 byte) + `Planar(4)` for neural weights, 3D meshes & scientific arrays, plus `Byte-Shuffle (stride 2/4/8/16)` + `Pre-BWT LZP(12)`
   - **Executables / Binaries / CUDA SASS / Tabular JSON → `LZ-DualProb GetOptimum` (`mode = 4`, `v0.25–v0.29`):**
-    - **Full DP Optimal Parser (`GetOptimum`)** over a 512-byte lookahead window with **Q20 `LogMix2` + 17-pt SSE + Order-1 `lit_prev`** (`lz_flags |= 4`), exact 6-fractional-bit `DualProb` price tables, **4-slot 8-byte `head8`** (enabled in both `Normal` and `Ultra` with a bounded 32 MiB ring `prev` window for 64 MiB blocks), **compound `Lit/Rep/Match + Lit + Rep0` bridges**, multi-window 128-bit GPU (`pos_states = 16`) detection, and **4-way FIFO `LRM` (with compressed LRM metadata `stream_flags |= 4`)** — beats `7-Zip -mx=9` even on 781 MB NVIDIA CUDA `18.dll` (**−3.95 MB**, **`340 MB/s`** decompression!) and on `12.json` (**−84.0 KB**)!
+    - **Full DP Optimal Parser (`GetOptimum`)** over a 512-byte lookahead window with **Q20 `LogMix2` + 17-pt SSE + Order-1 `lit_prev`** (`lz_flags |= 4`), exact 6-fractional-bit `DualProb` price tables, **4-slot 8-byte `head8`** (enabled in both `Normal` and `Ultra` with a bounded 32 MiB ring `prev` window for 64 MiB blocks), **compound `Lit/Rep/Match + Lit + Rep0` bridges**, multi-window 128-bit GPU (`pos_states = 16`) detection, and **4-way FIFO `LRM` (with compressed LRM metadata `stream_flags |= 4` and XOR-bridging `stream_flags |= 16`)** — beats `7-Zip` on large GPU binaries (`18.dll`: **−3.18%**, **`340 MB/s`** decompression!) and tabular JSON (`12.json`: **−3.56%**)!
     - UTF-8-safe binary block detector (`is_binary_block`), extended bijective x86-64 filter, 4-slot repeat distance cache (`rep0..rep3` + 1-byte `rep0_short`), `pos & 3` / `pos & 15` alignment contexts, `match_byte` literal tree, `hash3 + hash4 + hash8` matchfinder, and `align_probs` LSB-first distance bits
   - **Shared 64-bit Adaptive Binary Range Coder (`DualProb`)** (`>> 4` fast + `>> 7` slow, 0 bytes of frequency tables)
   - **Transparent `GZIP / Deflate / Zlib / Multi-Chunk PNG / JPEG / WAV / BMP` Precomp (`v0.15`–`v0.29`):**
@@ -35,50 +35,56 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
 
 ## Prior Art & How `BWT-NS` Differs
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms:
-- **Distance Coding** ([Edgar Binder, 2000; reviewed in Sebastian Deorowicz's dissertation, 2003, p. 51](https://sun.aei.polsl.pl/~sdeor/pub/deo03.pdf#page=59)) already introduced looking forward after `BWT` and, in one variant, counting only unfilled positions.
+- **Distance Coding** ([Edgar Binder, 2000; reviewed in Sebastian Deorowicz's dissertation, 2003, p. 51](https://web.archive.org/web/20230601000000/https://sun.aei.polsl.pl/~sdeor/pub/deo03.pdf#page=59)) already introduced looking forward after `BWT` and, in one variant, counting only unfilled positions.
 - **Distance Coding with escapes** ([Travis Gagie & Giovanni Manzini, 2008](https://www.di.unipmn.it/TechnicalReports/TR-INF-2008-03-02-UNIPMN.pdf#page=12)) explored skipping expensive long distances by emitting the escaped symbol together with its preceding run length when it returns.
 
 **How `BWT-NS` differs:** a close repeat claims an exact free slot in the short `numbers` window, while a distant repeat derives a free exact lower bound (**`barrier`**) from the upper edge of `numbers` and stores it alongside the symbol in the `symbols` waiting queue. At every intermediate step, symbols with `barrier >= pos` are pruned at zero bit cost (yielding 0-bit resolutions when `eligible.len() == 1`), and open candidates are ranked by `(pos - barrier) + ewma_gap[ch]` + Order-2/Order-1 Markov `last_after2[prev2, prev]` / `last_after[prev]`.
 
-## Benchmarks (`v0.26–v0.29` vs `7-Zip`)
+## Benchmarks (`v0.30.0` vs `7-Zip`, `WinRAR`, and `ZIP`)
 
-### Real-World Multi-GB Benchmarks (`v0.29–v0.30`, 1-click Explorer Context Menu vs `7-Zip`)
+### 26-File Mixed Real-World Corpus (`23.51 GiB`, default `Normal` preset)
+Sizes reported in KiB (matching Windows Explorer) across 26 anonymized real-world files (`PDF`, `DOCX`, `XLSX`, `JSON`, `EXE`, `DLL`, `JPG`, `ISO`, `PST`):
+- **Total:** `23.51 GiB` raw → **`11.90 GiB`** in `NSComp` vs `14.14 GiB` in `7-Zip` (**−2.24 GiB / −15.87%**), `13.69 GiB` in `WinRAR` (**−1.79 GiB / −13.10%**), and `21.12 GiB` in `ZIP` (**−9.23 GiB / −43.68%**).
+- **Per-file wins:** **24 / 26** vs `7-Zip`, **24 / 26** vs `WinRAR`, **25 / 26** vs `ZIP`.
+
+| File | Raw (KiB) | `ZIP` (KiB) | `WinRAR` (KiB) | `7-Zip` (KiB) | **`NSComp v0.30`** (KiB) | vs `7-Zip` |
+|---|---:|---:|---:|---:|---:|---:|
+| `1.pdf` | 22 391 | 19 712 | 18 875 | 18 572 | **15 763** | **−15.12%** |
+| `2.pdf` | 75 092 | 75 110 | 48 780 | **48 565** | 48 891 | +0.67% |
+| `3.pdf` | 30 537 | 28 922 | 28 803 | 28 799 | **25 647** | **−10.94%** |
+| `4.pdf` | 20 467 | 17 918 | 17 180 | 16 946 | **14 537** | **−14.22%** |
+| `5.docx` | 4 771 | 4 507 | 4 419 | 4 412 | **3 516** | **−20.31%** |
+| `6.docx` | 8 333 | 8 072 | 8 054 | 8 046 | **4 432** | **−44.92%** |
+| `7.json` | 66 923 | 13 101 | 10 401 | 9 320 | **7 664** | **−17.77%** |
+| `8.json` | 17 528 | 2 112 | 1 757 | 1 508 | **1 389** | **−7.89%** |
+| `9.json` | 37 544 | 2 956 | 2 198 | 2 200 | **1 921** | **−12.68%** |
+| `10.json` | 32 984 | 2 398 | 2 090 | 2 143 | **1 765** | **−17.64%** |
+| `11.json` | 33 177 | 738 | 352 | 422 | **239** | **−43.36%** |
+| `12.json` | 17 238 | 2 226 | 1 721 | 1 516 | **1 462** | **−3.56%** |
+| `13.xlsx` | 9 102 | 4 276 | 2 699 | 2 579 | **1 307** | **−49.32%** |
+| `14.xlsx` | 13 545 | 1 237 | 746 | 616 | **400** | **−35.06%** |
+| `15.xlsx` | 15 443 | 1 967 | 1 316 | 824 | **740** | **−10.19%** |
+| `16.exe` | 335 768 | 335 710 | 335 768 | 335 633 | **305 281** | **−9.04%** |
+| `17.exe` | 1 085 318 | 1 085 506 | 1 080 077 | 1 078 458 | **644 507** | **−40.24%** |
+| `18.dll` | 763 272 | 279 493 | 136 551 | 117 568 | **113 830** | **−3.18%** |
+| `19.dll` | 376 776 | 168 227 | 130 760 | 119 713 | **109 264** | **−8.73%** |
+| `20.jpg` | 12 414 | 12 403 | 12 320 | 12 291 | **11 089** | **−9.78%** |
+| `21.jpg` | 38 597 | 35 176 | 33 383 | 32 695 | **24 269** | **−25.77%** |
+| `22.jpg` | 6 796 | 6 784 | 6 797 | 6 783 | **5 761** | **−15.07%** |
+| `23.iso` | 8 543 886 | 8 368 248 | 8 248 317 | 8 234 778 | **8 041 590** | **−2.35%** |
+| `24.pst` | 11 534 745 | 10 126 997 | 2 674 645 | 3 197 266 | **1 597 131** | **−50.05%** |
+| `24.exe` | 818 728 | 816 679 | 817 890 | **816 580** | 818 359 | +0.22% |
+| `25.exe` | 731 012 | 730 552 | 731 012 | 729 912 | **674 770** | **−7.55%** |
+| **Total (26 files)** | **24 652 387** | **22 151 027** | **14 356 911** | **14 828 145** | **12 475 524** | **−15.87%** |
+
+### Additional Multi-GB Workloads (vs `7-Zip`)
 
 | Workload | Raw Size | `7-Zip` | **`NSComp v0.30.0`** | vs `7-Zip` |
 |---|---:|---:|---:|---:|
-| **`skpress_2021.pst`** (Outlook mailbox) | `11.00 GiB` | `3.05 GiB` (`3 197 266 KB`) | **`1.52 GiB` (`1 597 476 KB`)** | **`−1.53 GiB` (−50.04%, 2.00× smaller!)** |
-| **7× Outlook `.pst` Mailboxes** (`2018–2024`) | `43.76 GiB` | `9.72 GiB` (`10 192 744 KB`) | **`5.52 GiB` (`5 783 799 KB`)** | **`−4.20 GiB` (−43.26%!)** |
-| **Rust + Tauri + Svelte Project** (`20 880` files) | `9.74 GiB` | `985.16 MiB` (`1 008 804 KB`) | **`893.11 MiB` (`914 543 KB`)** | **`−92.05 MiB` (−9.34%)** *(214.8 MiB/s CRC32)* |
-| **`mmproj-Qwen3.6-35B-A3B-BF16.gguf`** (`BF16`) | `861.0 MiB` | `600.2 MiB` (`614 603 KB`) | **`563.4 MiB` (`576 878 KB`)** | **`−36.84 MiB` (−6.14%)** |
-| **`Qwen3.6-35B-A3B-Q4_K_M.gguf`** (`Q4_K_M`) | `19.71 GiB` | `19.19 GiB` (`20 125 258 KB`) | **`18.66 GiB` (`19 569 018 KB`)** | **`−543.2 MiB`** *(1.05 GiB saved, **2.02×** `7-Zip`!)* |
-
-### 22-File Mixed Real-World Corpus (`3.10 GB`, vs `7-Zip -mx=9`, `-b 32`)
-Across 22 mixed real-world files (JSON, PDF, DOCX, XLSX, EXE, DLL, JPG), **`NSComp`** achieves a **clean sweep of `22 / 22` (`100%`) wins** over **`7-Zip -mx=9`** and saves **`−288.7 MB` (`−15.24%`)** in total archive size (`1 605.3 MB` vs `1 894.0 MB`, further improved in `v0.28–v0.29` with `Q20 LogMix + SSE`):
-
-| File | Raw | `7-Zip` | **`NSComp v0.26`** | vs `7-Zip` |
-|---|---:|---:|---:|---:|
-| `11.json` | 33.97 MB | 431 KB | **155 KB** (`NS`) | **−64.11%** *(2.8× smaller)* |
-| `6.docx` *(PNG-heavy)* | 8.53 MB | 8.24 MB | **5.04 MB** (`PNG-2D NS`) | **−38.78%** *(−3.19 MB!)* |
-| `14.xlsx` | 13.87 MB | 630 KB | **437 KB** (`NS`) | **−30.73%** |
-| `21.jpg` *(9250×13225)* | 39.52 MB | 33.48 MB | **24.85 MB** (`NS-JPEG`) | **−25.77%** *(−8.63 MB!)* |
-| `17.exe` | 1 111.4 MB | 1 104.3 MB | **884.6 MB** (`LRM+PRE`) | **−19.90%** *(−219.8 MB)* |
-| `7.json` | 68.53 MB | 9.54 MB | **7.66 MB** (`NS v3`) | **−19.76%** *(−1.89 MB)* |
-| `5.docx` *(WIC PNG+JPG)* | 4.88 MB | 4.52 MB | **3.71 MB** (`NS-Preflate+JPEG`) | **−17.97%** *(−812 KB)* |
-| `9.json` | 38.44 MB | 2.25 MB | **1.85 MB** (`NS`) | **−17.74%** |
-| `10.json` | 33.78 MB | 2.19 MB | **1.81 MB** (`NS`) | **−17.37%** |
-| `22.jpg` *(4000×5333)* | 6.96 MB | 6.95 MB | **5.90 MB** (`NS-JPEG`) | **−15.06%** *(−1.05 MB)* |
-| `1.pdf` | 22.93 MB | 19.02 MB | **16.23 MB** (`NS+PRE+JPEG`) | **−14.63%** *(−2.78 MB)* |
-| `4.pdf` | 20.96 MB | 17.35 MB | **14.98 MB** (`LZ+PRE+JPEG`) | **−13.68%** *(−2.37 MB)* |
-| `3.pdf` | 31.27 MB | 29.49 MB | **26.28 MB** (`LZ+PRE+JPEG`) | **−10.90%** *(−3.21 MB)* |
-| `20.jpg` *(6533×4355)* | 12.71 MB | 12.58 MB | **11.35 MB** (`NS-JPEG`) | **−9.78%** *(−1.23 MB)* |
-| `16.exe` | 343.8 MB | 343.7 MB | **312.3 MB** (`LRM+PRE`) | **−9.13%** *(−31.4 MB)* |
-| `8.json` | 17.95 MB | 1.54 MB | **1.41 MB** (`LZ-Opt`) | **−8.51%** *(−131 KB)* |
-| `15.xlsx` | 15.81 MB | 843 KB | **778 KB** (`NS v3 cap=0`) | **−7.74%** *(−65.3 KB!)* |
-| `19.dll` (x86-64) | 385.8 MB | 122.59 MB | **115.84 MB** (`BCJ-Planar NS v3`) | **−5.50%** *(−6.74 MB!)* |
-| `13.xlsx` | 9.32 MB | 2.64 MB | **2.55 MB** (`NS+PRE`) | **−3.39%** |
-| `18.dll` (CUDA) | 781.6 MB | 120.39 MB | **116.44 MB** (`LZ-Opt+LRM`) | **−3.28%** *(−3.95 MB, 340 MB/s!)* |
-| `12.json` | 17.65 MB | 1.55 MB | **1.51 MB** (`LZ-Opt`) | **−2.62%** *(−40.6 KB!)* |
-| `2.pdf` | 76.89 MB | 49.73 MB | **49.62 MB** (`NS+PRE+JPEG`) | **−0.21%** |
+| 7× Outlook `.pst` Mailboxes | `43.76 GiB` | `9.72 GiB` | **`5.52 GiB`** | **`−4.20 GiB` (−43.26%)** |
+| Application Repository (`20 880` files) | `9.74 GiB` | `985.2 MiB` | **`893.1 MiB`** | **`−92.1 MiB` (−9.34%)** |
+| Quantized LLM Weights (`Q4_K_M .gguf`) | `19.71 GiB` | `19.19 GiB` | **`18.66 GiB`** | **`−543.2 MiB`** *(2.02× more bytes saved)* |
+| Multimodal Projector (`BF16 .gguf`) | `861.0 MiB` | `600.2 MiB` | **`563.4 MiB`** | **`−36.8 MiB` (−6.14%)** |
 
 ## Build & Run
 

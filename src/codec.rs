@@ -7568,9 +7568,10 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                     best_owned = Some(p_ns);
                 }
 
-                // На числовых/табличных текстах (где BWT-NS >= 7% размера, напр. 12.json) проверяем LZ-DualProb GetOptimum
+                // На числовых/табличных текстах (где BWT-NS >= 7% размера, напр. 12.json, ruleset_3.json)
+                // проверяем LZ-DualProb GetOptimum (в Auto — после быстрого отсева по выборке 2×256 КиБ).
                 if !is_bin
-                    && n <= 20 * 1024 * 1024
+                    && (mode == CompressMode::Ultra || n <= 32 * 1024 * 1024)
                     && best_len * 100 >= n * 7
                     && (mode == CompressMode::Ultra || lz_dp_candidate_promising(data, lz_level))
                 {

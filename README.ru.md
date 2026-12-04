@@ -116,6 +116,5 @@ cargo build --release
 ```
 
 ## Документация
-- `docs/article_habr.md` — история создания `NSComp` (от таблицы в Excel до многодвижкового архиватора)
 - `docs/ALGORITHM.md` — техническая спецификация `BWT-NS`, `NS12` и `NSCA`
 - `docs/visualizer.html` — интерактивный пошаговый визуализатор `BWT-NS` (`NS12`)

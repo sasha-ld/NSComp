@@ -106,6 +106,5 @@ cargo build --release
 ```
 
 ## Documentation
-- `docs/article_habr.md` — origin story of `NSComp` (from an Excel puzzle to a multi-engine archiver, Russian)
 - `docs/ALGORITHM.md` — public technical specification of `BWT-NS`, `NS12`, and `NSCA`
 - `docs/visualizer.html` — interactive visualizer of the `numbers + symbols` algorithm

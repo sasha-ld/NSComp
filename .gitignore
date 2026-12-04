@@ -15,3 +15,8 @@
 *.zip
 Cargo.lock
 docs/manual.html
+docs/article_*.md
+docs/assets/
+docs/ns-excel.png
+docs/ns-queues.jpg
+docs/nscomp-article-cover.jpg

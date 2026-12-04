@@ -4,6 +4,9 @@
 //! контекстный DualProb Range Coder (с точными ограничениями max_abs таблиц, временной
 //! и межканальной корреляцией).
 
+use crate::entropy::{
+    dec_dp12, enc_dp12, read_varint, write_varint, DualProb12, RangeDecoder, RangeEncoder,
+};
 use crate::ns_mp3_tables::{HUFFMAN_TABLES, SCALE_FACTOR_BAND_INDICES, SCALE_FACTOR_SIZES};
 use std::sync::OnceLock;
 
@@ -16,173 +19,58 @@ const SAMPLERATES_M1: [usize; 4] = [44100, 48000, 32000, 0];
 // --- DualProb Range Coder ---
 
 #[derive(Clone, Copy)]
-struct DualProb {
-    fast: u16,
-    slow: u16,
-}
+struct DualProb(DualProb12);
 
 impl DualProb {
     #[inline]
     fn new() -> Self {
-        Self { fast: 2048, slow: 2048 }
-    }
-    #[inline]
-    fn prob(&self) -> u32 {
-        (((self.fast as u32) + (self.slow as u32)) >> 1).clamp(1, 4095)
-    }
-    #[inline]
-    fn update(&mut self, bit: u32) {
-        if bit == 0 {
-            self.fast += (4096 - self.fast) >> 4;
-            self.slow += (4096 - self.slow) >> 7;
-        } else {
-            self.fast -= self.fast >> 4;
-            self.slow -= self.slow >> 7;
-        }
+        Self(DualProb12::new(2048))
     }
 }
 
-struct RcEnc {
-    low: u64,
-    range: u32,
-    cache: u8,
-    cache_size: u64,
-    out: Vec<u8>,
-}
+struct RcEnc(RangeEncoder);
 
 impl RcEnc {
     fn new(cap: usize) -> Self {
-        Self { low: 0, range: 0xFFFF_FFFF, cache: 0, cache_size: 1, out: Vec::with_capacity(cap) }
-    }
-    #[inline]
-    fn shift_low(&mut self) {
-        let low_hi = (self.low >> 32) as u32;
-        if (self.low as u32) < 0xFF00_0000 || low_hi != 0 {
-            let mut temp = self.cache;
-            loop {
-                self.out.push(temp.wrapping_add(low_hi as u8));
-                temp = 0xFF;
-                self.cache_size -= 1;
-                if self.cache_size == 0 {
-                    break;
-                }
-            }
-            self.cache = ((self.low as u32) >> 24) as u8;
-        }
-        self.cache_size += 1;
-        self.low = ((self.low as u32) << 8) as u64;
+        Self(RangeEncoder::with_capacity(cap))
     }
     #[inline]
     fn enc_bit(&mut self, p: &mut DualProb, bit: u32) {
-        let prob = p.prob();
-        let bound = (self.range >> 12) * prob;
-        if bit == 0 {
-            self.range = bound;
-        } else {
-            self.low += bound as u64;
-            self.range -= bound;
-        }
-        p.update(bit);
-        while self.range < 0x0100_0000 {
-            self.range <<= 8;
-            self.shift_low();
-        }
+        enc_dp12::<true>(&mut self.0, &mut p.0, bit != 0);
     }
     #[inline]
     fn enc_raw(&mut self, bit: u32) {
-        self.range >>= 1;
-        if bit != 0 {
-            self.low += self.range as u64;
-        }
-        if self.range < 0x0100_0000 {
-            self.range <<= 8;
-            self.shift_low();
-        }
+        self.0.encode_direct((bit != 0) as usize, 1);
     }
     #[inline]
     fn enc_bits(&mut self, val: u32, nbits: u32) {
-        for i in (0..nbits).rev() {
-            self.enc_raw((val >> i) & 1);
-        }
+        self.0.encode_direct(val as usize, nbits as usize);
     }
-    fn finish(mut self) -> Vec<u8> {
-        for _ in 0..5 {
-            self.shift_low();
-        }
-        self.out
+    fn finish(self) -> Vec<u8> {
+        self.0.finish()
     }
 }
 
-struct RcDec<'a> {
-    data: &'a [u8],
-    pos: usize,
-    range: u32,
-    code: u32,
-}
+struct RcDec<'a>(RangeDecoder<'a>);
 
 impl<'a> RcDec<'a> {
     fn new(data: &'a [u8]) -> Result<Self, String> {
         if data.len() < 5 {
             return Err("Повреждённый поток NS-MP3 (меньше 5 байт)".into());
         }
-        let mut code = 0u32;
-        for &b in &data[..5] {
-            code = (code << 8) | (b as u32);
-        }
-        Ok(Self { data, pos: 5, range: 0xFFFF_FFFF, code })
-    }
-    #[inline]
-    fn next_byte(&mut self) -> u32 {
-        if self.pos < self.data.len() {
-            let b = self.data[self.pos] as u32;
-            self.pos += 1;
-            b
-        } else {
-            0
-        }
+        Ok(Self(RangeDecoder::new(data)?))
     }
     #[inline]
     fn dec_bit(&mut self, p: &mut DualProb) -> u32 {
-        let prob = p.prob();
-        let bound = (self.range >> 12) * prob;
-        let bit;
-        if self.code < bound {
-            self.range = bound;
-            bit = 0;
-        } else {
-            self.code -= bound;
-            self.range -= bound;
-            bit = 1;
-        }
-        p.update(bit);
-        while self.range < 0x0100_0000 {
-            self.range <<= 8;
-            self.code = (self.code << 8) | self.next_byte();
-        }
-        bit
+        u32::from(dec_dp12::<true>(&mut self.0, &mut p.0))
     }
     #[inline]
     fn dec_raw(&mut self) -> u32 {
-        self.range >>= 1;
-        let bit = if self.code >= self.range {
-            self.code -= self.range;
-            1
-        } else {
-            0
-        };
-        if self.range < 0x0100_0000 {
-            self.range <<= 8;
-            self.code = (self.code << 8) | self.next_byte();
-        }
-        bit
+        self.0.decode_direct(1) as u32
     }
     #[inline]
     fn dec_bits(&mut self, nbits: u32) -> u32 {
-        let mut v = 0u32;
-        for _ in 0..nbits {
-            v = (v << 1) | self.dec_raw();
-        }
-        v
+        self.0.decode_direct(nbits as usize) as u32
     }
 }
 
@@ -1018,31 +906,6 @@ fn untranspose_bytes(src: &[u8], stride: usize) -> Vec<u8> {
         }
     }
     out
-}
-
-fn write_varint(out: &mut Vec<u8>, mut v: usize) {
-    while v >= 0x80 {
-        out.push(((v as u8) & 0x7F) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, String> {
-    let mut v = 0usize;
-    let mut sh = 0u32;
-    loop {
-        if *pos >= data.len() || sh >= 63 {
-            return Err("Неожиданный конец varint в NS-MP3".into());
-        }
-        let b = data[*pos];
-        *pos += 1;
-        v |= ((b & 0x7F) as usize) << sh;
-        if (b & 0x80) == 0 {
-            return Ok(v);
-        }
-        sh += 7;
-    }
 }
 
 fn pack_aux(out: &mut Vec<u8>, raw: &[u8]) {

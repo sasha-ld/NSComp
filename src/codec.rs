@@ -1,3 +1,4 @@
+use crate::entropy::{AdapProb, DualProb16 as DualProb, RangeDecoder, RangeEncoder, read_varint, write_varint};
 use crc32fast::Hasher as Crc32;
 use flate2::{Decompress, FlushDecompress, Status};
 use preflate_rs::{preflate_whole_deflate_stream, recreate_whole_deflate_stream, PreflateConfig};
@@ -492,6 +493,90 @@ fn byte_shuffle_decode(data: &[u8], stride: usize) -> Vec<u8> {
     out
 }
 
+// --- Биективный префильтр 16-bit LE Delta + ZigZag + Planar(2) (shuf_code = 7) для x-ray/mr/16-bit сенсоров ---
+fn byte_order0_entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 8.0;
+    }
+    let mut cnt = [0u32; 256];
+    for &b in data {
+        cnt[b as usize] += 1;
+    }
+    let tf = data.len() as f64;
+    let mut h = 0.0f64;
+    for &c in &cnt {
+        if c > 0 {
+            let p = (c as f64) / tf;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
+fn delta16_planar_encode(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let pairs = n / 2;
+    let tail = n & 1;
+    let mut out = vec![0u8; n];
+    let (hi_plane, lo_rest) = out.split_at_mut(pairs);
+    let mut prev = 0u16;
+    for i in 0..pairs {
+        let cur = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]);
+        let d = cur.wrapping_sub(prev) as i16;
+        prev = cur;
+        let zz = ((d << 1) ^ (d >> 15)) as u16;
+        hi_plane[i] = (zz >> 8) as u8;
+        lo_rest[i] = zz as u8;
+    }
+    if tail == 1 {
+        lo_rest[pairs] = data[n - 1];
+    }
+    out
+}
+
+fn delta16_planar_decode(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let pairs = n / 2;
+    let tail = n & 1;
+    let mut out = vec![0u8; n];
+    let hi_plane = &data[..pairs];
+    let lo_rest = &data[pairs..];
+    let mut prev = 0u16;
+    for i in 0..pairs {
+        let zz = ((hi_plane[i] as u16) << 8) | (lo_rest[i] as u16);
+        let d = ((zz >> 1) ^ (0u16.wrapping_sub(zz & 1))) as i16;
+        let cur = prev.wrapping_add(d as u16);
+        prev = cur;
+        let le = cur.to_le_bytes();
+        out[i * 2] = le[0];
+        out[i * 2 + 1] = le[1];
+    }
+    if tail == 1 {
+        out[n - 1] = lo_rest[pairs];
+    }
+    out
+}
+
+fn is_delta16_block(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 16_384 {
+        return false;
+    }
+    let sl = n.min(65_536) & !1;
+    let off = ((n - sl) / 2) & !1;
+    let sample = &data[off..off + sl];
+    let h_raw = byte_order0_entropy(sample);
+    let h_s2 = stride_delta_entropy(sample, 2);
+    let enc = delta16_planar_encode(sample);
+    let pairs = sl / 2;
+    let h_d16 = byte_order0_entropy(&enc);
+    let h_hi = byte_order0_entropy(&enc[..pairs]);
+    let h_lo = byte_order0_entropy(&enc[pairs..]);
+    // 16-bit LE плавный сигнал: дельта+ZigZag резко снижает энтропию относительно сырых байт,
+    // не проигрывает побайтовой stride-2 дельте, а старшая плоскость намного разреженнее младшей.
+    h_d16 + 0.60 < h_raw && h_d16 <= h_s2 + 0.10 && h_hi + 1.0 < h_lo
+}
+
 // --- Биективный префильтр IEEE-754 Float32: rotate_left(1) совмещает всю 8-битную экспоненту в 1 байт + Planar(4) ---
 fn is_float32_block(data: &[u8]) -> bool {
     let n = data.len();
@@ -874,6 +959,10 @@ fn apply_bwt_prefilters(data: &[u8]) -> (Vec<u8>, u8, u8) {
             // IEEE-754 Float32: rotate_left(1) + Planar(4) (shuf_code = 5)
             work_buf = Some(float32_planar_encode(data));
             flags |= 5 << 3;
+        } else if is_delta16_block(data) {
+            // 16-bit LE Delta + ZigZag + Planar(2) (shuf_code = 7) для x-ray/mr/16-bit сенсоров
+            work_buf = Some(delta16_planar_encode(data));
+            flags |= 7 << 3;
         } else {
             // Byte-Shuffle (stride 2/4/8/16) только для бинарных блоков (не ломает 2-байтный русский UTF-8!)
             let stride = choose_byte_shuffle_stride(data);
@@ -916,44 +1005,6 @@ fn wrap_filtered_payload(flags: u8, esc: u8, filtered_len: usize, inner: &[u8]) 
     }
     out.extend_from_slice(inner);
     out
-}
-
-fn write_varint(out: &mut Vec<u8>, mut val: usize) {
-    loop {
-        let mut b = (val & 0x7F) as u8;
-        val >>= 7;
-        if val != 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if val == 0 {
-            break;
-        }
-    }
-}
-
-fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, String> {
-    let mut val = 0usize;
-    let mut shift = 0u32;
-    loop {
-        if *pos >= data.len() {
-            return Err("Неожиданный конец файла при чтении varint".into());
-        }
-        let b = data[*pos];
-        *pos += 1;
-        let digit = usize::from(b & 0x7F);
-        if digit > usize::MAX >> shift {
-            return Err("Слишком большой varint".into());
-        }
-        val |= digit << shift;
-        if (b & 0x80) == 0 {
-            return Ok(val);
-        }
-        shift += 7;
-        if shift >= usize::BITS {
-            return Err("Слишком большой varint".into());
-        }
-    }
 }
 
 fn normalize_freqs(counts: &[usize]) -> Vec<u16> {
@@ -2148,186 +2199,7 @@ fn encode_bwt_ns_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
     payload
 }
 
-// --- NS12: Адаптивный бинарный Range Coder (DualProb) + BWT-NS v2 (NUM_CAP=5 + last_after) ---
-struct RangeEncoder {
-    low: u64,
-    range: u32,
-    cache: u8,
-    cache_size: u64,
-    out: Vec<u8>,
-}
-
-impl RangeEncoder {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            low: 0,
-            range: u32::MAX,
-            cache: 0,
-            cache_size: 1,
-            out: Vec::with_capacity(cap),
-        }
-    }
-
-    #[inline]
-    fn shift_low(&mut self) {
-        let low_hi = (self.low >> 32) as u32;
-        if low_hi != 0 || (self.low as u32) < 0xFF00_0000 {
-            let mut temp = self.cache;
-            loop {
-                self.out.push(temp.wrapping_add(low_hi as u8));
-                temp = 0xFF;
-                self.cache_size -= 1;
-                if self.cache_size == 0 {
-                    break;
-                }
-            }
-            self.cache = ((self.low as u32) >> 24) as u8;
-        }
-        self.cache_size += 1;
-        self.low = ((self.low as u32) << 8) as u64;
-    }
-
-    #[inline]
-    fn encode_bit(&mut self, bit: bool, prob: u16) {
-        let bound = (self.range >> 12) * (prob as u32);
-        if bit {
-            self.range = bound;
-        } else {
-            self.low += bound as u64;
-            self.range -= bound;
-        }
-        while self.range < 0x0100_0000 {
-            self.range <<= 8;
-            self.shift_low();
-        }
-    }
-
-    #[inline]
-    fn encode_direct(&mut self, val: usize, nbits: usize) {
-        for i in (0..nbits).rev() {
-            self.range >>= 1;
-            if ((val >> i) & 1) != 0 {
-                self.low += self.range as u64;
-            }
-            while self.range < 0x0100_0000 {
-                self.range <<= 8;
-                self.shift_low();
-            }
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        for _ in 0..5 {
-            self.shift_low();
-        }
-        self.out
-    }
-}
-
-struct RangeDecoder<'a> {
-    data: &'a [u8],
-    ptr: usize,
-    range: u32,
-    code: u32,
-}
-
-impl<'a> RangeDecoder<'a> {
-    fn new(data: &'a [u8]) -> Result<Self, String> {
-        if data.len() < 5 {
-            return Err("Повреждённый RangeCoder-поток".into());
-        }
-        let mut code = 0u32;
-        for i in 0..5 {
-            code = (code << 8) | (data[i] as u32);
-        }
-        Ok(Self {
-            data,
-            ptr: 5,
-            range: u32::MAX,
-            code,
-        })
-    }
-
-    #[inline]
-    fn read_byte(&mut self) -> u8 {
-        if self.ptr < self.data.len() {
-            let b = self.data[self.ptr];
-            self.ptr += 1;
-            b
-        } else {
-            self.ptr = self.ptr.saturating_add(1);
-            0
-        }
-    }
-
-    #[inline]
-    fn decode_bit(&mut self, prob: u16) -> bool {
-        let bound = (self.range >> 12) * (prob as u32);
-        let bit = if self.code < bound {
-            self.range = bound;
-            true
-        } else {
-            self.code -= bound;
-            self.range -= bound;
-            false
-        };
-        while self.range < 0x0100_0000 {
-            self.range <<= 8;
-            self.code = (self.code << 8) | (self.read_byte() as u32);
-        }
-        bit
-    }
-
-    #[inline]
-    fn decode_direct(&mut self, nbits: usize) -> usize {
-        let mut val = 0usize;
-        for _ in 0..nbits {
-            self.range >>= 1;
-            val <<= 1;
-            if self.code >= self.range {
-                self.code -= self.range;
-                val |= 1;
-            }
-            while self.range < 0x0100_0000 {
-                self.range <<= 8;
-                self.code = (self.code << 8) | (self.read_byte() as u32);
-            }
-        }
-        val
-    }
-}
-
-#[derive(Clone, Copy)]
-struct DualProb {
-    fast: u16, // 16-bit (шаг >> 4)
-    slow: u16, // 16-bit (шаг >> 7)
-}
-
-impl DualProb {
-    #[inline]
-    const fn new(init12: u16) -> Self {
-        let v = init12 << 4;
-        Self { fast: v, slow: v }
-    }
-
-    #[inline]
-    fn prob(&self) -> u16 {
-        let p = ((self.fast as u32 + self.slow as u32) >> 5) as u16;
-        p.clamp(1, 4095)
-    }
-
-    #[inline]
-    fn update(&mut self, bit: bool) {
-        if bit {
-            self.fast += ((65535u32 - self.fast as u32) >> 4) as u16;
-            self.slow += ((65535u32 - self.slow as u32) >> 7) as u16;
-        } else {
-            self.fast -= self.fast >> 4;
-            self.slow -= self.slow >> 7;
-        }
-    }
-}
-
+// --- NS12: Адаптивный бинарный Range Coder (DualProb из crate::entropy) + BWT-NS v2 (NUM_CAP=5 + last_after) ---
 #[inline]
 fn rank_octave(rem: usize) -> usize {
     (32 - ((rem + 2) as u32).leading_zeros() - 2) as usize
@@ -2723,15 +2595,121 @@ fn encode_bwt_ns_v2_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
     payload
 }
 
+fn select_eligible_sym_idx(
+    items: &mut [u64; 256],
+    el_len: usize,
+    rank: usize,
+    ctx: &str,
+) -> Result<usize, String> {
+    if rank >= el_len {
+        return Err(format!("Повреждённый поток {}: ранг вне диапазона", ctx));
+    }
+    let chosen_item = match rank {
+        0 => {
+            let mut m0 = items[0];
+            for &v in &items[1..el_len] {
+                if v < m0 {
+                    m0 = v;
+                }
+            }
+            m0
+        }
+        1 => {
+            let mut m0 = u64::MAX;
+            let mut m1 = u64::MAX;
+            for &v in &items[..el_len] {
+                if v < m0 {
+                    m1 = m0;
+                    m0 = v;
+                } else if v < m1 {
+                    m1 = v;
+                }
+            }
+            m1
+        }
+        2 => {
+            let mut m0 = u64::MAX;
+            let mut m1 = u64::MAX;
+            let mut m2 = u64::MAX;
+            for &v in &items[..el_len] {
+                if v < m0 {
+                    m2 = m1;
+                    m1 = m0;
+                    m0 = v;
+                } else if v < m1 {
+                    m2 = m1;
+                    m1 = v;
+                } else if v < m2 {
+                    m2 = v;
+                }
+            }
+            m2
+        }
+        3 => {
+            let mut m0 = u64::MAX;
+            let mut m1 = u64::MAX;
+            let mut m2 = u64::MAX;
+            let mut m3 = u64::MAX;
+            for &v in &items[..el_len] {
+                if v < m0 {
+                    m3 = m2;
+                    m2 = m1;
+                    m1 = m0;
+                    m0 = v;
+                } else if v < m1 {
+                    m3 = m2;
+                    m2 = m1;
+                    m1 = v;
+                } else if v < m2 {
+                    m3 = m2;
+                    m2 = v;
+                } else if v < m3 {
+                    m3 = v;
+                }
+            }
+            m3
+        }
+        _ => {
+            let (_, nth, _) = items[..el_len].select_nth_unstable(rank);
+            *nth
+        }
+    };
+    Ok((chosen_item & 0xFF) as usize)
+}
+
+fn find_num_slot_raw_idx(numbers: &[usize], cur_pos: usize, target_v: usize) -> Option<usize> {
+    let mut v = 0usize;
+    for (i, &slot) in numbers.iter().enumerate() {
+        if slot == cur_pos + 1 {
+            continue;
+        }
+        if v == target_v {
+            return Some(i);
+        }
+        v += 1;
+    }
+    None
+}
+
 fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
-    decompress_block_bwt_ns_inner(data, pos, orig_n, false)
+    decompress_block_bwt_ns_inner(data, pos, orig_n, false, false)
 }
 
 fn decompress_block_bwt_ns_v31(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
-    decompress_block_bwt_ns_inner(data, pos, orig_n, true)
+    decompress_block_bwt_ns_inner(data, pos, orig_n, true, false)
 }
 
-fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, use_q20_sse: bool) -> Result<Vec<u8>, String> {
+fn decompress_block_bwt_ns_v32(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    decompress_block_bwt_ns_inner(data, pos, orig_n, true, true)
+}
+
+fn decompress_block_bwt_ns_inner(
+    data: &[u8],
+    pos: &mut usize,
+    orig_n: usize,
+    use_q20_sse: bool,
+    use_v32: bool,
+) -> Result<Vec<u8>, String> {
     if *pos >= data.len() {
         return Err("Неожиданный конец заголовка префильтров NS12".into());
     }
@@ -2788,10 +2766,12 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
             let cap = if (flags & 0x80) != 0 { 3usize } else { 5usize };
             (cap, flags & 0x3F)
         };
-        let bwt = if use_q20_sse {
-            decode_bwt_ns_v3_stream_impl::<true>(&mut rc, m, mask, n, num_cap)?
+        let bwt = if use_v32 {
+            decode_bwt_ns_v3_stream_impl::<AdapProb, true, true>(&mut rc, m, mask, n, num_cap)?
+        } else if use_q20_sse {
+            decode_bwt_ns_v3_stream_impl::<DualProb, true, false>(&mut rc, m, mask, n, num_cap)?
         } else {
-            decode_bwt_ns_v3_stream_impl::<false>(&mut rc, m, mask, n, num_cap)?
+            decode_bwt_ns_v3_stream_impl::<DualProb, false, false>(&mut rc, m, mask, n, num_cap)?
         };
         let work = bwt_decode(&bwt, primary);
         return undo_bwt_prefilters(work, clean_flags, esc, orig_n);
@@ -2804,7 +2784,11 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
         }
     }
 
-    let mut fixed = vec![-1i16; m];
+    let mut fixed = Vec::new();
+    fixed
+        .try_reserve_exact(m)
+        .map_err(|_| "Недостаточно памяти для распаковки BWT-NS v2".to_string())?;
+    fixed.resize(m, -1i16);
     let mut numbers: Vec<usize> = Vec::with_capacity(NUM_CAP_V2 + 3);
     let mut free_ptr = 0usize;
     let mut prev_pos = [-1i32; 256];
@@ -2818,7 +2802,9 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
     let mut prev_ch = 0u8;
     let mut prev_had_run = false;
     let mut prev_was_num = false;
-    let mut bwt = Vec::with_capacity(n);
+    let mut bwt = Vec::new();
+    bwt.try_reserve_exact(n)
+        .map_err(|_| "Недостаточно памяти для распаковки BWT-NS v2".to_string())?;
 
     for cur_pos in 0..m {
         while numbers.len() <= NUM_CAP_V2 + 1 && free_ptr < m {
@@ -2831,6 +2817,9 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
         let ch: u8 = if !from_sym {
             fixed[cur_pos] as u8
         } else {
+            if numbers.is_empty() {
+                return Err("Повреждённый поток BWT-NS v2: пустая очередь numbers".into());
+            }
             numbers.remove(0);
 
             let la = last_after[prev_ch as usize];
@@ -2855,61 +2844,15 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
                 }
             }
 
+            if el_len == 0 {
+                return Err("Повреждённый поток BWT-NS v2: пустой список кандидатов".into());
+            }
+
             let chosen_sym_idx = if el_len == 1 {
                 (items[0] & 0xFF) as usize
             } else {
                 let rank = model.decode_rank(&mut rc, el_len, &mut r0_hist);
-                let chosen_item = match rank {
-                    0 => {
-                        let mut m0 = items[0];
-                        for j in 1..el_len {
-                            let v = items[j];
-                            if v < m0 { m0 = v; }
-                        }
-                        m0
-                    }
-                    1 => {
-                        let mut m0 = u64::MAX;
-                        let mut m1 = u64::MAX;
-                        for j in 0..el_len {
-                            let v = items[j];
-                            if v < m0 { m1 = m0; m0 = v; }
-                            else if v < m1 { m1 = v; }
-                        }
-                        m1
-                    }
-                    2 => {
-                        let mut m0 = u64::MAX;
-                        let mut m1 = u64::MAX;
-                        let mut m2 = u64::MAX;
-                        for j in 0..el_len {
-                            let v = items[j];
-                            if v < m0 { m2 = m1; m1 = m0; m0 = v; }
-                            else if v < m1 { m2 = m1; m1 = v; }
-                            else if v < m2 { m2 = v; }
-                        }
-                        m2
-                    }
-                    3 => {
-                        let mut m0 = u64::MAX;
-                        let mut m1 = u64::MAX;
-                        let mut m2 = u64::MAX;
-                        let mut m3 = u64::MAX;
-                        for j in 0..el_len {
-                            let v = items[j];
-                            if v < m0 { m3 = m2; m2 = m1; m1 = m0; m0 = v; }
-                            else if v < m1 { m3 = m2; m2 = m1; m1 = v; }
-                            else if v < m2 { m3 = m2; m2 = v; }
-                            else if v < m3 { m3 = v; }
-                        }
-                        m3
-                    }
-                    _ => {
-                        let (_, nth, _) = items[..el_len].select_nth_unstable(rank);
-                        *nth
-                    }
-                };
-                (chosen_item & 0xFF) as usize
+                select_eligible_sym_idx(&mut items, el_len, rank, "BWT-NS v2")?
             };
             let (c, _) = symbols.remove(chosen_sym_idx);
             fixed[cur_pos] = c as i16;
@@ -2947,8 +2890,11 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
                 let d_idx = depth.min(15);
                 let d_bit = BwtNsModel::dec_bit(&mut rc, &mut model.run_digit[d_idx]);
                 let digit = if d_bit { 2usize } else { 1usize };
-                extra += digit * weight;
-                weight <<= 1;
+                extra = extra.saturating_add(digit.saturating_mul(weight));
+                if bwt.len().saturating_add(extra) >= n && bwt.len().saturating_add(extra) > n {
+                    return Err("Повреждённый поток BWT-NS v2: длина серии превышает размер блока".into());
+                }
+                weight = weight.saturating_mul(2);
                 let cont = BwtNsModel::dec_bit(&mut rc, &mut model.run_cont[d_idx]);
                 if !cont {
                     break;
@@ -2959,6 +2905,9 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
         ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) / 4;
         prev_had_run = had_run;
 
+        if bwt.len().saturating_add(extra).saturating_add(1) > n {
+            return Err("Повреждённый поток BWT-NS v2: переполнение буфера BWT".into());
+        }
         for _ in 0..=extra {
             bwt.push(ch);
         }
@@ -2990,18 +2939,8 @@ fn decompress_block_bwt_ns_inner(data: &[u8], pos: &mut usize, orig_n: usize, us
                         break;
                     }
                 }
-                let mut v = 0usize;
-                let mut raw_i = 0usize;
-                for (i, &slot) in numbers.iter().enumerate() {
-                    if slot == cur_pos + 1 {
-                        continue;
-                    }
-                    if v == target_v {
-                        raw_i = i;
-                        break;
-                    }
-                    v += 1;
-                }
+                let raw_i = find_num_slot_raw_idx(&numbers, cur_pos, target_v)
+                    .ok_or_else(|| "Повреждённый поток BWT-NS v2: некорректный индекс NUM".to_string())?;
                 let target = numbers.remove(raw_i);
                 fixed[target] = ch as i16;
                 prev_was_num = true;
@@ -3203,29 +3142,65 @@ fn bwt_ns_v3_ch_class(c: u8) -> usize {
     }
 }
 
-struct BwtNsV3Model {
-    rank0: Vec<DualProb>,         // 6 * 8 * 4 = 192
-    rank1: Vec<DualProb>,         // 6 * 4 * 4 = 96
-    rank2: Vec<DualProb>,         // 6 * 4 = 24
-    rank3: Vec<DualProb>,         // 6 * 4 = 24
-    rank_oct: Vec<[DualProb; 7]>, // 6 * 4 = 24
-    rank_bits: [[DualProb; 128]; 7],
-    has_run_g: Vec<DualProb>,     // 2 * 4 * 8 = 64
-    has_run_ch: Vec<DualProb>,    // 256 * 8 = 2048
-    run_digit: Vec<DualProb>,     // 16 * 8 * 4 = 512
-    run_cont: Vec<DualProb>,      // 16 * 2 * 4 * 2 = 256
-    is_num_g: Vec<DualProb>,      // 2 * 2 * 8 * 6 = 192
-    is_num_ch: Vec<DualProb>,     // 256 * 4 = 1024
-    num_idx_u: Vec<DualProb>,     // 8 * 6 * 8 = 384
-    is_end_dp: [DualProb; 2],
+trait ProbCell: Copy {
+    fn new(init12: u16) -> Self;
+    fn prob(&self) -> u16;
+    fn update(&mut self, bit: bool);
+}
+
+impl ProbCell for DualProb {
+    #[inline(always)]
+    fn new(init12: u16) -> Self {
+        DualProb::new(init12)
+    }
+    #[inline(always)]
+    fn prob(&self) -> u16 {
+        DualProb::prob(self)
+    }
+    #[inline(always)]
+    fn update(&mut self, bit: bool) {
+        DualProb::update(self, bit);
+    }
+}
+
+impl ProbCell for AdapProb {
+    #[inline(always)]
+    fn new(init12: u16) -> Self {
+        AdapProb::new(init12)
+    }
+    #[inline(always)]
+    fn prob(&self) -> u16 {
+        AdapProb::prob(self)
+    }
+    #[inline(always)]
+    fn update(&mut self, bit: bool) {
+        AdapProb::update(self, bit);
+    }
+}
+
+struct BwtNsV3Model<P: ProbCell> {
+    rank0: Vec<P>,         // 6 * 8 * 4 = 192
+    rank1: Vec<P>,         // 6 * 4 * 4 = 96
+    rank2: Vec<P>,         // 6 * 4 = 24
+    rank3: Vec<P>,         // 6 * 4 = 24
+    rank_oct: Vec<[P; 7]>, // 6 * 4 = 24
+    rank_bits: [[P; 128]; 7],
+    has_run_g: Vec<P>,     // 2 * 4 * 8 = 64
+    has_run_ch: Vec<P>,    // 256 * 8 = 2048
+    run_digit: Vec<P>,     // 16 * 8 * 4 = 512
+    run_cont: Vec<P>,      // 16 * 2 * 4 * 2 = 256
+    is_num_g: Vec<P>,      // 2 * 2 * 8 * 6 = 192
+    is_num_ch: Vec<P>,     // 256 * 4 = 1024
+    num_idx_u: Vec<P>,     // 8 * 6 * 8 = 384
+    is_end_dp: [P; 2],
 
     // v3.1 Q20 LogMix + 17-pt SSE (аллоцируются только при Q20_SSE = true)
-    rank0_prev: Vec<DualProb>,
-    rank0_top: Vec<DualProb>,
-    rank0_o2: Vec<DualProb>,
-    rank1_prev: Vec<DualProb>,
-    has_run_prev: Vec<DualProb>,
-    is_num_gap: Vec<DualProb>,
+    rank0_prev: Vec<P>,
+    rank0_top: Vec<P>,
+    rank0_o2: Vec<P>,
+    rank1_prev: Vec<P>,
+    has_run_prev: Vec<P>,
+    is_num_gap: Vec<P>,
     mix_rank0: Vec<LogMix4>,
     mix_rank1: Vec<LogMix2>,
     mix_has_run3: Vec<LogMix3>,
@@ -3237,33 +3212,53 @@ struct BwtNsV3Model {
     sse_run_digit: Vec<SseRow>,
     sse_run_cont: Vec<SseRow>,
     sse_num_idx: Vec<SseRow>,
+
+    // v3.2: контекстный rank2+/rank_bits, короткие серии extra==1/2 по ch, num_idx по ch
+    rank2_prev: Vec<P>,
+    rank3_prev: Vec<P>,
+    mix_rank2: Vec<LogMix2>,
+    mix_rank3: Vec<LogMix2>,
+    sse_rank2: Vec<SseRow>,
+    sse_rank3: Vec<SseRow>,
+    sse_rank_oct: Vec<SseRow>,
+    rank_bits_v32: Vec<P>, // 4 * 7 * 128 = 3584
+    sse_rank_bits: Vec<SseRow>,
+    run_eq1_g: Vec<P>,     // 8 * 4 * 2 = 64
+    run_eq1_ch: Vec<P>,    // 256 * 2 = 512
+    mix_run_eq1: Vec<LogMix2>,    // 16
+    sse_run_eq1: Vec<SseRow>,     // 16
+    run_eq2_g: Vec<P>,     // 8 * 4 * 2 = 64
+    run_eq2_ch: Vec<P>,    // 256 * 2 = 512
+    mix_run_eq2: Vec<LogMix2>,    // 16
+    sse_run_eq2: Vec<SseRow>,     // 16
+    num_idx_ch: Vec<P>,    // 256 * 4 = 1024
 }
 
-impl BwtNsV3Model {
-    fn new(use_q20_sse: bool) -> Self {
+impl<P: ProbCell> BwtNsV3Model<P> {
+    fn new(use_q20_sse: bool, use_v32: bool) -> Self {
         let lut = log_lut();
         Self {
-            rank0: vec![DualProb::new(2048); 192],
-            rank1: vec![DualProb::new(1536); 96],
-            rank2: vec![DualProb::new(1280); 24],
-            rank3: vec![DualProb::new(1024); 24],
-            rank_oct: vec![[DualProb::new(2048); 7]; 24],
-            rank_bits: [[DualProb::new(2048); 128]; 7],
-            has_run_g: vec![DualProb::new(1024); 64],
-            has_run_ch: vec![DualProb::new(1024); 2048],
-            run_digit: vec![DualProb::new(2048); 512],
-            run_cont: vec![DualProb::new(1024); 256],
-            is_num_g: vec![DualProb::new(2048); 192],
-            is_num_ch: vec![DualProb::new(2048); 1024],
-            num_idx_u: vec![DualProb::new(1536); 384],
-            is_end_dp: [DualProb::new(32); 2],
+            rank0: vec![P::new(2048); 192],
+            rank1: vec![P::new(1536); 96],
+            rank2: vec![P::new(1280); 24],
+            rank3: vec![P::new(1024); 24],
+            rank_oct: vec![[P::new(2048); 7]; 24],
+            rank_bits: [[P::new(2048); 128]; 7],
+            has_run_g: vec![P::new(1024); 64],
+            has_run_ch: vec![P::new(1024); 2048],
+            run_digit: vec![P::new(2048); 512],
+            run_cont: vec![P::new(1024); 256],
+            is_num_g: vec![P::new(2048); 192],
+            is_num_ch: vec![P::new(2048); 1024],
+            num_idx_u: vec![P::new(1536); 384],
+            is_end_dp: [P::new(32); 2],
 
-            rank0_prev: if use_q20_sse { vec![DualProb::new(2048); 1024] } else { Vec::new() },
-            rank0_top: if use_q20_sse { vec![DualProb::new(2048); 512] } else { Vec::new() },
-            rank0_o2: if use_q20_sse { vec![DualProb::new(2048); 1024] } else { Vec::new() },
-            rank1_prev: if use_q20_sse { vec![DualProb::new(1536); 512] } else { Vec::new() },
-            has_run_prev: if use_q20_sse { vec![DualProb::new(1024); 512] } else { Vec::new() },
-            is_num_gap: if use_q20_sse { vec![DualProb::new(2048); 1536] } else { Vec::new() },
+            rank0_prev: if use_q20_sse { vec![P::new(2048); 1024] } else { Vec::new() },
+            rank0_top: if use_q20_sse { vec![P::new(2048); 512] } else { Vec::new() },
+            rank0_o2: if use_q20_sse { vec![P::new(2048); 1024] } else { Vec::new() },
+            rank1_prev: if use_q20_sse { vec![P::new(1536); 512] } else { Vec::new() },
+            has_run_prev: if use_q20_sse { vec![P::new(1024); 512] } else { Vec::new() },
+            is_num_gap: if use_q20_sse { vec![P::new(2048); 1536] } else { Vec::new() },
             mix_rank0: if use_q20_sse { vec![LogMix4::new(); 24] } else { Vec::new() },
             mix_rank1: if use_q20_sse { vec![LogMix2::new(832, 192); 12] } else { Vec::new() },
             mix_has_run3: if use_q20_sse { vec![LogMix3::new(480, 480, 128); 16] } else { Vec::new() },
@@ -3275,24 +3270,43 @@ impl BwtNsV3Model {
             sse_run_digit: if use_q20_sse { vec![SseRow::new(lut); 8] } else { Vec::new() },
             sse_run_cont: if use_q20_sse { vec![SseRow::new(lut); 8] } else { Vec::new() },
             sse_num_idx: if use_q20_sse { vec![SseRow::new(lut); 8] } else { Vec::new() },
+
+            rank2_prev: if use_v32 { vec![P::new(1280); 512] } else { Vec::new() },
+            rank3_prev: if use_v32 { vec![P::new(1024); 512] } else { Vec::new() },
+            mix_rank2: if use_v32 { vec![LogMix2::new(832, 192); 12] } else { Vec::new() },
+            mix_rank3: if use_v32 { vec![LogMix2::new(832, 192); 12] } else { Vec::new() },
+            sse_rank2: if use_v32 { vec![SseRow::new(lut); 12] } else { Vec::new() },
+            sse_rank3: if use_v32 { vec![SseRow::new(lut); 12] } else { Vec::new() },
+            sse_rank_oct: if use_v32 { vec![SseRow::new(lut); 7] } else { Vec::new() },
+            rank_bits_v32: if use_v32 { vec![P::new(2048); 4 * 7 * 128] } else { Vec::new() },
+            sse_rank_bits: if use_v32 { vec![SseRow::new(lut); 7] } else { Vec::new() },
+            run_eq1_g: if use_v32 { vec![P::new(2048); 64] } else { Vec::new() },
+            run_eq1_ch: if use_v32 { vec![P::new(2048); 512] } else { Vec::new() },
+            mix_run_eq1: if use_v32 { vec![LogMix2::new(512, 512); 16] } else { Vec::new() },
+            sse_run_eq1: if use_v32 { vec![SseRow::new(lut); 16] } else { Vec::new() },
+            run_eq2_g: if use_v32 { vec![P::new(1536); 64] } else { Vec::new() },
+            run_eq2_ch: if use_v32 { vec![P::new(1536); 512] } else { Vec::new() },
+            mix_run_eq2: if use_v32 { vec![LogMix2::new(512, 512); 16] } else { Vec::new() },
+            sse_run_eq2: if use_v32 { vec![SseRow::new(lut); 16] } else { Vec::new() },
+            num_idx_ch: if use_v32 { vec![P::new(1536); 1024] } else { Vec::new() },
         }
     }
 
     #[inline(always)]
-    fn enc_dp(rc: &mut RangeEncoder, dp: &mut DualProb, bit: bool) {
+    fn enc_dp(rc: &mut RangeEncoder, dp: &mut P, bit: bool) {
         rc.encode_bit(bit, dp.prob());
         dp.update(bit);
     }
 
     #[inline(always)]
-    fn dec_dp(rc: &mut RangeDecoder, dp: &mut DualProb) -> bool {
+    fn dec_dp(rc: &mut RangeDecoder, dp: &mut P) -> bool {
         let bit = rc.decode_bit(dp.prob());
         dp.update(bit);
         bit
     }
 
     #[inline(always)]
-    fn enc_dp_sse(rc: &mut RangeEncoder, lut: &LogLut, sse: &mut SseRow, dp: &mut DualProb, bit: bool) {
+    fn enc_dp_sse(rc: &mut RangeEncoder, lut: &LogLut, sse: &mut SseRow, dp: &mut P, bit: bool) {
         let (ps, idx, frac) = sse.refine(lut, dp.prob());
         rc.encode_bit(bit, ps);
         sse.update(bit, idx, frac);
@@ -3300,7 +3314,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn dec_dp_sse(rc: &mut RangeDecoder, lut: &LogLut, sse: &mut SseRow, dp: &mut DualProb) -> bool {
+    fn dec_dp_sse(rc: &mut RangeDecoder, lut: &LogLut, sse: &mut SseRow, dp: &mut P) -> bool {
         let (ps, idx, frac) = sse.refine(lut, dp.prob());
         let bit = rc.decode_bit(ps);
         sse.update(bit, idx, frac);
@@ -3309,7 +3323,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn enc_mix2(rc: &mut RangeEncoder, a: &mut DualProb, b: &mut DualProb, bit: bool) {
+    fn enc_mix2(rc: &mut RangeEncoder, a: &mut P, b: &mut P, bit: bool) {
         let p = ((a.prob() as u32 + b.prob() as u32) >> 1).clamp(1, 4095) as u16;
         rc.encode_bit(bit, p);
         a.update(bit);
@@ -3317,7 +3331,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn dec_mix2(rc: &mut RangeDecoder, a: &mut DualProb, b: &mut DualProb) -> bool {
+    fn dec_mix2(rc: &mut RangeDecoder, a: &mut P, b: &mut P) -> bool {
         let p = ((a.prob() as u32 + b.prob() as u32) >> 1).clamp(1, 4095) as u16;
         let bit = rc.decode_bit(p);
         a.update(bit);
@@ -3326,7 +3340,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn enc_lmix2_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix2, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, bit: bool) {
+    fn enc_lmix2_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix2, sse: &mut SseRow, a: &mut P, b: &mut P, bit: bool) {
         let (pm, x0, x1) = m.predict(lut, a.prob(), b.prob());
         let (ps, idx, frac) = sse.refine(lut, pm);
         rc.encode_bit(bit, ps);
@@ -3337,7 +3351,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn dec_lmix2_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix2, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb) -> bool {
+    fn dec_lmix2_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix2, sse: &mut SseRow, a: &mut P, b: &mut P) -> bool {
         let (pm, x0, x1) = m.predict(lut, a.prob(), b.prob());
         let (ps, idx, frac) = sse.refine(lut, pm);
         let bit = rc.decode_bit(ps);
@@ -3349,7 +3363,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn enc_lmix3_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix3, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, c: &mut DualProb, bit: bool) {
+    fn enc_lmix3_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix3, sse: &mut SseRow, a: &mut P, b: &mut P, c: &mut P, bit: bool) {
         let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob());
         let (ps, idx, frac) = sse.refine(lut, pm);
         rc.encode_bit(bit, ps);
@@ -3361,7 +3375,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn dec_lmix3_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix3, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, c: &mut DualProb) -> bool {
+    fn dec_lmix3_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix3, sse: &mut SseRow, a: &mut P, b: &mut P, c: &mut P) -> bool {
         let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob());
         let (ps, idx, frac) = sse.refine(lut, pm);
         let bit = rc.decode_bit(ps);
@@ -3374,7 +3388,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn enc_lmix4_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix4, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, c: &mut DualProb, d: &mut DualProb, bit: bool) {
+    fn enc_lmix4_sse(rc: &mut RangeEncoder, lut: &LogLut, m: &mut LogMix4, sse: &mut SseRow, a: &mut P, b: &mut P, c: &mut P, d: &mut P, bit: bool) {
         let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob(), d.prob());
         let (ps, idx, frac) = sse.refine(lut, pm);
         rc.encode_bit(bit, ps);
@@ -3387,7 +3401,7 @@ impl BwtNsV3Model {
     }
 
     #[inline(always)]
-    fn dec_lmix4_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix4, sse: &mut SseRow, a: &mut DualProb, b: &mut DualProb, c: &mut DualProb, d: &mut DualProb) -> bool {
+    fn dec_lmix4_sse(rc: &mut RangeDecoder, lut: &LogLut, m: &mut LogMix4, sse: &mut SseRow, a: &mut P, b: &mut P, c: &mut P, d: &mut P) -> bool {
         let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob(), d.prob());
         let (ps, idx, frac) = sse.refine(lut, pm);
         let bit = rc.decode_bit(ps);
@@ -3399,19 +3413,45 @@ impl BwtNsV3Model {
         d.update(bit);
         bit
     }
+}
+
+#[allow(dead_code)]
+#[derive(Default, Debug, Clone, Copy)]
+struct BwtNsBitProfile {
+    rank0_bytes: usize,
+    rank1_bytes: usize,
+    rank2p_bytes: usize,
+    has_run_bytes: usize,
+    run_len_bytes: usize,
+    is_num_bytes: usize,
+    num_idx_bytes: usize,
+    is_end_bytes: usize,
+    total_bytes: usize,
+    m_runs: usize,
+    sym_events: usize,
+    rank0_hits: usize,
+    next_fixed_known: usize,
 }
 
 #[cfg(test)]
 fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
-    encode_bwt_ns_v3_payload_impl::<false>(bwt, primary, num_cap)
+    encode_bwt_ns_v3_payload_impl::<DualProb, false, false>(bwt, primary, num_cap)
 }
 
 fn encode_bwt_ns_v31_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
-    encode_bwt_ns_v3_payload_impl::<true>(bwt, primary, num_cap)
+    encode_bwt_ns_v3_payload_impl::<DualProb, true, false>(bwt, primary, num_cap)
 }
 
-fn encode_bwt_ns_v3_payload_impl<const Q20_SSE: bool>(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
-    let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<Q20_SSE>(bwt, num_cap, None);
+fn encode_bwt_ns_v32_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
+    encode_bwt_ns_v3_payload_impl::<AdapProb, true, true>(bwt, primary, num_cap)
+}
+
+fn encode_bwt_ns_v3_payload_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
+    bwt: &[u8],
+    primary: u32,
+    num_cap: usize,
+) -> Vec<u8> {
+    let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, false>(bwt, num_cap, None, None);
     let mut payload = Vec::with_capacity(4 + 5 + 32 + 5 + rc_bytes.len());
     payload.extend_from_slice(&primary.to_le_bytes());
     write_varint(&mut payload, m);
@@ -3421,10 +3461,11 @@ fn encode_bwt_ns_v3_payload_impl<const Q20_SSE: bool>(bwt: &[u8], primary: u32, 
     payload
 }
 
-fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
+fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool, const PROFILE: bool>(
     bwt: &[u8],
     num_cap: usize,
     forced_mask: Option<&[u8; 32]>,
+    #[allow(unused_variables, unused_mut)] mut prof: Option<&mut BwtNsBitProfile>,
 ) -> (usize, [u8; 32], Vec<u8>) {
     let n = bwt.len();
     let mut mask = forced_mask.copied().unwrap_or([0u8; 32]);
@@ -3469,10 +3510,11 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
     let mut ewma_run = [0i32; 256];
     let mut last_after = [[0u8; 2]; 256];
     let mut last_after2 = vec![[0u8; 2]; 65536];
+    let mut last_before = [[0u8; 2]; 256];
     let mut keys = [0u64; 256];
 
     let lut = log_lut();
-    let mut mdl = BwtNsV3Model::new(Q20_SSE);
+    let mut mdl = BwtNsV3Model::<P>::new(Q20_SSE, V32);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut r0_hist = 0usize;
     let mut run_hist = 0usize;
@@ -3497,6 +3539,11 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
 
             let la = last_after[prev_ch as usize];
             let la2 = last_after2[((prev2_ch as usize) << 8) | (prev_ch as usize)];
+            let lb_opt = if V32 && pos + 1 < m && fixed[pos + 1] >= 0 {
+                Some(last_before[fixed[pos + 1] as usize])
+            } else {
+                None
+            };
             let mut el_len = 0usize;
             let mut target_sym_idx = 0usize;
             let mut target_key = 0u64;
@@ -3524,6 +3571,18 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                             src = 1;
                         } else if c == la[1] {
                             sc = (sc * 2) / 3;
+                        }
+                        if V32 {
+                            if let Some(lb) = lb_opt {
+                                if c == lb[0] {
+                                    sc = (sc * 3) / 5;
+                                    if src == 0 {
+                                        src = 1;
+                                    }
+                                } else if c == lb[1] {
+                                    sc = (sc * 4) / 5;
+                                }
+                            }
                         }
                     }
                     let k = (sc << 10) | ((3 - src) << 8) | (el_len as u64);
@@ -3553,6 +3612,8 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                 let rh2 = r0_hist & 3;
 
                 let is_r0 = rank == 0;
+                #[cfg(test)]
+                let b_r0 = if PROFILE { rc.approx_bytes() } else { 0 };
                 let r0_idx = (el_b * 8 + rh) * 4 + top_src;
                 if Q20_SSE {
                     let m0_idx = el_b * 4 + top_src;
@@ -3573,9 +3634,24 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                 } else {
                     BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank0[r0_idx], is_r0);
                 }
+                #[cfg(test)]
+                if PROFILE {
+                    if let Some(ref mut pf) = prof {
+                        pf.sym_events += 1;
+                        if is_r0 {
+                            pf.rank0_hits += 1;
+                        }
+                        if pos + 1 < m && fixed[pos + 1] >= 0 {
+                            pf.next_fixed_known += 1;
+                        }
+                        pf.rank0_bytes += rc.approx_bytes().saturating_sub(b_r0);
+                    }
+                }
                 r0_hist = ((r0_hist << 1) | (is_r0 as usize)) & 7;
                 if !is_r0 && el_len > 2 {
                     let is_r1 = rank == 1;
+                    #[cfg(test)]
+                    let b_r1 = if PROFILE { rc.approx_bytes() } else { 0 };
                     let r1_idx = (el_b * 4 + top_src) * 4 + rh2;
                     if Q20_SSE {
                         let m1_idx = el_b * 2 + ((top_src > 0) as usize);
@@ -3592,12 +3668,48 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                     } else {
                         BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank1[r1_idx], is_r1);
                     }
+                    #[cfg(test)]
+                    if PROFILE {
+                        if let Some(ref mut pf) = prof {
+                            pf.rank1_bytes += rc.approx_bytes().saturating_sub(b_r1);
+                        }
+                    }
                     if !is_r1 && el_len > 3 {
+                        #[cfg(test)]
+                        let b_r2p = if PROFILE { rc.approx_bytes() } else { 0 };
                         let is_r2 = rank == 2;
-                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank2[el_b * 4 + top_src], is_r2);
+                        if V32 {
+                            let m2_idx = el_b * 2 + ((top_src > 0) as usize);
+                            let p2_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
+                            BwtNsV3Model::enc_lmix2_sse(
+                                &mut rc,
+                                lut,
+                                &mut mdl.mix_rank2[m2_idx],
+                                &mut mdl.sse_rank2[m2_idx],
+                                &mut mdl.rank2[el_b * 4 + top_src],
+                                &mut mdl.rank2_prev[p2_idx],
+                                is_r2,
+                            );
+                        } else {
+                            BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank2[el_b * 4 + top_src], is_r2);
+                        }
                         if !is_r2 && el_len > 4 {
                             let is_r3 = rank == 3;
-                            BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank3[el_b * 4 + top_src], is_r3);
+                            if V32 {
+                                let m3_idx = el_b * 2 + ((top_src > 0) as usize);
+                                let p3_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
+                                BwtNsV3Model::enc_lmix2_sse(
+                                    &mut rc,
+                                    lut,
+                                    &mut mdl.mix_rank3[m3_idx],
+                                    &mut mdl.sse_rank3[m3_idx],
+                                    &mut mdl.rank3[el_b * 4 + top_src],
+                                    &mut mdl.rank3_prev[p3_idx],
+                                    is_r3,
+                                );
+                            } else {
+                                BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank3[el_b * 4 + top_src], is_r3);
+                            }
                             if !is_r3 && el_len > 5 {
                                 let rem = rank - 4;
                                 let max_rem = el_len - 5;
@@ -3606,7 +3718,11 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                                 let o_ctx = el_b * 4 + rh2;
                                 for o in 0..max_oct {
                                     let eq = oct == o;
-                                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank_oct[o_ctx][o], eq);
+                                    if V32 {
+                                        BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_rank_oct[o], &mut mdl.rank_oct[o_ctx][o], eq);
+                                    } else {
+                                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank_oct[o_ctx][o], eq);
+                                    }
                                     if eq {
                                         break;
                                     }
@@ -3618,15 +3734,27 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                                 let mut node = 1usize;
                                 let mut lo = 0usize;
                                 let mut hi = (1usize << bits) - 1;
+                                let rb_ctx = el_b.min(3);
                                 for b in (0..bits).rev() {
                                     let mid = (lo + hi) >> 1;
                                     let bit = ((off >> b) & 1) != 0;
                                     if max_off > mid {
-                                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank_bits[oct][node.min(127)], bit);
+                                        if V32 {
+                                            let rbi = (rb_ctx * 7 + oct) * 128 + node.min(127);
+                                            BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_rank_bits[oct], &mut mdl.rank_bits_v32[rbi], bit);
+                                        } else {
+                                            BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank_bits[oct][node.min(127)], bit);
+                                        }
                                     }
                                     node = (node << 1) | (bit as usize);
                                     if bit { lo = mid + 1; } else { hi = mid; }
                                 }
+                            }
+                        }
+                        #[cfg(test)]
+                        if PROFILE {
+                            if let Some(ref mut pf) = prof {
+                                pf.rank2p_bytes += rc.approx_bytes().saturating_sub(b_r2p);
                             }
                         }
                     }
@@ -3655,6 +3783,13 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                 last_after[p][1] = last_after[p][0];
                 last_after[p][0] = ch;
             }
+            if V32 {
+                let c = ch as usize;
+                if last_before[c][0] != prev_ch {
+                    last_before[c][1] = last_before[c][0];
+                    last_before[c][0] = prev_ch;
+                }
+            }
         }
         prev2_ch = prev_ch;
         prev_ch = ch;
@@ -3673,6 +3808,8 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
         let run_ctx = ((from_sym as usize) * 4 + rb) * 8 + (run_hist & 7);
         let ch_ctx = (ch as usize) * 8 + (from_sym as usize) * 4 + (run_hist & 3);
         let mc = cls * 2 + (from_sym as usize);
+        #[cfg(test)]
+        let b_hr = if PROFILE { rc.approx_bytes() } else { 0 };
         if Q20_SSE {
             let hr_p = (prev_for_run as usize) * 2 + (from_sym as usize);
             BwtNsV3Model::enc_lmix3_sse(
@@ -3688,34 +3825,80 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
         } else {
             BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.has_run_g[run_ctx], &mut mdl.has_run_ch[ch_ctx], had_run);
         }
+        #[cfg(test)]
+        if PROFILE {
+            if let Some(ref mut pf) = prof {
+                pf.has_run_bytes += rc.approx_bytes().saturating_sub(b_hr);
+            }
+        }
         if had_run {
-            let mut extra = raw_extra;
-            let mut depth = 0usize;
-            loop {
-                let d_bit = if extra % 2 == 1 {
-                    extra = (extra - 1) / 2;
-                    false
+            #[cfg(test)]
+            let b_rl = if PROFILE { rc.approx_bytes() } else { 0 };
+            let mut extra = if V32 {
+                let eq_g = (cls * 4 + rb) * 2 + (from_sym as usize);
+                let eq_ch = (ch as usize) * 2 + (from_sym as usize);
+                let is_eq1 = raw_extra == 1;
+                BwtNsV3Model::enc_lmix2_sse(
+                    &mut rc,
+                    lut,
+                    &mut mdl.mix_run_eq1[mc],
+                    &mut mdl.sse_run_eq1[mc],
+                    &mut mdl.run_eq1_g[eq_g],
+                    &mut mdl.run_eq1_ch[eq_ch],
+                    is_eq1,
+                );
+                if is_eq1 {
+                    0
                 } else {
-                    extra = (extra - 2) / 2;
-                    true
-                };
-                let d_idx = depth.min(15);
-                if Q20_SSE {
-                    BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_run_digit[cls], &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
-                } else {
-                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
+                    let is_eq2 = raw_extra == 2;
+                    BwtNsV3Model::enc_lmix2_sse(
+                        &mut rc,
+                        lut,
+                        &mut mdl.mix_run_eq2[mc],
+                        &mut mdl.sse_run_eq2[mc],
+                        &mut mdl.run_eq2_g[eq_g],
+                        &mut mdl.run_eq2_ch[eq_ch],
+                        is_eq2,
+                    );
+                    if is_eq2 { 0 } else { raw_extra - 2 }
                 }
-                let cont = extra > 0;
-                let cont_idx = ((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize);
-                if Q20_SSE {
-                    BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_run_cont[rb * 2 + (from_sym as usize)], &mut mdl.run_cont[cont_idx], cont);
-                } else {
-                    BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_cont[cont_idx], cont);
+            } else {
+                raw_extra
+            };
+            if extra > 0 {
+                let mut depth = 0usize;
+                loop {
+                    let d_bit = if extra % 2 == 1 {
+                        extra = (extra - 1) / 2;
+                        false
+                    } else {
+                        extra = (extra - 2) / 2;
+                        true
+                    };
+                    let d_idx = depth.min(15);
+                    if Q20_SSE {
+                        BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_run_digit[cls], &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
+                    } else {
+                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
+                    }
+                    let cont = extra > 0;
+                    let cont_idx = ((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize);
+                    if Q20_SSE {
+                        BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_run_cont[rb * 2 + (from_sym as usize)], &mut mdl.run_cont[cont_idx], cont);
+                    } else {
+                        BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_cont[cont_idx], cont);
+                    }
+                    if !cont {
+                        break;
+                    }
+                    depth += 1;
                 }
-                if !cont {
-                    break;
+            }
+            #[cfg(test)]
+            if PROFILE {
+                if let Some(ref mut pf) = prof {
+                    pf.run_len_bytes += rc.approx_bytes().saturating_sub(b_rl);
                 }
-                depth += 1;
             }
         }
         ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (raw_extra.min(64) as i32) * 16) / 4;
@@ -3744,6 +3927,8 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
 
         if avail_slots > 0 {
             let is_num = found.is_some();
+            #[cfg(test)]
+            let b_in = if PROFILE { rc.approx_bytes() } else { 0 };
             let n_ch_ctx = (ch as usize) * 4 + (from_sym as usize) * 2 + (had_run as usize);
             if Q20_SSE {
                 let n_gap_ctx = (ch as usize) * 6 + gap_b;
@@ -3760,11 +3945,22 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
             } else {
                 BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.is_num_g[num_ctx], &mut mdl.is_num_ch[n_ch_ctx], is_num);
             }
+            #[cfg(test)]
+            if PROFILE {
+                if let Some(ref mut pf) = prof {
+                    pf.is_num_bytes += rc.approx_bytes().saturating_sub(b_in);
+                }
+            }
             if let Some((raw_i, v_idx)) = found {
+                #[cfg(test)]
+                let b_ni = if PROFILE { rc.approx_bytes() } else { 0 };
                 let sub_ctx = (from_sym as usize) * 4 + (had_run as usize) * 2 + (num_hist & 1);
                 for k in 0..avail_slots - 1 {
                     let eq = v_idx == k;
-                    if Q20_SSE {
+                    if V32 {
+                        let ch_k = (ch as usize) * 4 + k.min(3);
+                        BwtNsV3Model::enc_mix2(&mut rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx], &mut mdl.num_idx_ch[ch_k], eq);
+                    } else if Q20_SSE {
                         BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_num_idx[sub_ctx], &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx], eq);
                     } else {
                         BwtNsV3Model::enc_dp(&mut rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx], eq);
@@ -3773,12 +3969,26 @@ fn encode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                         break;
                     }
                 }
+                #[cfg(test)]
+                if PROFILE {
+                    if let Some(ref mut pf) = prof {
+                        pf.num_idx_bytes += rc.approx_bytes().saturating_sub(b_ni);
+                    }
+                }
                 numbers.remove(raw_i);
                 fixed[next_pos] = ch as i16;
                 num_hist = ((num_hist << 1) | 1) & 7;
             } else {
+                #[cfg(test)]
+                let b_end = if PROFILE { rc.approx_bytes() } else { 0 };
                 let is_end = next_pos == usize::MAX;
                 BwtNsV3Model::enc_dp(&mut rc, &mut mdl.is_end_dp[from_sym as usize], is_end);
+                #[cfg(test)]
+                if PROFILE {
+                    if let Some(ref mut pf) = prof {
+                        pf.is_end_bytes += rc.approx_bytes().saturating_sub(b_end);
+                    }
+                }
                 if !is_end {
                     symbols.push((ch, barrier));
                 }
@@ -3853,9 +4063,9 @@ fn encode_bwt_ns_v31_multiray_payload(
             handles.push(s.spawn(move || {
                 let (m, _, rc_bytes) = if rev {
                     let rev_buf: Vec<u8> = slice.iter().rev().copied().collect();
-                    encode_bwt_ns_v3_stream_impl::<true>(&rev_buf, num_cap, Some(mask_ref))
+                    encode_bwt_ns_v3_stream_impl::<DualProb, true, false, false>(&rev_buf, num_cap, Some(mask_ref), None)
                 } else {
-                    encode_bwt_ns_v3_stream_impl::<true>(slice, num_cap, Some(mask_ref))
+                    encode_bwt_ns_v3_stream_impl::<DualProb, true, false, false>(slice, num_cap, Some(mask_ref), None)
                 };
                 (slice.len(), m, rc_bytes)
             }));
@@ -3947,7 +4157,7 @@ fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: us
             let rev = (r & 1) != 0;
             handles.push(s.spawn(move || {
                 let mut rc = RangeDecoder::new(rc_slice)?;
-                let mut part = decode_bwt_ns_v3_stream_impl::<true>(&mut rc, rm, mask, rn, num_cap)?;
+                let mut part = decode_bwt_ns_v3_stream_impl::<DualProb, true, false>(&mut rc, rm, mask, rn, num_cap)?;
                 if rev {
                     part.reverse();
                 }
@@ -3970,7 +4180,7 @@ fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: us
     undo_bwt_prefilters(work, clean_flags, esc, orig_n)
 }
 
-fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
+fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
     rc: &mut RangeDecoder,
     m: usize,
     mask: &[u8],
@@ -3992,10 +4202,11 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
     let mut ewma_run = [0i32; 256];
     let mut last_after = [[0u8; 2]; 256];
     let mut last_after2 = vec![[0u8; 2]; 65536];
+    let mut last_before = [[0u8; 2]; 256];
     let mut items = [0u64; 256];
 
     let lut = log_lut();
-    let mut mdl = BwtNsV3Model::new(Q20_SSE);
+    let mut mdl = BwtNsV3Model::<P>::new(Q20_SSE, V32);
     let mut r0_hist = 0usize;
     let mut run_hist = 0usize;
     let mut num_hist = 0usize;
@@ -4021,6 +4232,11 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
 
             let la = last_after[prev_ch as usize];
             let la2 = last_after2[((prev2_ch as usize) << 8) | (prev_ch as usize)];
+            let lb_opt = if V32 && cur_pos + 1 < m && fixed[cur_pos + 1] >= 0 {
+                Some(last_before[fixed[cur_pos + 1] as usize])
+            } else {
+                None
+            };
             let mut el_len = 0usize;
             let mut min_item = u64::MAX;
 
@@ -4045,6 +4261,18 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                             src = 1;
                         } else if c == la[1] {
                             sc = (sc * 2) / 3;
+                        }
+                        if V32 {
+                            if let Some(lb) = lb_opt {
+                                if c == lb[0] {
+                                    sc = (sc * 3) / 5;
+                                    if src == 0 {
+                                        src = 1;
+                                    }
+                                } else if c == lb[1] {
+                                    sc = (sc * 4) / 5;
+                                }
+                            }
                         }
                     }
                     let it = (sc << 18) | ((3 - src) << 16) | ((el_len as u64) << 8) | (i as u64);
@@ -4108,9 +4336,39 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                     }
                 {
                     1
-                } else if el_len == 3 || BwtNsV3Model::dec_dp(rc, &mut mdl.rank2[el_b * 4 + top_src]) {
+                } else if el_len == 3
+                    || if V32 {
+                        let m2_idx = el_b * 2 + ((top_src > 0) as usize);
+                        let p2_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
+                        BwtNsV3Model::dec_lmix2_sse(
+                            rc,
+                            lut,
+                            &mut mdl.mix_rank2[m2_idx],
+                            &mut mdl.sse_rank2[m2_idx],
+                            &mut mdl.rank2[el_b * 4 + top_src],
+                            &mut mdl.rank2_prev[p2_idx],
+                        )
+                    } else {
+                        BwtNsV3Model::dec_dp(rc, &mut mdl.rank2[el_b * 4 + top_src])
+                    }
+                {
                     2
-                } else if el_len == 4 || BwtNsV3Model::dec_dp(rc, &mut mdl.rank3[el_b * 4 + top_src]) {
+                } else if el_len == 4
+                    || if V32 {
+                        let m3_idx = el_b * 2 + ((top_src > 0) as usize);
+                        let p3_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
+                        BwtNsV3Model::dec_lmix2_sse(
+                            rc,
+                            lut,
+                            &mut mdl.mix_rank3[m3_idx],
+                            &mut mdl.sse_rank3[m3_idx],
+                            &mut mdl.rank3[el_b * 4 + top_src],
+                            &mut mdl.rank3_prev[p3_idx],
+                        )
+                    } else {
+                        BwtNsV3Model::dec_dp(rc, &mut mdl.rank3[el_b * 4 + top_src])
+                    }
+                {
                     3
                 } else if el_len == 5 {
                     4
@@ -4120,7 +4378,12 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                     let o_ctx = el_b * 4 + rh2;
                     let mut oct = max_oct;
                     for o in 0..max_oct {
-                        if BwtNsV3Model::dec_dp(rc, &mut mdl.rank_oct[o_ctx][o]) {
+                        let eq = if V32 {
+                            BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_rank_oct[o], &mut mdl.rank_oct[o_ctx][o])
+                        } else {
+                            BwtNsV3Model::dec_dp(rc, &mut mdl.rank_oct[o_ctx][o])
+                        };
+                        if eq {
                             oct = o;
                             break;
                         }
@@ -4132,10 +4395,16 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                     let mut lo = 0usize;
                     let mut hi = (1usize << bits) - 1;
                     let mut off = 0usize;
+                    let rb_ctx = el_b.min(3);
                     for b in (0..bits).rev() {
                         let mid = (lo + hi) >> 1;
                         let bit = if max_off > mid {
-                            BwtNsV3Model::dec_dp(rc, &mut mdl.rank_bits[oct][node.min(127)])
+                            if V32 {
+                                let rbi = (rb_ctx * 7 + oct) * 128 + node.min(127);
+                                BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_rank_bits[oct], &mut mdl.rank_bits_v32[rbi])
+                            } else {
+                                BwtNsV3Model::dec_dp(rc, &mut mdl.rank_bits[oct][node.min(127)])
+                            }
                         } else {
                             false
                         };
@@ -4209,6 +4478,13 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                 last_after[p][1] = last_after[p][0];
                 last_after[p][0] = ch;
             }
+            if V32 {
+                let c = ch as usize;
+                if last_before[c][0] != prev_ch {
+                    last_before[c][1] = last_before[c][0];
+                    last_before[c][0] = prev_ch;
+                }
+            }
         }
         prev2_ch = prev_ch;
         prev_ch = ch;
@@ -4241,34 +4517,66 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
         };
         let mut extra = 0usize;
         if had_run {
-            let mut weight = 1usize;
-            let mut depth = 0usize;
-            loop {
-                let d_idx = depth.min(15);
-                let d_bit = if Q20_SSE {
-                    BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_run_digit[cls], &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb])
+            let decode_tail = if V32 {
+                let eq_g = (cls * 4 + rb) * 2 + (from_sym as usize);
+                let eq_ch = (ch as usize) * 2 + (from_sym as usize);
+                if BwtNsV3Model::dec_lmix2_sse(
+                    rc,
+                    lut,
+                    &mut mdl.mix_run_eq1[mc],
+                    &mut mdl.sse_run_eq1[mc],
+                    &mut mdl.run_eq1_g[eq_g],
+                    &mut mdl.run_eq1_ch[eq_ch],
+                ) {
+                    extra = 1;
+                    false
+                } else if BwtNsV3Model::dec_lmix2_sse(
+                    rc,
+                    lut,
+                    &mut mdl.mix_run_eq2[mc],
+                    &mut mdl.sse_run_eq2[mc],
+                    &mut mdl.run_eq2_g[eq_g],
+                    &mut mdl.run_eq2_ch[eq_ch],
+                ) {
+                    extra = 2;
+                    false
                 } else {
-                    BwtNsV3Model::dec_dp(rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb])
-                };
-                let digit = if d_bit { 2usize } else { 1usize };
-                extra = extra.saturating_add(digit.saturating_mul(weight));
-                if bwt.len().saturating_add(extra) >= n {
-                    // Защита от переполнения на битом потоке
-                    if bwt.len().saturating_add(extra) > n {
-                        return Err("Повреждённый поток BWT-NS v3: длина серии превышает размер блока".into());
+                    extra = 2;
+                    true
+                }
+            } else {
+                true
+            };
+            if decode_tail {
+                let mut weight = 1usize;
+                let mut depth = 0usize;
+                loop {
+                    let d_idx = depth.min(15);
+                    let d_bit = if Q20_SSE {
+                        BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_run_digit[cls], &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb])
+                    } else {
+                        BwtNsV3Model::dec_dp(rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb])
+                    };
+                    let digit = if d_bit { 2usize } else { 1usize };
+                    extra = extra.saturating_add(digit.saturating_mul(weight));
+                    if bwt.len().saturating_add(extra) >= n {
+                        // Защита от переполнения на битом потоке
+                        if bwt.len().saturating_add(extra) > n {
+                            return Err("Повреждённый поток BWT-NS v3: длина серии превышает размер блока".into());
+                        }
                     }
+                    weight = weight.saturating_mul(2);
+                    let cont_idx = ((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize);
+                    let cont = if Q20_SSE {
+                        BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_run_cont[rb * 2 + (from_sym as usize)], &mut mdl.run_cont[cont_idx])
+                    } else {
+                        BwtNsV3Model::dec_dp(rc, &mut mdl.run_cont[cont_idx])
+                    };
+                    if !cont {
+                        break;
+                    }
+                    depth += 1;
                 }
-                weight = weight.saturating_mul(2);
-                let cont_idx = ((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize);
-                let cont = if Q20_SSE {
-                    BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_run_cont[rb * 2 + (from_sym as usize)], &mut mdl.run_cont[cont_idx])
-                } else {
-                    BwtNsV3Model::dec_dp(rc, &mut mdl.run_cont[cont_idx])
-                };
-                if !cont {
-                    break;
-                }
-                depth += 1;
             }
         }
         ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) / 4;
@@ -4318,7 +4626,10 @@ fn decode_bwt_ns_v3_stream_impl<const Q20_SSE: bool>(
                 let sub_ctx = (from_sym as usize) * 4 + (had_run as usize) * 2 + (num_hist & 1);
                 let mut target_v = avail_slots - 1;
                 for k in 0..avail_slots - 1 {
-                    let hit = if Q20_SSE {
+                    let hit = if V32 {
+                        let ch_k = (ch as usize) * 4 + k.min(3);
+                        BwtNsV3Model::dec_mix2(rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx], &mut mdl.num_idx_ch[ch_k])
+                    } else if Q20_SSE {
                         BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_num_idx[sub_ctx], &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx])
                     } else {
                         BwtNsV3Model::dec_dp(rc, &mut mdl.num_idx_u[(k.min(7) * 6 + gap_b) * 8 + sub_ctx])
@@ -6607,13 +6918,18 @@ fn decode_substream_bwt_ns(data: &[u8], pos: &mut usize, max_n: usize) -> Result
         if comp_len > data.len().saturating_sub(*pos) {
             return Err("Повреждённый BWT-NS подпоток BCJ-Planar".into());
         }
-        let mut p = *pos;
+        let sub_slice = &data[*pos..*pos + comp_len];
         *pos += comp_len;
-        if sub_mode == 2 {
-            decompress_block_bwt_ns_v31(data, &mut p, n)
+        let mut p = 0usize;
+        let out = if sub_mode == 2 {
+            decompress_block_bwt_ns_v31(sub_slice, &mut p, n)?
         } else {
-            decompress_block_bwt_ns_v2(data, &mut p, n)
+            decompress_block_bwt_ns_v2(sub_slice, &mut p, n)?
+        };
+        if p != comp_len {
+            return Err("Повреждённый BWT-NS подпоток BCJ-Planar: несовпадение длины".into());
         }
+        Ok(out)
     } else {
         Err(format!("Неизвестный режим подпотока BCJ-Planar: {}", sub_mode))
     }
@@ -6831,12 +7147,20 @@ fn decompress_block_lzp(data: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8
     let fl_tokens = rans_decode_seg0(data, pos, 256)?;
     let literals = rans_decode_seg0(data, pos, 256)?;
     let ex_count = read_varint(data, pos)?;
-    let mut extra_lens = Vec::with_capacity(ex_count);
+    if ex_count > data.len().saturating_sub(*pos) {
+        return Err("Повреждённый LZP-блок (слишком много extra_lens)".into());
+    }
+    let mut extra_lens = Vec::new();
+    extra_lens
+        .try_reserve_exact(ex_count)
+        .map_err(|_| "Недостаточно памяти для распаковки LZP-блока".to_string())?;
     for _ in 0..ex_count {
         extra_lens.push(read_varint(data, pos)?);
     }
 
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| "Недостаточно памяти для распаковки LZP-блока".to_string())?;
     let mut lit_ptr = 0usize;
     let mut fl_ptr = 0usize;
     let mut ex_ptr = 0usize;
@@ -6845,8 +7169,8 @@ fn decompress_block_lzp(data: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8
     if literals.len() < init {
         return Err("Повреждённый LZP-блок".into());
     }
-    for k in 0..init {
-        out.push(literals[k] as u8);
+    for &lit in &literals[..init] {
+        out.push(lit as u8);
     }
     lit_ptr += init;
 
@@ -6857,26 +7181,49 @@ fn decompress_block_lzp(data: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8
         let pred = table[h];
         table[h] = i as u32;
 
-        let tok = fl_tokens[fl_ptr];
+        let &tok = fl_tokens
+            .get(fl_ptr)
+            .ok_or_else(|| "Повреждённый LZP-блок (нехватка fl_tokens)".to_string())?;
         fl_ptr += 1;
 
         if tok == 0 {
-            out.push(literals[lit_ptr] as u8);
+            let &lit = literals
+                .get(lit_ptr)
+                .ok_or_else(|| "Повреждённый LZP-блок (нехватка literals)".to_string())?;
+            out.push(lit as u8);
             lit_ptr += 1;
         } else {
+            if pred == u32::MAX || (pred as usize) >= i {
+                return Err("Повреждённый LZP-блок (некорректная ссылка)".into());
+            }
             let p = pred as usize;
             let mlen = if tok < 255 {
                 tok as usize
             } else {
-                let ex = extra_lens[ex_ptr];
+                let &ex = extra_lens
+                    .get(ex_ptr)
+                    .ok_or_else(|| "Повреждённый LZP-блок (нехватка extra_lens)".to_string())?;
                 ex_ptr += 1;
-                255 + ex
+                255usize
+                    .checked_add(ex)
+                    .ok_or_else(|| "Переполнение длины совпадения LZP".to_string())?
             };
-            for k in 0..mlen {
-                let b = out[p + k];
-                out.push(b);
+            if out.len().checked_add(mlen).map_or(true, |end| end > n) {
+                return Err("Повреждённый LZP-блок (переполнение буфера)".into());
+            }
+            if i - p >= mlen {
+                out.extend_from_within(p..p + mlen);
+            } else {
+                for k in 0..mlen {
+                    let b = out[p + k];
+                    out.push(b);
+                }
             }
         }
+    }
+
+    if fl_ptr != fl_tokens.len() || lit_ptr != literals.len() || ex_ptr != extra_lens.len() {
+        return Err("Повреждённый LZP-блок (лишние токены в хвосте)".into());
     }
 
     Ok(out)
@@ -6906,7 +7253,77 @@ fn encode_bwt_ns_v3_wrapped(
             return (8u8, wrap_filtered_payload(full_flags, esc, filtered_len, &mr));
         }
     }
-    (7u8, wrap_filtered_payload(full_flags, esc, filtered_len, &encode_bwt_ns_v31_payload(bwt, primary, num_cap)))
+    (10u8, wrap_filtered_payload(full_flags, esc, filtered_len, &encode_bwt_ns_v32_payload(bwt, primary, num_cap)))
+}
+
+/// Дешёвый отсев кандидата `BCJ-Planar` на бинарных x86-64 / ARM64 блоках в режиме `Auto`.
+/// На смешанных PE/ELF бинарниках (например `mozilla`, `nscomp.exe`) `BCJ-Planar` часто проигрывает
+/// `LZ-DualProb` на 15%+, тратя заметное время. Сначала сравниваем оба кодека на выборке 2 × 256 КиБ.
+const BCJ_SAMPLE_MARGIN_PCT: usize = 112;
+
+fn bcj_planar_candidate_promising(data: &[u8], is_arm64: bool, lz_level: u8) -> bool {
+    let n = data.len();
+    if n < LZ_SAMPLE_MIN_BLOCK {
+        return true;
+    }
+    if is_cancelled() {
+        return false;
+    }
+    let mut sample = Vec::with_capacity(2 * LZ_SAMPLE_PART);
+    for k in [1usize, 2] {
+        let start = (((n / 3) * k) - LZ_SAMPLE_PART / 2) & !3;
+        sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
+    }
+    let lz_len = encode_lz_dp_payload_level(&sample, lz_level).len();
+    if is_cancelled() {
+        return false;
+    }
+    let bcj_len = if is_arm64 {
+        encode_arm64_bcj_planar_payload(&sample).len()
+    } else {
+        encode_bcj_planar_bwt_ns_payload(&sample).len()
+    };
+    if is_cancelled() {
+        return false;
+    }
+    bcj_len.saturating_mul(100) <= lz_len.saturating_mul(BCJ_SAMPLE_MARGIN_PCT)
+}
+
+/// Дешёвый отсев кандидата `LZ-DualProb GetOptimum` на текстовых блоках.
+/// Полный оптимальный парсер стоит ~2.3 с/МиБ и на обычных текстах проигрывает `BWT-NS` на 30%+,
+/// поэтому сначала сравниваем оба кодека на выборке (2 × 256 КиБ из середины блока) и запускаем
+/// полный проход, только если LZ на выборке не хуже `BWT-NS` более чем на `LZ_SAMPLE_MARGIN_PCT`%.
+/// Выбор режима хранится в блоке, поэтому формат и декодер не меняются.
+const LZ_SAMPLE_MIN_BLOCK: usize = 2 * 1024 * 1024;
+const LZ_SAMPLE_PART: usize = 256 * 1024;
+const LZ_SAMPLE_MARGIN_PCT: usize = 115;
+
+fn lz_dp_candidate_promising(data: &[u8], lz_level: u8) -> bool {
+    let n = data.len();
+    if n < LZ_SAMPLE_MIN_BLOCK {
+        return true;
+    }
+    if is_cancelled() {
+        return false;
+    }
+    let mut sample = Vec::with_capacity(2 * LZ_SAMPLE_PART);
+    for k in [1usize, 2] {
+        let start = (n / 3) * k - LZ_SAMPLE_PART / 2;
+        sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
+    }
+    let (bwt, primary) = bwt_encode(&sample);
+    if is_cancelled() {
+        return false;
+    }
+    let ns_len = encode_bwt_ns_v31_payload(&bwt, primary, 2).len();
+    if is_cancelled() {
+        return false;
+    }
+    let lz_len = encode_lz_dp_payload_level(&sample, lz_level).len();
+    if is_cancelled() {
+        return false;
+    }
+    lz_len.saturating_mul(100) <= ns_len.saturating_mul(LZ_SAMPLE_MARGIN_PCT)
 }
 
 fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_rays: usize) -> Vec<u8> {
@@ -7052,10 +7469,14 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 None
             };
 
-            // На x86-64 / ARM64 коде дополнительно запускаем BCJ-Planar + 100% BWT-NS v2 (mode = 5 / mode = 6)
-            let p_bcj_ns = if is_x64 {
+            // На x86-64 / ARM64 коде дополнительно запускаем BCJ-Planar (в Auto — после дешёвого отсева по выборке)
+            let p_bcj_ns = if is_x64
+                && (mode == CompressMode::Ultra || bcj_planar_candidate_promising(data, false, lz_level))
+            {
                 Some((5u8, encode_bcj_planar_bwt_ns_payload(data)))
-            } else if is_arm64 {
+            } else if is_arm64
+                && (mode == CompressMode::Ultra || bcj_planar_candidate_promising(data, true, lz_level))
+            {
                 Some((6u8, encode_arm64_bcj_planar_payload(data)))
             } else {
                 None
@@ -7070,6 +7491,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 || (is_pdf && !is_arch)
                 || (!is_arch
                     && (is_float32_block(data)
+                        || is_delta16_block(data)
                         || ((mode == CompressMode::Ultra || n <= 2 * 1024 * 1024)
                             && choose_byte_shuffle_stride(data) > 1)));
 
@@ -7147,7 +7569,11 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 }
 
                 // На числовых/табличных текстах (где BWT-NS >= 7% размера, напр. 12.json) проверяем LZ-DualProb GetOptimum
-                if !is_bin && n <= 20 * 1024 * 1024 && best_len * 100 >= n * 7 {
+                if !is_bin
+                    && n <= 20 * 1024 * 1024
+                    && best_len * 100 >= n * 7
+                    && (mode == CompressMode::Ultra || lz_dp_candidate_promising(data, lz_level))
+                {
                     let p_lz = encode_lz_dp_payload_level(data, lz_level);
                     if p_lz.len() < best_len {
                         best_mode = 4;
@@ -7171,6 +7597,8 @@ fn undo_bwt_prefilters(mut buf: Vec<u8>, flags: u8, esc: u8, orig_n: usize) -> R
     let shuf_code = (flags >> 3) & 7;
     if shuf_code == 5 {
         buf = float32_planar_decode(&buf);
+    } else if shuf_code == 7 {
+        buf = delta16_planar_decode(&buf);
     } else if shuf_code != 0 {
         let stride = match shuf_code {
             1 => 2,
@@ -7194,52 +7622,47 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     }
     let n = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
     *pos += 4;
-    let _comp_len = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
+    let comp_len = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
     *pos += 4;
     let mode = data[*pos];
     *pos += 1;
 
+    if comp_len > data.len().saturating_sub(*pos) {
+        return Err("Неожиданный конец сжатого блока".into());
+    }
+    let payload = &data[*pos..*pos + comp_len];
+    *pos += comp_len;
+
     if mode == 0 {
-        if n > data.len().saturating_sub(*pos) {
-            return Err("Неожиданный конец raw-блока".into());
+        if n != comp_len {
+            return Err("Некорректный размер raw-блока".into());
         }
-        let out = data[*pos..*pos + n].to_vec();
-        *pos += n;
-        return Ok(out);
-    }
-    if mode == 2 {
-        return decompress_block_lzp(data, pos, n);
-    }
-    if mode == 3 {
-        return decompress_block_bwt_ns_v2(data, pos, n);
-    }
-    if mode == 4 {
-        return decompress_block_lz_dp(data, pos, n);
-    }
-    if mode == 5 {
-        return decompress_block_bcj_planar(data, pos, n);
-    }
-    if mode == 6 {
-        return decompress_block_arm64_bcj_planar(data, pos, n);
-    }
-    if mode == 7 {
-        return decompress_block_bwt_ns_v31(data, pos, n);
-    }
-    if mode == 8 {
-        return decompress_block_bwt_ns_v31_multiray(data, pos, n);
+        return Ok(payload.to_vec());
     }
     if mode == 9 {
-        if _comp_len > data.len().saturating_sub(*pos) {
-            return Err("Неожиданный конец блока NS-GGUF".into());
-        }
-        let payload = &data[*pos..*pos + _comp_len];
-        *pos += _comp_len;
         return crate::ns_gguf::decode_gguf_block(payload, n);
     }
-    if mode != 1 {
-        return Err(format!("Неизвестный режим блока: {}", mode));
-    }
 
+    let mut inner_pos = 0usize;
+    let out = match mode {
+        2 => decompress_block_lzp(payload, &mut inner_pos, n)?,
+        3 => decompress_block_bwt_ns_v2(payload, &mut inner_pos, n)?,
+        4 => decompress_block_lz_dp(payload, &mut inner_pos, n)?,
+        5 => decompress_block_bcj_planar(payload, &mut inner_pos, n)?,
+        6 => decompress_block_arm64_bcj_planar(payload, &mut inner_pos, n)?,
+        7 => decompress_block_bwt_ns_v31(payload, &mut inner_pos, n)?,
+        8 => decompress_block_bwt_ns_v31_multiray(payload, &mut inner_pos, n)?,
+        10 => decompress_block_bwt_ns_v32(payload, &mut inner_pos, n)?,
+        1 => decompress_block_bwt_ns_v1(payload, &mut inner_pos, n)?,
+        _ => return Err(format!("Неизвестный режим блока: {}", mode)),
+    };
+    if inner_pos != payload.len() {
+        return Err(format!("Лишние байты в хвосте блока (mode={})", mode));
+    }
+    Ok(out)
+}
+
+fn decompress_block_bwt_ns_v1(data: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8>, String> {
     if *pos >= data.len() {
         return Err("Неожиданный конец заголовка префильтров".into());
     }
@@ -7322,7 +7745,11 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
         op_tokens_vec = rans_decode_seg0(data, pos, OP_ALPHABET)?;
     }
 
-    let mut fixed = vec![-1i16; m];
+    let mut fixed = Vec::new();
+    fixed
+        .try_reserve_exact(m)
+        .map_err(|_| "Недостаточно памяти для распаковки BWT-NS блока".to_string())?;
+    fixed.resize(m, -1i16);
     let mut numbers: Vec<usize> = Vec::with_capacity(NUM_CAP + 3);
     let mut free_ptr = 0usize;
     let mut prev_pos = [-1i32; 256];
@@ -7332,7 +7759,9 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     let mut sym_ptr = 0usize;
     let mut op_ptr = 0usize;
     let mut prev_op = TOK_END;
-    let mut bwt = Vec::with_capacity(n);
+    let mut bwt = Vec::new();
+    bwt.try_reserve_exact(n)
+        .map_err(|_| "Недостаточно памяти для распаковки BWT-NS блока".to_string())?;
 
     for cur_pos in 0..m {
         while numbers.len() <= NUM_CAP + 1 && free_ptr < m {
@@ -7345,6 +7774,9 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
         let ch: u8 = if !from_sym {
             fixed[cur_pos] as u8
         } else {
+            if numbers.is_empty() {
+                return Err("Повреждённый поток BWT-NS: пустая очередь numbers".into());
+            }
             numbers.remove(0);
 
             let mut el_len = 0usize;
@@ -7361,74 +7793,29 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
                 }
             }
 
+            if el_len == 0 {
+                return Err("Повреждённый поток BWT-NS: пустой список кандидатов".into());
+            }
+
             let chosen_sym_idx = if el_len == 1 {
                 (items[0] & 0xFF) as usize
             } else {
                 let sym_tok = if let Some(ref mut dec) = sym_ctx_dec {
                     dec.next_sym(sym_len_context(el_len) as usize)?
                 } else {
-                    let v = sym_tokens_vec[sym_ptr];
+                    let &v = sym_tokens_vec
+                        .get(sym_ptr)
+                        .ok_or_else(|| "Повреждённый поток BWT-NS: нехватка sym_tokens".to_string())?;
                     sym_ptr += 1;
                     v
                 };
                 let (base, nbits) = sym_rank_base_bits(sym_tok);
                 let rank = if nbits > 0 {
-                    base + sym_extra.read(nbits)?
+                    base.saturating_add(sym_extra.read(nbits)?)
                 } else {
                     base
                 };
-                // Быстрый регистровый путь для rank <= 3 (~90% всех обращений, без select_nth_unstable!)
-                let chosen_item = match rank {
-                    0 => {
-                        let mut m0 = items[0];
-                        for j in 1..el_len {
-                            let v = items[j];
-                            if v < m0 { m0 = v; }
-                        }
-                        m0
-                    }
-                    1 => {
-                        let mut m0 = u64::MAX;
-                        let mut m1 = u64::MAX;
-                        for j in 0..el_len {
-                            let v = items[j];
-                            if v < m0 { m1 = m0; m0 = v; }
-                            else if v < m1 { m1 = v; }
-                        }
-                        m1
-                    }
-                    2 => {
-                        let mut m0 = u64::MAX;
-                        let mut m1 = u64::MAX;
-                        let mut m2 = u64::MAX;
-                        for j in 0..el_len {
-                            let v = items[j];
-                            if v < m0 { m2 = m1; m1 = m0; m0 = v; }
-                            else if v < m1 { m2 = m1; m1 = v; }
-                            else if v < m2 { m2 = v; }
-                        }
-                        m2
-                    }
-                    3 => {
-                        let mut m0 = u64::MAX;
-                        let mut m1 = u64::MAX;
-                        let mut m2 = u64::MAX;
-                        let mut m3 = u64::MAX;
-                        for j in 0..el_len {
-                            let v = items[j];
-                            if v < m0 { m3 = m2; m2 = m1; m1 = m0; m0 = v; }
-                            else if v < m1 { m3 = m2; m2 = m1; m1 = v; }
-                            else if v < m2 { m3 = m2; m2 = v; }
-                            else if v < m3 { m3 = v; }
-                        }
-                        m3
-                    }
-                    _ => {
-                        let (_, nth, _) = items[..el_len].select_nth_unstable(rank);
-                        *nth
-                    }
-                };
-                (chosen_item & 0xFF) as usize
+                select_eligible_sym_idx(&mut items, el_len, rank, "BWT-NS")?
             };
             let (c, _) = symbols.remove(chosen_sym_idx);
             fixed[cur_pos] = c as i16;
@@ -7451,7 +7838,9 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
             prev_op = t;
             t
         } else {
-            let t = op_tokens_vec[op_ptr];
+            let &t = op_tokens_vec
+                .get(op_ptr)
+                .ok_or_else(|| "Повреждённый поток BWT-NS: нехватка op_tokens".to_string())?;
             op_ptr += 1;
             t
         };
@@ -7461,15 +7850,20 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
             let mut weight = 1usize;
             loop {
                 let digit = if tok == TOK_RUNA { 1usize } else { 2usize };
-                extra += digit * weight;
-                weight <<= 1;
+                extra = extra.saturating_add(digit.saturating_mul(weight));
+                if bwt.len().saturating_add(extra) >= n && bwt.len().saturating_add(extra) > n {
+                    return Err("Повреждённый поток BWT-NS: длина серии превышает размер блока".into());
+                }
+                weight = weight.saturating_mul(2);
 
                 tok = if let Some(ref mut dec) = op_ctx_dec {
                     let t = dec.next_sym(0)?;
                     prev_op = t;
                     t
                 } else {
-                    let t = op_tokens_vec[op_ptr];
+                    let &t = op_tokens_vec
+                        .get(op_ptr)
+                        .ok_or_else(|| "Повреждённый поток BWT-NS: нехватка op_tokens".to_string())?;
                     op_ptr += 1;
                     t
                 };
@@ -7479,6 +7873,9 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
             }
         }
 
+        if bwt.len().saturating_add(extra).saturating_add(1) > n {
+            return Err("Повреждённый поток BWT-NS: переполнение буфера BWT".into());
+        }
         for _ in 0..=extra {
             bwt.push(ch);
         }
@@ -7499,22 +7896,14 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
                 v += 1;
             }
             symbols.push((ch, barrier));
-        } else {
+        } else if tok >= TOK_NUM_BASE {
             let target_v = (tok - TOK_NUM_BASE) as usize;
-            let mut v = 0usize;
-            let mut raw_i = 0usize;
-            for (i, &slot) in numbers.iter().enumerate() {
-                if slot == cur_pos + 1 {
-                    continue;
-                }
-                if v == target_v {
-                    raw_i = i;
-                    break;
-                }
-                v += 1;
-            }
+            let raw_i = find_num_slot_raw_idx(&numbers, cur_pos, target_v)
+                .ok_or_else(|| "Повреждённый поток BWT-NS: некорректный индекс NUM".to_string())?;
             let target = numbers.remove(raw_i);
             fixed[target] = ch as i16;
+        } else {
+            return Err(format!("Повреждённый поток BWT-NS: неизвестный op-токен {}", tok));
         }
     }
 
@@ -10088,8 +10477,10 @@ where
             precomp_ranges.iter().any(|&(s, e)| s < b_end && e > b_start)
         };
         // Адаптивный Multi-Ray BWT-NS v3.1 (mode = 8): ускоряет одиночные крупные блоки в 1.7-3.0x,
-        // когда свободных ядер CPU больше, чем число блоков; при большом числе блоков остаётся 1-Way (mode = 7).
-        let rays_per_block = if total_blocks == 1 && max_threads >= 4 && total_bytes >= 2 * 1024 * 1024 {
+        // когда свободных ядер CPU больше, чем число блоков; в Ultra всегда используем 1-Way (mode = 7) ради макс. плотности.
+        let rays_per_block = if mode == CompressMode::Ultra {
+            1usize
+        } else if total_blocks == 1 && max_threads >= 4 && total_bytes >= 2 * 1024 * 1024 {
             4usize
         } else if total_blocks.saturating_mul(2) <= max_threads && max_threads >= 2 && total_bytes >= 1024 * 1024 {
             2usize
@@ -10165,7 +10556,7 @@ where
             }
             match block[8] {
                 0 => stats.raw += 1,
-                1 | 3 | 5 | 6 | 7 | 8 => stats.bwt_ns += 1,
+                1 | 3 | 5 | 6 | 7 | 8 | 10 => stats.bwt_ns += 1,
                 2 => stats.lzp += 1,
                 4 => stats.lz += 1,
                 9 => stats.precomp += 1,
@@ -10782,12 +11173,16 @@ mod bwt_ns_v3_tests {
         let n = src.len();
         let (bwt, primary) = bwt_encode(&src);
 
-        // 1-Way (mode 7) с чистым NS (EWMA + Barrier + la/la2)
+        // 1-Way (mode 10: BWT-NS v3.2 + AdapProb) + проверка обратной совместимости mode 7 (v3.1)
         let (m, p) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, 1);
-        assert_eq!(m, 7);
+        assert_eq!(m, 10);
         let blk = wrap_block(n, m, &p);
         let mut pos = 0;
         assert_eq!(decompress_block(&blk, &mut pos).unwrap(), src);
+
+        let p7 = wrap_filtered_payload((6 << 3) | 0x40, 0, n, &encode_bwt_ns_v31_payload(&bwt, primary, 2));
+        let blk7 = wrap_block(n, 7, &p7);
+        assert_eq!(decompress_block(&blk7, &mut 0).unwrap(), src);
 
         // Multi-Ray (mode 8) на 2 и 4 лучах с чистым NS
         for rays in [2usize, 4] {
@@ -10955,5 +11350,258 @@ mod bwt_ns_v3_tests {
         assert_eq!(read_varint(&encoded, &mut 0).unwrap(), usize::MAX);
         *encoded.last_mut().unwrap() += 1;
         assert!(read_varint(&encoded, &mut 0).is_err());
+    }
+
+    #[test]
+    fn test_legacy_decoders_reject_malformed_inputs_without_panicking() {
+        // 1. LZP: валидный раундтрип + защита от завышенного ex_count, нехватки токенов и лишнего хвоста
+        let sample = b"ABCDABCDABCDABCD0123456789ABCDEF".repeat(32);
+        let lzp_payload = encode_lzp_payload(&sample);
+        let mut lzp_pos = 0usize;
+        assert_eq!(
+            decompress_block_lzp(&lzp_payload, &mut lzp_pos, sample.len()).unwrap(),
+            sample
+        );
+        assert_eq!(lzp_pos, lzp_payload.len());
+
+        let mut lzp_trailing = lzp_payload.clone();
+        lzp_trailing.push(0xAA);
+        assert!(decompress_block(&wrap_block(sample.len(), 2, &lzp_trailing), &mut 0).is_err());
+
+        // Подменяем ex_count на usize::MAX в LZP-блоке (не должно быть паники аллокатора)
+        let mut p_scan = 0usize;
+        let _ = rans_decode_seg0(&lzp_payload, &mut p_scan, 256).unwrap();
+        let _ = rans_decode_seg0(&lzp_payload, &mut p_scan, 256).unwrap();
+        let mut bad_ex_count = lzp_payload[..p_scan].to_vec();
+        write_varint(&mut bad_ex_count, usize::MAX);
+        assert!(decompress_block_lzp(&bad_ex_count, &mut 0, sample.len()).is_err());
+
+        // Неверная длина n при валидном LZP-потоке
+        assert!(decompress_block_lzp(&lzp_payload, &mut 0, sample.len() + 10).is_err());
+
+        // 2. BWT-NS v1 (mode == 1): валидный раундтрип + обрезка/порча без паники
+        let (bwt, primary) = bwt_encode(&sample);
+        let v1_inner = encode_bwt_ns_payload(&bwt, primary);
+        let mut v1_payload = Vec::with_capacity(1 + v1_inner.len());
+        v1_payload.push(0u8); // flags = 0
+        v1_payload.extend_from_slice(&v1_inner);
+        let v1_block = wrap_block(sample.len(), 1, &v1_payload);
+        assert_eq!(decompress_block(&v1_block, &mut 0).unwrap(), sample);
+
+        let mut v1_bad = v1_payload.clone();
+        v1_bad.push(0);
+        assert!(decompress_block(&wrap_block(sample.len(), 1, &v1_bad), &mut 0).is_err());
+        // Пустая маска алфавита при m > 0 должна вернуть Err (пустой список кандидатов), а не panic
+        let mut v1_empty_mask = v1_payload.clone();
+        v1_empty_mask[7..39].fill(0);
+        assert!(decompress_block(&wrap_block(sample.len(), 1, &v1_empty_mask), &mut 0).is_err());
+
+        // 3. BWT-NS v2 (mode == 3): валидный раундтрип + пустая маска алфавита без panic
+        let v2_payload = wrap_filtered_payload(0, 0, sample.len(), &encode_bwt_ns_v2_payload(&bwt, primary));
+        let v2_block = wrap_block(sample.len(), 3, &v2_payload);
+        assert_eq!(decompress_block(&v2_block, &mut 0).unwrap(), sample);
+        let mut v2_empty_mask = v2_payload.clone();
+        v2_empty_mask[7..39].fill(0);
+        assert!(decompress_block(&wrap_block(sample.len(), 3, &v2_empty_mask), &mut 0).is_err());
+
+        // 4. BCJ-Planar substream: проверка строгой изоляции comp_len
+        let mut substream = Vec::new();
+        let inner = wrap_filtered_payload(0x40, 0, sample.len(), &encode_bwt_ns_v31_payload(&bwt, primary, 5));
+        write_varint(&mut substream, sample.len());
+        substream.push(2u8);
+        write_varint(&mut substream, inner.len() - 1);
+        substream.extend_from_slice(&inner);
+        assert!(decode_substream_bwt_ns(&substream, &mut 0, sample.len()).is_err());
+    }
+
+    #[test]
+    fn test_delta16_planar_roundtrip_and_ultra_single_ray() {
+        // Плавный 16-битный сигнал (имитация x-ray / 16-bit сенсора) с нечётным хвостом
+        let mut img = Vec::with_capacity(65_537);
+        let mut rng = 0x1357_9BDF_2468_ACE0u64;
+        let mut val: i32 = 16000;
+        for i in 0..32_768usize {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let noise = ((rng >> 56) as i8 as i32) / 16; // -8..+7
+            let wave = (((i as f64) * 0.01).sin() * 20.0) as i32;
+            val = (val + noise + (wave / 8)).clamp(0, 65535);
+            img.extend_from_slice(&(val as u16).to_le_bytes());
+        }
+        img.push(0x7F); // проверка нечётного хвоста
+
+        assert!(is_delta16_block(&img), "16-битный плавный сигнал должен распознаваться is_delta16_block");
+        assert!(!is_delta16_block(include_bytes!("codec.rs")), "исходный код не должен распознаваться как delta16");
+        let enc = delta16_planar_encode(&img);
+        assert_eq!(delta16_planar_decode(&enc), img);
+
+        let (comp_d16, _) = compress_bytes_with_progress(&img, CompressMode::Auto, 1024 * 1024, |_, _, _, _| {});
+        assert_eq!(decompress_bytes_with_progress(&comp_d16, |_, _, _, _| {}).unwrap(), img);
+
+        // Проверяем, что delta16_planar жмёт ощутимо лучше обычного Byte-Shuffle(2)
+        let shuf2 = byte_shuffle_encode(&img, 2);
+        let (bwt_s2, prim_s2) = bwt_encode(&shuf2);
+        let len_s2 = encode_bwt_ns_v31_payload(&bwt_s2, prim_s2, 3).len();
+        let (bwt_d16, prim_d16) = bwt_encode(&enc);
+        let len_d16 = encode_bwt_ns_v31_payload(&bwt_d16, prim_d16, 3).len();
+        assert!(
+            len_d16 < len_s2,
+            "delta16_planar ({}) должен быть меньше byte_shuffle(2) ({})",
+            len_d16,
+            len_s2
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_bwt_ns_profile_and_corpora() {
+        use std::time::Instant;
+
+        fn profile_dataset(name: &str, data: &[u8], num_cap: usize) {
+            let t0 = Instant::now();
+            let (bwt, primary) = bwt_encode(data);
+            let dt_bwt = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            let mut prof = BwtNsBitProfile::default();
+            let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<DualProb, true, false, true>(&bwt, num_cap, None, Some(&mut prof));
+            let dt_enc = t1.elapsed().as_secs_f64() * 1000.0;
+            prof.total_bytes = rc_bytes.len();
+            prof.m_runs = m;
+
+            let t2 = Instant::now();
+            let mut rc = RangeDecoder::new(&rc_bytes).unwrap();
+            let dec_bwt = decode_bwt_ns_v3_stream_impl::<DualProb, true, false>(&mut rc, m, &mask, bwt.len(), num_cap).unwrap();
+            let dt_dec_ns = t2.elapsed().as_secs_f64() * 1000.0;
+
+            let t3 = Instant::now();
+            let dec_raw = bwt_decode(&dec_bwt, primary);
+            let dt_ibwt = t3.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(dec_raw, data);
+
+            // A/B тест BWT-NS v3.2 + AdapProb (mode = 10)
+            let t4 = Instant::now();
+            let (m32, mask32, rc32) = encode_bwt_ns_v3_stream_impl::<AdapProb, true, true, false>(&bwt, num_cap, None, None);
+            let dt_enc32 = t4.elapsed().as_secs_f64() * 1000.0;
+            let t5 = Instant::now();
+            let mut dec_rc32 = RangeDecoder::new(&rc32).unwrap();
+            let dec_bwt32 = decode_bwt_ns_v3_stream_impl::<AdapProb, true, true>(&mut dec_rc32, m32, &mask32, bwt.len(), num_cap).unwrap();
+            let dt_dec32 = t5.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(dec_bwt32, bwt, "BWT-NS v3.2 roundtrip mismatch!");
+            let diff32 = rc32.len() as isize - rc_bytes.len() as isize;
+            let diff32_pct = diff32 as f64 / rc_bytes.len().max(1) as f64 * 100.0;
+            println!(
+                "  A/B v3.2+AdapProb: {} B ({:+} B, {:+.2}%) | enc={:.1}ms, dec={:.1}ms",
+                rc32.len(),
+                diff32,
+                diff32_pct,
+                dt_enc32,
+                dt_dec32
+            );
+
+            let tot = prof.total_bytes.max(1) as f64;
+            println!(
+                "\n=== {} ({} B -> {} B, {:.2}%) ===",
+                name,
+                data.len(),
+                prof.total_bytes,
+                prof.total_bytes as f64 / data.len() as f64 * 100.0
+            );
+            println!(
+                "  Timing: bwt={:.1}ms, ns_enc={:.1}ms | ns_dec={:.1}ms, ibwt={:.1}ms (ibwt share={:.1}%)",
+                dt_bwt,
+                dt_enc,
+                dt_dec_ns,
+                dt_ibwt,
+                dt_ibwt / (dt_dec_ns + dt_ibwt).max(0.001) * 100.0
+            );
+            println!(
+                "  Runs m={}, sym_events={}, rank0_hit={:.1}%, next_fixed_known={:.1}%",
+                prof.m_runs,
+                prof.sym_events,
+                prof.rank0_hits as f64 / prof.sym_events.max(1) as f64 * 100.0,
+                prof.next_fixed_known as f64 / prof.sym_events.max(1) as f64 * 100.0
+            );
+            println!(
+                "  Bytes: rank0={} ({:.1}%) | rank1={} ({:.1}%) | rank2+={} ({:.1}%) | has_run={} ({:.1}%) | run_len={} ({:.1}%) | is_num={} ({:.1}%) | num_idx={} ({:.1}%) | is_end={} ({:.1}%)",
+                prof.rank0_bytes, prof.rank0_bytes as f64 / tot * 100.0,
+                prof.rank1_bytes, prof.rank1_bytes as f64 / tot * 100.0,
+                prof.rank2p_bytes, prof.rank2p_bytes as f64 / tot * 100.0,
+                prof.has_run_bytes, prof.has_run_bytes as f64 / tot * 100.0,
+                prof.run_len_bytes, prof.run_len_bytes as f64 / tot * 100.0,
+                prof.is_num_bytes, prof.is_num_bytes as f64 / tot * 100.0,
+                prof.num_idx_bytes, prof.num_idx_bytes as f64 / tot * 100.0,
+                prof.is_end_bytes, prof.is_end_bytes as f64 / tot * 100.0,
+            );
+        }
+
+        // 1. Реальный Rust-код проекта (~420 КБ)
+        let rust_code = include_bytes!("codec.rs");
+        profile_dataset("src/codec.rs", rust_code, 2);
+
+        // 2. Синтетический табличный JSON (3 МБ, имитация 12.json) -> проверка LZ_SAMPLE_MARGIN_PCT
+        let mut json_tbl = Vec::with_capacity(3 * 1024 * 1024);
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        json_tbl.extend_from_slice(b"[\n");
+        let mut row = 0u64;
+        while json_tbl.len() < 3 * 1024 * 1024 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let ts = 1_700_000_000u64 + row * 13;
+            let price = 100.0 + ((rng & 0xFFFF) as f64) * 0.01;
+            let qty = ((rng >> 16) % 500) + 1;
+            let uid = (rng >> 32) % 100_000;
+            let line = format!(
+                "  {{\"id\":{},\"ts\":{},\"uid\":{},\"price\":{:.2},\"qty\":{},\"ok\":true}},\n",
+                row, ts, uid, price, qty
+            );
+            json_tbl.extend_from_slice(line.as_bytes());
+            row += 1;
+        }
+        json_tbl.extend_from_slice(b"{}]\n");
+        let t_a = Instant::now();
+        let (c_auto, st_auto) = compress_bytes_with_progress(&json_tbl, CompressMode::Auto, 32 * 1024 * 1024, |_, _, _, _| {});
+        let dt_a = t_a.elapsed().as_secs_f64() * 1000.0;
+        let t_u = Instant::now();
+        let (c_ultra, st_ultra) = compress_bytes_with_progress(&json_tbl, CompressMode::Ultra, 32 * 1024 * 1024, |_, _, _, _| {});
+        let dt_u = t_u.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "\n=== Tabular JSON ({} B): Auto={} B ({:.0}ms, NS:{} LZ:{}) vs Ultra={} B ({:.0}ms, NS:{} LZ:{}) | promising={} ===",
+            json_tbl.len(),
+            c_auto.len(), dt_a, st_auto.bwt_ns, st_auto.lz,
+            c_ultra.len(), dt_u, st_ultra.bwt_ns, st_ultra.lz,
+            lz_dp_candidate_promising(&json_tbl, 1)
+        );
+        profile_dataset("tabular_json_3MB", &json_tbl, 2);
+
+        // 3. 16-битное плавное изображение (2 МБ, имитация x-ray): Byte-Shuffle(2) vs Delta16-Planar
+        let mut img = Vec::with_capacity(2 * 1024 * 1024);
+        let mut val: i32 = 16000;
+        for i in 0..(1024 * 1024usize) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let noise = ((rng >> 56) as i8 as i32) / 8;
+            let wave = (((i as f64) * 0.005).sin() * 40.0) as i32;
+            val = (val + noise + (wave / 16)).clamp(0, 65535);
+            img.extend_from_slice(&(val as u16).to_le_bytes());
+        }
+        let s2 = byte_shuffle_encode(&img, 2);
+        let d16 = delta16_planar_encode(&img);
+        profile_dataset("xray_sim_2MB (Byte-Shuffle-2)", &s2, 3);
+        profile_dataset("xray_sim_2MB (Delta16-ZigZag-Planar)", &d16, 3);
+
+        // 4. Реальный x86-64 PE бинарник (target/release/nscomp.exe): LZ-DualProb vs BCJ-Planar
+        if let Ok(exe) = std::fs::read("target/release/nscomp.exe") {
+            let t_lz = Instant::now();
+            let p_lz = encode_lz_dp_payload_level(&exe, 1);
+            let dt_lz = t_lz.elapsed().as_secs_f64() * 1000.0;
+            let t_bcj = Instant::now();
+            let p_bcj = encode_bcj_planar_bwt_ns_payload(&exe);
+            let dt_bcj = t_bcj.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "\n=== PE x86-64 target/release/nscomp.exe ({} B) | bcj_promising={} ===\n  LZ-DP(lvl1): {} B ({:.2}%) in {:.0}ms\n  BCJ-Planar:  {} B ({:.2}%) in {:.0}ms",
+                exe.len(),
+                bcj_planar_candidate_promising(&exe, false, 1),
+                p_lz.len(), p_lz.len() as f64 / exe.len() as f64 * 100.0, dt_lz,
+                p_bcj.len(), p_bcj.len() as f64 / exe.len() as f64 * 100.0, dt_bcj,
+            );
+        }
     }
 }

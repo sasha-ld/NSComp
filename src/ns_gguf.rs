@@ -4,164 +4,20 @@
 // и распараллеливается на все ядра CPU.
 
 use crate::codec::is_cancelled;
-
-const RC_TOP: u32 = 1 << 24;
+use crate::entropy::{dec_dp12, enc_dp12, DualProb12 as DualProb, RangeDecoder, RangeEncoder};
 
 pub const GGUF_KIND_Q4K: u8 = 1;
 pub const GGUF_KIND_Q6K: u8 = 2;
 
-#[derive(Clone, Copy)]
-struct DualProb {
-    p1: u16,
-    p2: u16,
-}
-
-impl DualProb {
-    #[inline(always)]
-    const fn new(p: u16) -> Self {
-        Self { p1: p, p2: p }
-    }
-
-    #[inline(always)]
-    fn prob(&self) -> u32 {
-        ((self.p1 as u32 + self.p2 as u32) >> 1).clamp(1, 4095)
-    }
-
-    #[inline(always)]
-    fn update(&mut self, bit: bool) {
-        if bit {
-            self.p1 += (4096 - self.p1) >> 4;
-            self.p2 += (4096 - self.p2) >> 7;
-        } else {
-            self.p1 -= self.p1 >> 4;
-            self.p2 -= self.p2 >> 7;
-        }
-    }
-}
-
-struct RcEnc {
-    low: u64,
-    range: u32,
-    cache: u8,
-    cache_size: u64,
-    out: Vec<u8>,
-}
-
-impl RcEnc {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            low: 0,
-            range: u32::MAX,
-            cache: 0,
-            cache_size: 1,
-            out: Vec::with_capacity(cap),
-        }
-    }
-
-    #[inline(always)]
-    fn shift_low(&mut self) {
-        let low_hi = (self.low >> 32) as u32;
-        if (self.low as u32) < 0xFF00_0000 || low_hi != 0 {
-            let mut temp = self.cache;
-            loop {
-                self.out.push(temp.wrapping_add(low_hi as u8));
-                temp = 0xFF;
-                self.cache_size -= 1;
-                if self.cache_size == 0 {
-                    break;
-                }
-            }
-            self.cache = ((self.low as u32) >> 24) as u8;
-        }
-        self.cache_size += 1;
-        self.low = ((self.low as u32) << 8) as u64;
-    }
-
-    #[inline(always)]
-    fn enc_bit(&mut self, dp: &mut DualProb, bit: bool) {
-        let p = dp.prob();
-        let bound = (self.range >> 12) * p;
-        if bit {
-            self.range = bound;
-        } else {
-            self.low += bound as u64;
-            self.range -= bound;
-        }
-        dp.update(bit);
-        while self.range < RC_TOP {
-            self.range <<= 8;
-            self.shift_low();
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        for _ in 0..5 {
-            self.shift_low();
-        }
-        self.out
-    }
-}
-
-struct RcDec<'a> {
-    data: &'a [u8],
-    pos: usize,
-    code: u32,
-    range: u32,
-}
-
-impl<'a> RcDec<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        let mut d = Self {
-            data,
-            pos: 0,
-            code: 0,
-            range: u32::MAX,
-        };
-        for _ in 0..5 {
-            let b = d.read_byte();
-            d.code = (d.code << 8) | b as u32;
-        }
-        d
-    }
-
-    #[inline(always)]
-    fn read_byte(&mut self) -> u8 {
-        if self.pos < self.data.len() {
-            let b = self.data[self.pos];
-            self.pos += 1;
-            b
-        } else {
-            0
-        }
-    }
-
-    #[inline(always)]
-    fn dec_bit(&mut self, dp: &mut DualProb) -> bool {
-        let p = dp.prob();
-        let bound = (self.range >> 12) * p;
-        let bit = if self.code < bound {
-            self.range = bound;
-            true
-        } else {
-            self.code -= bound;
-            self.range -= bound;
-            false
-        };
-        dp.update(bit);
-        while self.range < RC_TOP {
-            self.range <<= 8;
-            self.code = (self.code << 8) | self.read_byte() as u32;
-        }
-        bit
-    }
-}
+type RcEnc = RangeEncoder;
+type RcDec<'a> = RangeDecoder<'a>;
 
 #[inline(always)]
 fn enc_tree(rc: &mut RcEnc, probs: &mut [DualProb], nbits: usize, val: usize) {
     let mut sym = 1usize;
     for i in (0..nbits).rev() {
         let bit = ((val >> i) & 1) != 0;
-        rc.enc_bit(&mut probs[sym], bit);
+        enc_dp12::<false>(rc, &mut probs[sym], bit);
         sym = (sym << 1) | (bit as usize);
     }
 }
@@ -170,7 +26,7 @@ fn enc_tree(rc: &mut RcEnc, probs: &mut [DualProb], nbits: usize, val: usize) {
 fn dec_tree(rc: &mut RcDec, probs: &mut [DualProb], nbits: usize) -> usize {
     let mut sym = 1usize;
     for _ in 0..nbits {
-        let bit = rc.dec_bit(&mut probs[sym]);
+        let bit = dec_dp12::<false>(rc, &mut probs[sym]);
         sym = (sym << 1) | (bit as usize);
     }
     sym - (1usize << nbits)
@@ -443,7 +299,7 @@ fn encode_q4k_aligned(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn decode_q4k_aligned(comp: &[u8], count: usize) -> Vec<u8> {
-    let mut rc = RcDec::new(comp);
+    let mut rc = RcDec::new_padded(comp);
     let mut out = vec![0u8; count * 144];
     let mut d_hi_p = [DualProb::new(2048); 256];
     let mut d_lo_p = [DualProb::new(2048); 256];
@@ -534,7 +390,7 @@ fn encode_q6k_aligned(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn decode_q6k_aligned(comp: &[u8], count: usize) -> Vec<u8> {
-    let mut rc = RcDec::new(comp);
+    let mut rc = RcDec::new_padded(comp);
     let mut out = vec![0u8; count * 210];
     let mut d_hi_p = [DualProb::new(2048); 256];
     let mut d_lo_p = [DualProb::new(2048); 256];

@@ -1,6 +1,9 @@
 // Бит-точный lossless-рекомпрессор Baseline DCT JPEG (SOF0): Huffman -> 2D-контекстный DualProb Range Coder.
 // Сжимает обычные .jpg фото (и .jpg внутри .docx/.pdf) на -18%..-25% со 100% побайтовым восстановлением!
 
+use crate::entropy::{
+    dec_dp12, enc_dp12, read_varint, write_varint, DualProb12, RangeDecoder, RangeEncoder,
+};
 use std::convert::TryInto;
 
 // --- MSB-first BitReader / BitWriter с JPEG byte-stuffing (0xFF -> 0xFF 0x00) ---
@@ -622,176 +625,52 @@ pub fn parse_baseline_jpeg_header_only(hdr: &[u8]) -> Result<JpegHeaderInfo, Str
     Err("Не найден SOS в заголовке NS-JPEG".into())
 }
 
-// --- 64-битный DualProb Range Coder (исправленная полярность P(!bit)) ---
+// --- 64-битный DualProb Range Coder (общий модуль entropy) ---
 #[derive(Clone, Copy)]
-struct DProb {
-    p1: u16,
-    p2: u16,
-}
+struct DProb(DualProb12);
 
 impl DProb {
     #[inline]
     fn new() -> Self {
-        Self { p1: 2048, p2: 2048 }
-    }
-    #[inline]
-    fn prob(&self) -> u32 {
-        (((self.p1 as u32) + (self.p2 as u32)) >> 1).clamp(1, 4095)
-    }
-    #[inline]
-    fn update(&mut self, bit: bool) {
-        if !bit {
-            self.p1 += (4096 - self.p1) >> 4;
-            self.p2 += (4096 - self.p2) >> 7;
-        } else {
-            self.p1 -= self.p1 >> 4;
-            self.p2 -= self.p2 >> 7;
-        }
+        Self(DualProb12::new(2048))
     }
 }
 
-struct RcEnc {
-    low: u64,
-    range: u32,
-    cache: u8,
-    cache_size: u64,
-    out: Vec<u8>,
-}
+struct RcEnc(RangeEncoder);
 
 impl RcEnc {
     fn with_capacity(cap: usize) -> Self {
-        Self {
-            low: 0,
-            range: u32::MAX,
-            cache: 0,
-            cache_size: 1,
-            out: Vec::with_capacity(cap),
-        }
-    }
-    #[inline]
-    fn shift_low(&mut self) {
-        let low_hi = (self.low >> 32) as u32;
-        if low_hi != 0 || (self.low as u32) < 0xFF00_0000 {
-            let mut temp = self.cache;
-            loop {
-                self.out.push(temp.wrapping_add(low_hi as u8));
-                temp = 0xFF;
-                self.cache_size -= 1;
-                if self.cache_size == 0 {
-                    break;
-                }
-            }
-            self.cache = ((self.low >> 24) & 0xFF) as u8;
-        }
-        self.cache_size += 1;
-        self.low = ((self.low as u32) << 8) as u64;
+        Self(RangeEncoder::with_capacity(cap))
     }
     #[inline]
     fn enc_bit(&mut self, dp: &mut DProb, bit: bool) {
-        let bound = (self.range >> 12) * dp.prob();
-        if !bit {
-            self.range = bound;
-        } else {
-            self.low += bound as u64;
-            self.range -= bound;
-        }
-        dp.update(bit);
-        while self.range < (1 << 24) {
-            self.range <<= 8;
-            self.shift_low();
-        }
+        enc_dp12::<true>(&mut self.0, &mut dp.0, bit);
     }
     #[inline]
     fn enc_direct(&mut self, val: u32, nbits: u32) {
-        for b in (0..nbits).rev() {
-            let bit = ((val >> b) & 1) != 0;
-            self.range >>= 1;
-            if bit {
-                self.low += self.range as u64;
-            }
-            while self.range < (1 << 24) {
-                self.range <<= 8;
-                self.shift_low();
-            }
-        }
+        self.0.encode_direct(val as usize, nbits as usize);
     }
-    fn finish(mut self) -> Vec<u8> {
-        for _ in 0..5 {
-            self.shift_low();
-        }
-        self.out
+    fn finish(self) -> Vec<u8> {
+        self.0.finish()
     }
 }
 
-struct RcDec<'a> {
-    data: &'a [u8],
-    pos: usize,
-    range: u32,
-    code: u32,
-}
+struct RcDec<'a>(RangeDecoder<'a>);
 
 impl<'a> RcDec<'a> {
     fn new(data: &'a [u8]) -> Result<Self, String> {
-        if data.len() < 5 {
-            return Err("Слишком короткий поток NS-JPEG RC".into());
-        }
-        let mut code = 0u32;
-        for i in 1..5 {
-            code = (code << 8) | (data[i] as u32);
-        }
-        Ok(Self {
+        Ok(Self(RangeDecoder::new_skip_first(
             data,
-            pos: 5,
-            range: u32::MAX,
-            code,
-        })
-    }
-    #[inline]
-    fn next_byte(&mut self) -> u8 {
-        if self.pos < self.data.len() {
-            let b = self.data[self.pos];
-            self.pos += 1;
-            b
-        } else {
-            0
-        }
+            "Слишком короткий поток NS-JPEG RC",
+        )?))
     }
     #[inline]
     fn dec_bit(&mut self, dp: &mut DProb) -> bool {
-        let bound = (self.range >> 12) * dp.prob();
-        let bit = if self.code < bound {
-            self.range = bound;
-            false
-        } else {
-            self.code -= bound;
-            self.range -= bound;
-            true
-        };
-        dp.update(bit);
-        while self.range < (1 << 24) {
-            self.code = (self.code << 8) | (self.next_byte() as u32);
-            self.range <<= 8;
-        }
-        bit
+        dec_dp12::<true>(&mut self.0, &mut dp.0)
     }
     #[inline]
     fn dec_direct(&mut self, nbits: u32) -> u32 {
-        let mut v = 0u32;
-        for _ in 0..nbits {
-            self.range >>= 1;
-            let bit = if self.code >= self.range {
-                self.code -= self.range;
-                1
-            } else {
-                0
-            };
-            v = (v << 1) | bit;
-            while self.range < (1 << 24) {
-                self.code = (self.code << 8) | (self.next_byte() as u32);
-                self.range <<= 8;
-            }
-        }
-        v
+        self.0.decode_direct(nbits as usize) as u32
     }
 }
 
@@ -1030,40 +909,6 @@ impl JpegDctModel {
             blk[k] = if neg { -(abs as i16) } else { abs as i16 };
         }
         last_nz
-    }
-}
-
-fn write_varint(out: &mut Vec<u8>, mut val: usize) {
-    loop {
-        let mut b = (val & 0x7F) as u8;
-        val >>= 7;
-        if val != 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if val == 0 {
-            break;
-        }
-    }
-}
-
-fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, String> {
-    let mut val = 0usize;
-    let mut shift = 0u32;
-    loop {
-        if *pos >= data.len() {
-            return Err("Неожиданный конец varint NS-JPEG".into());
-        }
-        let b = data[*pos];
-        *pos += 1;
-        val |= ((b & 0x7F) as usize) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(val);
-        }
-        shift += 7;
-        if shift >= 64 {
-            return Err("Переполнение varint NS-JPEG".into());
-        }
     }
 }
 

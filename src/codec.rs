@@ -7113,9 +7113,12 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 let (mut ns_mode, mut p_ns) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, num_rays);
 
                 // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP
+                // (в Ultra проверяем на любом размере блока, чтобы 64-МиБ блок не проигрывал 32-МиБ Auto).
                 if (flags & 2) != 0
                     && (flags & 0x38) == 0
-                    && (n <= 262_144 || (n <= 20 * 1024 * 1024 && filtered.len() * 100 >= n * 15))
+                    && (n <= 262_144
+                        || ((mode == CompressMode::Ultra || n <= 20 * 1024 * 1024)
+                            && filtered.len() * 100 >= n * 15))
                 {
                     let raw_flags = flags & 5;
                     let base_buf = if (raw_flags & 4) != 0 {
@@ -9959,8 +9962,14 @@ where
         (None, None) => after_precomp_slice,
     };
 
-    // 2. LRM запускаем только на многоблочных потоках (внутри одного блока Pre-LZP + BWT сами видят все повторы!)
-    let lrm_prepared = if mode != CompressMode::Lzp && after_precomp.len() > eff_block_size {
+    // 2. LRM запускаем на многоблочных потоках, а в Ultra с 64-МиБ блоком — уже выше 32 МиБ
+    // (окно prev у LZ-DualProb ограничено 32 МиБ, а пограничная проверка Ultra сравнит +LRM и -LRM).
+    let lrm_threshold = if mode == CompressMode::Ultra {
+        eff_block_size.min(32 * 1024 * 1024)
+    } else {
+        eff_block_size
+    };
+    let lrm_prepared = if mode != CompressMode::Lzp && after_precomp.len() > lrm_threshold {
         let min_bridge_dist = allow_xor.then_some(eff_block_size / 2);
         lrm_encode(after_precomp, min_bridge_dist, is_cancelled).and_then(prepare_lrm)
     } else {

@@ -169,8 +169,14 @@ pub(crate) struct NsTextEncoded {
 }
 
 /// Кодирует блок с помощью динамического словаря частых слов.
+/// `suffix_sort = true` сортирует Tier-2 по окончанию слова (лучше для прозы: `enwik8`, `dickens`, `webster`),
+/// `suffix_sort = false` — лексикографически по префиксу (лучше для XML/БД/кода: `osdb`, `xml`, `samba`).
 /// Возвращает `None`, если словарь не даёт существенного выигрыша.
 pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
+    encode_ns_text_with_order(input, false)
+}
+
+pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Option<NsTextEncoded> {
     let mode = detect_text_mode(input)?;
     let n = input.len();
     let single_byte_euro = mode == MODE_ASCII && is_single_byte_euro_text(input);
@@ -286,10 +292,11 @@ pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
     let mut tier2: Vec<Vec<u8>> = tier2_cands.into_iter().map(|(_, w)| w).collect();
 
     tier1.sort_unstable();
-    // Сортировка Tier-2 по суффиксу (с конца слова): слова с одинаковыми окончаниями
-    // (-ing, -ed, -tion, -ly, -ment, -ов, -ая, -ие) получают общий lead-байт и выстраиваются
-    // в BWT по синтаксическому контексту (существенно улучшает предсказание предыдущего слова!).
-    tier2.sort_unstable_by(|a, b| a.iter().rev().cmp(b.iter().rev()));
+    if suffix_sort {
+        tier2.sort_unstable_by(|a, b| a.iter().rev().cmp(b.iter().rev()));
+    } else {
+        tier2.sort_unstable();
+    }
 
     let total_words = tier1.len() + tier2.len();
     if total_words == 0 {

@@ -7313,16 +7313,27 @@ struct NsTextPlan {
     decision: NsTextDecision,
     try_pre_lzp: bool,
     try_no_pre_lzp: bool,
+    suffix_sort: bool,
 }
 
 fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
-    let skip = NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true };
+    let skip = NsTextPlan {
+        decision: NsTextDecision::Skip,
+        try_pre_lzp: true,
+        try_no_pre_lzp: true,
+        suffix_sort: false,
+    };
     if !crate::ns_text::is_text_dict_candidate(data) {
         return skip;
     }
     let n = data.len();
     if n < LZ_SAMPLE_MIN_BLOCK {
-        return NsTextPlan { decision: NsTextDecision::TryBoth, try_pre_lzp: true, try_no_pre_lzp: true };
+        return NsTextPlan {
+            decision: NsTextDecision::TryBoth,
+            try_pre_lzp: true,
+            try_no_pre_lzp: true,
+            suffix_sort: false,
+        };
     }
     if is_cancelled() {
         return skip;
@@ -7332,38 +7343,53 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
         let start = (n / 3) * k - LZ_SAMPLE_PART / 2;
         sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
     }
-    let enc = match crate::ns_text::encode_ns_text(&sample) {
+    let enc_alpha = match crate::ns_text::encode_ns_text_with_order(&sample, false) {
         Some(e) => e,
         None => return skip,
     };
     if is_cancelled() {
         return skip;
     }
-    // Сравниваем NS-Text (+ Pre-LZP и без Pre-LZP) против обычного BWT-NS v3.2 на выборке.
-    // На 512 КиБ сжатый словарь (~6 КиБ) весит ~1.2%, а на 32 МиБ — ~0.02%, поэтому учитываем 15% его сырого размера.
-    let dict_est = enc.dict_bytes.len() / 6;
-    let (filt_t, flags_t, _) = apply_bwt_prefilters(&enc.data);
-    let (bwt_t, prim_t) = bwt_encode(&filt_t);
-    let cap_t = if (flags_t & 0x38) == 0 { if (flags_t & 2) != 0 { 0 } else { 2 } } else { 3 };
-    let text_lzp_len = encode_bwt_ns_v32_payload(&bwt_t, prim_t, &[], cap_t).len() + dict_est;
+    // Выбираем порядок Tier-2 (префиксный vs суффиксный) на выборке 512 КиБ:
+    // суффиксный выигрывает на прозе (enwik8/dickens/webster), префиксный — на XML/БД/коде (osdb/xml/samba).
+    let eval_enc = |enc: &crate::ns_text::NsTextEncoded| -> (usize, usize, bool, bool) {
+        let dict_est = enc.dict_bytes.len() / 6;
+        let (filt_t, flags_t, _) = apply_bwt_prefilters(&enc.data);
+        let (bwt_t, prim_t) = bwt_encode(&filt_t);
+        let cap_t = if (flags_t & 0x38) == 0 { if (flags_t & 2) != 0 { 0 } else { 2 } } else { 3 };
+        let text_lzp_len = encode_bwt_ns_v32_payload(&bwt_t, prim_t, &[], cap_t).len() + dict_est;
+        if (flags_t & 2) != 0 && (flags_t & 0x38) == 0 {
+            let (bwt_t0, prim_t0) = bwt_encode(&enc.data);
+            let text_raw_len = encode_bwt_ns_v32_payload(&bwt_t0, prim_t0, &[], 2).len() + dict_est;
+            if is_ultra {
+                let best = text_lzp_len.min(text_raw_len);
+                let close = text_lzp_len.abs_diff(text_raw_len).saturating_mul(100) <= best.saturating_mul(2);
+                (best, text_raw_len, close || text_lzp_len <= text_raw_len, close || text_raw_len < text_lzp_len)
+            } else if text_raw_len <= text_lzp_len {
+                (text_raw_len, text_raw_len, false, true)
+            } else {
+                (text_lzp_len, text_raw_len, true, false)
+            }
+        } else {
+            (text_lzp_len, text_lzp_len, true, false)
+        }
+    };
+
+    let (alpha_best, _, alpha_lzp, alpha_nolzp) = eval_enc(&enc_alpha);
     if is_cancelled() {
         return skip;
     }
-    let (text_best, try_pre_lzp, try_no_pre_lzp) = if (flags_t & 2) != 0 && (flags_t & 0x38) == 0 {
-        let (bwt_t0, prim_t0) = bwt_encode(&enc.data);
-        let text_raw_len = encode_bwt_ns_v32_payload(&bwt_t0, prim_t0, &[], 2).len() + dict_est;
-        if is_ultra {
-            let best = text_lzp_len.min(text_raw_len);
-            let close = text_lzp_len.abs_diff(text_raw_len).saturating_mul(100) <= best.saturating_mul(2);
-            (best, close || text_lzp_len <= text_raw_len, close || text_raw_len < text_lzp_len)
-        } else if text_raw_len <= text_lzp_len {
-            (text_raw_len, false, true)
+    let (text_best, try_pre_lzp, try_no_pre_lzp, suffix_sort) =
+        if let Some(enc_suf) = crate::ns_text::encode_ns_text_with_order(&sample, true) {
+            let (suf_best, _, suf_lzp, suf_nolzp) = eval_enc(&enc_suf);
+            if suf_best < alpha_best {
+                (suf_best, suf_lzp, suf_nolzp, true)
+            } else {
+                (alpha_best, alpha_lzp, alpha_nolzp, false)
+            }
         } else {
-            (text_lzp_len, true, false)
-        }
-    } else {
-        (text_lzp_len, true, false)
-    };
+            (alpha_best, alpha_lzp, alpha_nolzp, false)
+        };
 
     let (filt_r, flags_r, _) = apply_bwt_prefilters(&sample);
     let (bwt_r, prim_r) = bwt_encode(&filt_r);
@@ -7391,11 +7417,11 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
     } else {
         NsTextDecision::Skip
     };
-    NsTextPlan { decision, try_pre_lzp, try_no_pre_lzp }
+    NsTextPlan { decision, try_pre_lzp, try_no_pre_lzp, suffix_sort }
 }
 
 fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) -> Option<Vec<u8>> {
-    let enc = crate::ns_text::encode_ns_text(data)?;
+    let enc = crate::ns_text::encode_ns_text_with_order(data, plan.suffix_sort)?;
     if is_cancelled() {
         return None;
     }
@@ -7669,7 +7695,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 let ns_text_plan = if !is_bin {
                     ns_text_sample_decision(data, mode == CompressMode::Ultra)
                 } else {
-                    NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true }
+                    NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true, suffix_sort: false }
                 };
                 if ns_text_plan.decision != NsTextDecision::Skip {
                     if let Some(p_txt) = encode_ns_text_bwt_payload(data, num_rays, ns_text_plan) {

@@ -1086,15 +1086,19 @@ fn find_num_slot_raw_idx(numbers: &[usize], cur_pos: usize, target_v: usize) -> 
 }
 
 fn decompress_block_bwt_ns_v2(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
-    decompress_block_bwt_ns_inner(data, pos, orig_n, false, false)
+    decompress_block_bwt_ns_inner(data, pos, orig_n, false, false, false)
 }
 
 fn decompress_block_bwt_ns_v31(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
-    decompress_block_bwt_ns_inner(data, pos, orig_n, true, false)
+    decompress_block_bwt_ns_inner(data, pos, orig_n, true, false, false)
 }
 
 fn decompress_block_bwt_ns_v32(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
-    decompress_block_bwt_ns_inner(data, pos, orig_n, true, true)
+    decompress_block_bwt_ns_inner(data, pos, orig_n, true, true, false)
+}
+
+fn decompress_block_bwt_ns_v4(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    decompress_block_bwt_ns_inner(data, pos, orig_n, true, true, true)
 }
 
 fn decompress_block_bwt_ns_inner(
@@ -1103,6 +1107,7 @@ fn decompress_block_bwt_ns_inner(
     orig_n: usize,
     use_q20_sse: bool,
     use_v32: bool,
+    use_v4: bool,
 ) -> Result<Vec<u8>, String> {
     if *pos >= data.len() {
         return Err("Неожиданный конец заголовка префильтров NS12".into());
@@ -1182,12 +1187,14 @@ fn decompress_block_bwt_ns_inner(
             let cap = if (flags & 0x80) != 0 { 3usize } else { 5usize };
             (cap, flags & 0x3F)
         };
-        let bwt = if use_v32 {
-            decode_bwt_ns_v3_stream_impl::<AdapProb, true, true>(&mut rc, m, mask, n, num_cap)?
+        let bwt = if use_v4 {
+            decode_bwt_ns_v3_stream_impl::<AdapProb, true, true, true>(&mut rc, m, mask, n, num_cap)?
+        } else if use_v32 {
+            decode_bwt_ns_v3_stream_impl::<AdapProb, true, true, false>(&mut rc, m, mask, n, num_cap)?
         } else if use_q20_sse {
-            decode_bwt_ns_v3_stream_impl::<DualProb, true, false>(&mut rc, m, mask, n, num_cap)?
+            decode_bwt_ns_v3_stream_impl::<DualProb, true, false, false>(&mut rc, m, mask, n, num_cap)?
         } else {
-            decode_bwt_ns_v3_stream_impl::<DualProb, false, false>(&mut rc, m, mask, n, num_cap)?
+            decode_bwt_ns_v3_stream_impl::<DualProb, false, false, false>(&mut rc, m, mask, n, num_cap)?
         };
         let work = if anchors.is_empty() {
             bwt_decode(&bwt, primary)
@@ -1483,6 +1490,9 @@ impl LogMix4 {
     const fn new() -> Self {
         Self { w: [768 << 10, 128 << 10, 128 << 10, 64 << 10] }
     }
+    const fn with_weights(w0: i32, w1: i32, w2: i32, w3: i32) -> Self {
+        Self { w: [w0 << 10, w1 << 10, w2 << 10, w3 << 10] }
+    }
     #[inline(always)]
     fn predict(&self, lut: &LogLut, p0: u16, p1: u16, p2: u16, p3: u16) -> (u16, [i32; 4]) {
         let x0 = lut.stretch(p0);
@@ -1503,6 +1513,42 @@ impl LogMix4 {
         self.w[1] = (self.w[1] + (err * x[1]) / 512).clamp(0, 2048 << 10);
         self.w[2] = (self.w[2] + (err * x[2]) / 512).clamp(0, 2048 << 10);
         self.w[3] = (self.w[3] + (err * x[3]) / 512).clamp(0, 2048 << 10);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LogMix6 {
+    w: [i32; 6],
+}
+impl LogMix6 {
+    const fn new() -> Self {
+        Self {
+            w: [512 << 10, 128 << 10, 128 << 10, 128 << 10, 64 << 10, 64 << 10],
+        }
+    }
+    #[inline(always)]
+    fn predict(&self, lut: &LogLut, p0: u16, p1: u16, p2: u16, p3: u16, p4: u16, p5: u16) -> (u16, [i32; 6]) {
+        let x0 = lut.stretch(p0);
+        let x1 = lut.stretch(p1);
+        let x2 = lut.stretch(p2);
+        let x3 = lut.stretch(p3);
+        let x4 = lut.stretch(p4);
+        let x5 = lut.stretch(p5);
+        let s = (((self.w[0] as i64) * (x0 as i64)
+            + (self.w[1] as i64) * (x1 as i64)
+            + (self.w[2] as i64) * (x2 as i64)
+            + (self.w[3] as i64) * (x3 as i64)
+            + (self.w[4] as i64) * (x4 as i64)
+            + (self.w[5] as i64) * (x5 as i64))
+            >> 20) as i32;
+        (lut.squash(s), [x0, x1, x2, x3, x4, x5])
+    }
+    #[inline(always)]
+    fn update(&mut self, bit: bool, p_mix: u16, x: [i32; 6]) {
+        let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
+        for i in 0..6 {
+            self.w[i] = (self.w[i] + (err * x[i]) / 512).clamp(0, 2048 << 10);
+        }
     }
 }
 
@@ -1545,6 +1591,40 @@ impl SseRow {
 #[inline(always)]
 fn bwt_ns_v31_o2_hash(prev2: u8, prev: u8, top_src: usize) -> usize {
     ((prev2 as usize).wrapping_mul(131) ^ ((prev as usize) << 2) ^ (top_src * 257)) & 1023
+}
+
+#[inline(always)]
+fn bwt_ns_v4_o2_hash(prev2: u8, prev: u8, top_src: usize) -> usize {
+    ((prev2 as usize).wrapping_mul(131) ^ ((prev as usize) << 6) ^ (top_src * 4099)) & 16383
+}
+
+#[inline(always)]
+fn bwt_ns_v4_o3_hash(prev3: u8, prev2: u8, prev: u8, top_src: usize) -> usize {
+    ((prev3 as usize).wrapping_mul(1009)
+        ^ (prev2 as usize).wrapping_mul(131)
+        ^ ((prev as usize) << 6)
+        ^ (top_src * 4099))
+        & 16383
+}
+
+#[inline(always)]
+fn bwt_ns_v4_tp_hash(prev: u8, top: u8, top_src: usize) -> usize {
+    ((prev as usize).wrapping_mul(257) ^ ((top as usize) << 5) ^ (top_src * 2053)) & 8191
+}
+
+#[inline(always)]
+fn bwt_ns_v4_is_num_o2_hash(prev: u8, ch: u8, from_sym: bool) -> usize {
+    ((prev as usize).wrapping_mul(131) ^ ((ch as usize) << 4) ^ ((from_sym as usize) * 2053)) & 4095
+}
+
+#[inline(always)]
+fn bwt_ns_v4_prev_run_bucket(extra: usize) -> usize {
+    match extra {
+        0 => 0,
+        1 => 1,
+        2..=4 => 2,
+        _ => 3,
+    }
 }
 
 // --- BWT-NS v3 / v3.1 (v0.24.0–v0.28.0): Order-2 last_after2 + адаптивное дерево rank_bits + Q20 LogMix + 17-pt SSE ---
@@ -1652,10 +1732,36 @@ pub(crate) struct BwtNsV3Model<P: ProbCell> {
     mix_run_eq2: Vec<LogMix2>,    // 16
     sse_run_eq2: Vec<SseRow>,     // 16
     num_idx_ch: Vec<P>,    // 256 * 4 = 1024
+
+    // v4 (mode = 13/14): Order-3/expanded Order-2/(prev,top) для rank0,
+    // контекстный rank_oct_prev, prev_run_b + per-char run_digit/run_cont, Order-2 is_num
+    rank0_o2_v4: Vec<P>,       // 16384
+    rank0_o3_v4: Vec<P>,       // 16384
+    rank0_tp_v4: Vec<P>,       // 8192
+    mix_rank0_v4: Vec<LogMix6>,// 24
+    sse_rank0_v4: Vec<SseRow>, // 64
+    rank_oct_prev: Vec<[P; 7]>,// 256
+    mix_rank_oct: Vec<LogMix2>,// 7
+    has_run_prun: Vec<P>,      // 256 * 4 = 1024
+    mix_has_run4: Vec<LogMix4>,// 16
+    run_digit_ch: Vec<P>,      // 256 * 4 = 1024
+    mix_run_digit: Vec<LogMix2>, // 8
+    run_cont_ch: Vec<P>,       // 256 * 4 = 1024
+    mix_run_cont: Vec<LogMix2>,// 8
+    is_num_o2: Vec<P>,         // 4096
+    mix_is_num4: Vec<LogMix4>, // 16
+    rank1_top: Vec<P>,         // 256 * 2 = 512
+    mix_rank1_v4: Vec<LogMix3>,// 12
+    rank_bits_cls: Vec<P>,     // 8 * 7 * 128 = 7168
+    mix_rank_bits: Vec<LogMix2>, // 7
+    run_eq1_prun: Vec<P>,      // 256 * 4 = 1024
+    mix_run_eq1_v4: Vec<LogMix3>, // 16
+    run_eq2_prun: Vec<P>,      // 256 * 4 = 1024
+    mix_run_eq2_v4: Vec<LogMix3>, // 16
 }
 
 impl<P: ProbCell> BwtNsV3Model<P> {
-    fn new(use_q20_sse: bool, use_v32: bool) -> Self {
+    fn new(use_q20_sse: bool, use_v32: bool, use_v4: bool) -> Self {
         let lut = log_lut();
         Self {
             rank0: vec![P::new(2048); 192],
@@ -1709,6 +1815,30 @@ impl<P: ProbCell> BwtNsV3Model<P> {
             mix_run_eq2: if use_v32 { vec![LogMix2::new(512, 512); 16] } else { Vec::new() },
             sse_run_eq2: if use_v32 { vec![SseRow::new(lut); 16] } else { Vec::new() },
             num_idx_ch: if use_v32 { vec![P::new(1536); 1024] } else { Vec::new() },
+
+            rank0_o2_v4: if use_v4 { vec![P::new(2048); 16384] } else { Vec::new() },
+            rank0_o3_v4: if use_v4 { vec![P::new(2048); 16384] } else { Vec::new() },
+            rank0_tp_v4: if use_v4 { vec![P::new(2048); 8192] } else { Vec::new() },
+            mix_rank0_v4: if use_v4 { vec![LogMix6::new(); 24] } else { Vec::new() },
+            sse_rank0_v4: if use_v4 { vec![SseRow::new(lut); 64] } else { Vec::new() },
+            rank_oct_prev: if use_v4 { vec![[P::new(2048); 7]; 256] } else { Vec::new() },
+            mix_rank_oct: if use_v4 { vec![LogMix2::new(640, 384); 7] } else { Vec::new() },
+            has_run_prun: if use_v4 { vec![P::new(1024); 1024] } else { Vec::new() },
+            mix_has_run4: if use_v4 { vec![LogMix4::with_weights(448, 384, 128, 64); 16] } else { Vec::new() },
+            run_digit_ch: if use_v4 { vec![P::new(2048); 1024] } else { Vec::new() },
+            mix_run_digit: if use_v4 { vec![LogMix2::new(640, 384); 8] } else { Vec::new() },
+            run_cont_ch: if use_v4 { vec![P::new(1024); 1024] } else { Vec::new() },
+            mix_run_cont: if use_v4 { vec![LogMix2::new(640, 384); 8] } else { Vec::new() },
+            is_num_o2: if use_v4 { vec![P::new(2048); 4096] } else { Vec::new() },
+            mix_is_num4: if use_v4 { vec![LogMix4::with_weights(448, 384, 128, 64); 16] } else { Vec::new() },
+            rank1_top: if use_v4 { vec![P::new(1536); 512] } else { Vec::new() },
+            mix_rank1_v4: if use_v4 { vec![LogMix3::new(640, 256, 128); 12] } else { Vec::new() },
+            rank_bits_cls: if use_v4 { vec![P::new(2048); 8 * 7 * 128] } else { Vec::new() },
+            mix_rank_bits: if use_v4 { vec![LogMix2::new(640, 384); 7] } else { Vec::new() },
+            run_eq1_prun: if use_v4 { vec![P::new(2048); 1024] } else { Vec::new() },
+            mix_run_eq1_v4: if use_v4 { vec![LogMix3::new(448, 448, 128); 16] } else { Vec::new() },
+            run_eq2_prun: if use_v4 { vec![P::new(1536); 1024] } else { Vec::new() },
+            mix_run_eq2_v4: if use_v4 { vec![LogMix3::new(448, 448, 128); 16] } else { Vec::new() },
         }
     }
 
@@ -1833,6 +1963,62 @@ impl<P: ProbCell> BwtNsV3Model<P> {
         d.update(bit);
         bit
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn enc_lmix6_sse(
+        rc: &mut RangeEncoder,
+        lut: &LogLut,
+        m: &mut LogMix6,
+        sse: &mut SseRow,
+        a: &mut P,
+        b: &mut P,
+        c: &mut P,
+        d: &mut P,
+        e: &mut P,
+        f: &mut P,
+        bit: bool,
+    ) {
+        let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob(), d.prob(), e.prob(), f.prob());
+        let (ps, idx, frac) = sse.refine(lut, pm);
+        rc.encode_bit(bit, ps);
+        m.update(bit, pm, xs);
+        sse.update(bit, idx, frac);
+        a.update(bit);
+        b.update(bit);
+        c.update(bit);
+        d.update(bit);
+        e.update(bit);
+        f.update(bit);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn dec_lmix6_sse(
+        rc: &mut RangeDecoder,
+        lut: &LogLut,
+        m: &mut LogMix6,
+        sse: &mut SseRow,
+        a: &mut P,
+        b: &mut P,
+        c: &mut P,
+        d: &mut P,
+        e: &mut P,
+        f: &mut P,
+    ) -> bool {
+        let (pm, xs) = m.predict(lut, a.prob(), b.prob(), c.prob(), d.prob(), e.prob(), f.prob());
+        let (ps, idx, frac) = sse.refine(lut, pm);
+        let bit = rc.decode_bit(ps);
+        m.update(bit, pm, xs);
+        sse.update(bit, idx, frac);
+        a.update(bit);
+        b.update(bit);
+        c.update(bit);
+        d.update(bit);
+        e.update(bit);
+        f.update(bit);
+        bit
+    }
 }
 
 #[allow(dead_code)]
@@ -1896,24 +2082,28 @@ impl SmallNumbers {
 
 #[cfg(test)]
 fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
-    encode_bwt_ns_v3_payload_impl::<DualProb, false, false>(bwt, primary, &[], num_cap)
+    encode_bwt_ns_v3_payload_impl::<DualProb, false, false, false>(bwt, primary, &[], num_cap)
 }
 
 fn encode_bwt_ns_v31_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
-    encode_bwt_ns_v3_payload_impl::<DualProb, true, false>(bwt, primary, &[], num_cap)
+    encode_bwt_ns_v3_payload_impl::<DualProb, true, false, false>(bwt, primary, &[], num_cap)
 }
 
 fn encode_bwt_ns_v32_payload(bwt: &[u8], primary: u32, anchors: &[u32], num_cap: usize) -> Vec<u8> {
-    encode_bwt_ns_v3_payload_impl::<AdapProb, true, true>(bwt, primary, anchors, num_cap)
+    encode_bwt_ns_v3_payload_impl::<AdapProb, true, true, false>(bwt, primary, anchors, num_cap)
 }
 
-fn encode_bwt_ns_v3_payload_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
+fn encode_bwt_ns_v4_payload(bwt: &[u8], primary: u32, anchors: &[u32], num_cap: usize) -> Vec<u8> {
+    encode_bwt_ns_v3_payload_impl::<AdapProb, true, true, true>(bwt, primary, anchors, num_cap)
+}
+
+fn encode_bwt_ns_v3_payload_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool, const V4: bool>(
     bwt: &[u8],
     primary: u32,
     anchors: &[u32],
     num_cap: usize,
 ) -> Vec<u8> {
-    let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, false>(bwt, num_cap, None, None);
+    let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, V4, false>(bwt, num_cap, None, None);
     let anchor_bytes = if V32 { 1 + anchors.len() * 4 } else { 0 };
     let mut payload = Vec::with_capacity(4 + anchor_bytes + 5 + 32 + 5 + rc_bytes.len());
     payload.extend_from_slice(&primary.to_le_bytes());
@@ -1930,7 +2120,7 @@ fn encode_bwt_ns_v3_payload_impl<P: ProbCell, const Q20_SSE: bool, const V32: bo
     payload
 }
 
-fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool, const PROFILE: bool>(
+fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool, const V4: bool, const PROFILE: bool>(
     bwt: &[u8],
     num_cap: usize,
     forced_mask: Option<&[u8; 32]>,
@@ -1983,13 +2173,15 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
     let mut keys = [0u64; 256];
 
     let lut = log_lut();
-    let mut mdl = BwtNsV3Model::<P>::new(Q20_SSE, V32);
+    let mut mdl = BwtNsV3Model::<P>::new(Q20_SSE, V32, V4);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut r0_hist = 0usize;
     let mut run_hist = 0usize;
     let mut num_hist = 0usize;
+    let mut prev_run_b = 0usize;
     let mut prev_ch = 0u8;
     let mut prev2_ch = 0u8;
+    let mut prev3_ch = 0u8;
 
     for pos in 0..m {
         let ch = run_chars[pos];
@@ -2101,7 +2293,28 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 #[cfg(test)]
                 let b_r0 = if PROFILE { rc.approx_bytes() } else { 0 };
                 let r0_idx = (el_b * 8 + rh) * 4 + top_src;
-                if Q20_SSE {
+                if V4 {
+                    let m0_idx = el_b * 4 + top_src;
+                    let s0_idx = (el_b.min(3) * 4 + top_src) * 4 + rh2;
+                    let p_idx = (prev_ch as usize) * 4 + top_src;
+                    let t_idx = (top_ch as usize) * 2 + ((el_b > 0) as usize);
+                    let o2_idx = bwt_ns_v4_o2_hash(prev2_ch, prev_ch, top_src);
+                    let o3_idx = bwt_ns_v4_o3_hash(prev3_ch, prev2_ch, prev_ch, top_src);
+                    let tp_idx = bwt_ns_v4_tp_hash(prev_ch, top_ch, top_src);
+                    BwtNsV3Model::enc_lmix6_sse(
+                        &mut rc,
+                        lut,
+                        &mut mdl.mix_rank0_v4[m0_idx],
+                        &mut mdl.sse_rank0_v4[s0_idx],
+                        &mut mdl.rank0[r0_idx],
+                        &mut mdl.rank0_prev[p_idx],
+                        &mut mdl.rank0_top[t_idx],
+                        &mut mdl.rank0_o2_v4[o2_idx],
+                        &mut mdl.rank0_o3_v4[o3_idx],
+                        &mut mdl.rank0_tp_v4[tp_idx],
+                        is_r0,
+                    );
+                } else if Q20_SSE {
                     let m0_idx = el_b * 4 + top_src;
                     let p_idx = (prev_ch as usize) * 4 + top_src;
                     let t_idx = (top_ch as usize) * 2 + ((el_b > 0) as usize);
@@ -2139,7 +2352,21 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     #[cfg(test)]
                     let b_r1 = if PROFILE { rc.approx_bytes() } else { 0 };
                     let r1_idx = (el_b * 4 + top_src) * 4 + rh2;
-                    if Q20_SSE {
+                    if V4 {
+                        let m1_idx = el_b * 2 + ((top_src > 0) as usize);
+                        let p1_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
+                        let t1_idx = (top_ch as usize) * 2 + ((el_b > 1) as usize);
+                        BwtNsV3Model::enc_lmix3_sse(
+                            &mut rc,
+                            lut,
+                            &mut mdl.mix_rank1_v4[m1_idx],
+                            &mut mdl.sse_rank1[m1_idx],
+                            &mut mdl.rank1[r1_idx],
+                            &mut mdl.rank1_prev[p1_idx],
+                            &mut mdl.rank1_top[t1_idx],
+                            is_r1,
+                        );
+                    } else if Q20_SSE {
                         let m1_idx = el_b * 2 + ((top_src > 0) as usize);
                         let p1_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
                         BwtNsV3Model::enc_lmix2_sse(
@@ -2204,7 +2431,17 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                                 let o_ctx = el_b * 4 + rh2;
                                 for o in 0..max_oct {
                                     let eq = oct == o;
-                                    if V32 {
+                                    if V4 {
+                                        BwtNsV3Model::enc_lmix2_sse(
+                                            &mut rc,
+                                            lut,
+                                            &mut mdl.mix_rank_oct[o],
+                                            &mut mdl.sse_rank_oct[o],
+                                            &mut mdl.rank_oct[o_ctx][o],
+                                            &mut mdl.rank_oct_prev[prev_ch as usize][o],
+                                            eq,
+                                        );
+                                    } else if V32 {
                                         BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_rank_oct[o], &mut mdl.rank_oct[o_ctx][o], eq);
                                     } else {
                                         BwtNsV3Model::enc_dp(&mut rc, &mut mdl.rank_oct[o_ctx][o], eq);
@@ -2221,11 +2458,25 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                                 let mut lo = 0usize;
                                 let mut hi = (1usize << bits) - 1;
                                 let rb_ctx = el_b.min(3);
+                                let rb_pcls = if V4 { bwt_ns_v3_ch_class(prev_ch) } else { 0 };
                                 for b in (0..bits).rev() {
                                     let mid = (lo + hi) >> 1;
                                     let bit = ((off >> b) & 1) != 0;
                                     if max_off > mid {
-                                        if V32 {
+                                        if V4 {
+                                            let n_idx = node.min(127);
+                                            let rbi = (rb_ctx * 7 + oct) * 128 + n_idx;
+                                            let rbi_c = (rb_pcls * 7 + oct) * 128 + n_idx;
+                                            BwtNsV3Model::enc_lmix2_sse(
+                                                &mut rc,
+                                                lut,
+                                                &mut mdl.mix_rank_bits[oct],
+                                                &mut mdl.sse_rank_bits[oct],
+                                                &mut mdl.rank_bits_v32[rbi],
+                                                &mut mdl.rank_bits_cls[rbi_c],
+                                                bit,
+                                            );
+                                        } else if V32 {
                                             let rbi = (rb_ctx * 7 + oct) * 128 + node.min(127);
                                             BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_rank_bits[oct], &mut mdl.rank_bits_v32[rbi], bit);
                                         } else {
@@ -2277,6 +2528,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 }
             }
         }
+        prev3_ch = prev2_ch;
         prev2_ch = prev_ch;
         prev_ch = ch;
 
@@ -2296,7 +2548,21 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
         let mc = cls * 2 + (from_sym as usize);
         #[cfg(test)]
         let b_hr = if PROFILE { rc.approx_bytes() } else { 0 };
-        if Q20_SSE {
+        if V4 {
+            let hr_p = (prev_for_run as usize) * 2 + (from_sym as usize);
+            let hr_pr = (ch as usize) * 4 + prev_run_b;
+            BwtNsV3Model::enc_lmix4_sse(
+                &mut rc,
+                lut,
+                &mut mdl.mix_has_run4[mc],
+                &mut mdl.sse_has_run[mc],
+                &mut mdl.has_run_g[run_ctx],
+                &mut mdl.has_run_ch[ch_ctx],
+                &mut mdl.has_run_prev[hr_p],
+                &mut mdl.has_run_prun[hr_pr],
+                had_run,
+            );
+        } else if Q20_SSE {
             let hr_p = (prev_for_run as usize) * 2 + (from_sym as usize);
             BwtNsV3Model::enc_lmix3_sse(
                 &mut rc,
@@ -2323,29 +2589,56 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             let mut extra = if V32 {
                 let eq_g = (cls * 4 + rb) * 2 + (from_sym as usize);
                 let eq_ch = (ch as usize) * 2 + (from_sym as usize);
+                let eq_pr = (ch as usize) * 4 + prev_run_b;
                 let is_eq1 = raw_extra == 1;
-                BwtNsV3Model::enc_lmix2_sse(
-                    &mut rc,
-                    lut,
-                    &mut mdl.mix_run_eq1[mc],
-                    &mut mdl.sse_run_eq1[mc],
-                    &mut mdl.run_eq1_g[eq_g],
-                    &mut mdl.run_eq1_ch[eq_ch],
-                    is_eq1,
-                );
+                if V4 {
+                    BwtNsV3Model::enc_lmix3_sse(
+                        &mut rc,
+                        lut,
+                        &mut mdl.mix_run_eq1_v4[mc],
+                        &mut mdl.sse_run_eq1[mc],
+                        &mut mdl.run_eq1_g[eq_g],
+                        &mut mdl.run_eq1_ch[eq_ch],
+                        &mut mdl.run_eq1_prun[eq_pr],
+                        is_eq1,
+                    );
+                } else {
+                    BwtNsV3Model::enc_lmix2_sse(
+                        &mut rc,
+                        lut,
+                        &mut mdl.mix_run_eq1[mc],
+                        &mut mdl.sse_run_eq1[mc],
+                        &mut mdl.run_eq1_g[eq_g],
+                        &mut mdl.run_eq1_ch[eq_ch],
+                        is_eq1,
+                    );
+                }
                 if is_eq1 {
                     0
                 } else {
                     let is_eq2 = raw_extra == 2;
-                    BwtNsV3Model::enc_lmix2_sse(
-                        &mut rc,
-                        lut,
-                        &mut mdl.mix_run_eq2[mc],
-                        &mut mdl.sse_run_eq2[mc],
-                        &mut mdl.run_eq2_g[eq_g],
-                        &mut mdl.run_eq2_ch[eq_ch],
-                        is_eq2,
-                    );
+                    if V4 {
+                        BwtNsV3Model::enc_lmix3_sse(
+                            &mut rc,
+                            lut,
+                            &mut mdl.mix_run_eq2_v4[mc],
+                            &mut mdl.sse_run_eq2[mc],
+                            &mut mdl.run_eq2_g[eq_g],
+                            &mut mdl.run_eq2_ch[eq_ch],
+                            &mut mdl.run_eq2_prun[eq_pr],
+                            is_eq2,
+                        );
+                    } else {
+                        BwtNsV3Model::enc_lmix2_sse(
+                            &mut rc,
+                            lut,
+                            &mut mdl.mix_run_eq2[mc],
+                            &mut mdl.sse_run_eq2[mc],
+                            &mut mdl.run_eq2_g[eq_g],
+                            &mut mdl.run_eq2_ch[eq_ch],
+                            is_eq2,
+                        );
+                    }
                     if is_eq2 { 0 } else { raw_extra - 2 }
                 }
             } else {
@@ -2362,14 +2655,37 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                         true
                     };
                     let d_idx = depth.min(15);
-                    if Q20_SSE {
+                    if V4 {
+                        let d_ch = (ch as usize) * 4 + depth.min(3);
+                        BwtNsV3Model::enc_lmix2_sse(
+                            &mut rc,
+                            lut,
+                            &mut mdl.mix_run_digit[cls],
+                            &mut mdl.sse_run_digit[cls],
+                            &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb],
+                            &mut mdl.run_digit_ch[d_ch],
+                            d_bit,
+                        );
+                    } else if Q20_SSE {
                         BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_run_digit[cls], &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
                     } else {
                         BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb], d_bit);
                     }
                     let cont = extra > 0;
                     let cont_idx = ((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize);
-                    if Q20_SSE {
+                    if V4 {
+                        let c_sse = rb * 2 + (from_sym as usize);
+                        let c_ch = (ch as usize) * 4 + depth.min(3);
+                        BwtNsV3Model::enc_lmix2_sse(
+                            &mut rc,
+                            lut,
+                            &mut mdl.mix_run_cont[c_sse],
+                            &mut mdl.sse_run_cont[c_sse],
+                            &mut mdl.run_cont[cont_idx],
+                            &mut mdl.run_cont_ch[c_ch],
+                            cont,
+                        );
+                    } else if Q20_SSE {
                         BwtNsV3Model::enc_dp_sse(&mut rc, lut, &mut mdl.sse_run_cont[rb * 2 + (from_sym as usize)], &mut mdl.run_cont[cont_idx], cont);
                     } else {
                         BwtNsV3Model::enc_dp(&mut rc, &mut mdl.run_cont[cont_idx], cont);
@@ -2389,6 +2705,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
         }
         ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (raw_extra.min(64) as i32) * 16) / 4;
         run_hist = ((run_hist << 1) | (had_run as usize)) & 7;
+        prev_run_b = bwt_ns_v4_prev_run_bucket(raw_extra);
 
         // 2. Кодирование следующего вхождения (numbers vs symbols + barrier)
         let mut avail_slots = 0usize;
@@ -2416,7 +2733,21 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             #[cfg(test)]
             let b_in = if PROFILE { rc.approx_bytes() } else { 0 };
             let n_ch_ctx = (ch as usize) * 4 + (from_sym as usize) * 2 + (had_run as usize);
-            if Q20_SSE {
+            if V4 {
+                let n_gap_ctx = (ch as usize) * 6 + gap_b;
+                let n_o2_ctx = bwt_ns_v4_is_num_o2_hash(prev_for_run, ch, from_sym);
+                BwtNsV3Model::enc_lmix4_sse(
+                    &mut rc,
+                    lut,
+                    &mut mdl.mix_is_num4[mc],
+                    &mut mdl.sse_is_num[mc],
+                    &mut mdl.is_num_g[num_ctx],
+                    &mut mdl.is_num_ch[n_ch_ctx],
+                    &mut mdl.is_num_gap[n_gap_ctx],
+                    &mut mdl.is_num_o2[n_o2_ctx],
+                    is_num,
+                );
+            } else if Q20_SSE {
                 let n_gap_ctx = (ch as usize) * 6 + gap_b;
                 BwtNsV3Model::enc_lmix3_sse(
                     &mut rc,
@@ -2519,9 +2850,10 @@ fn encode_bwt_ns_v31_multiray_payload(
     num_cap: usize,
     num_rays: usize,
 ) -> Option<Vec<u8>> {
-    encode_bwt_ns_v3_multiray_payload_impl::<DualProb, true, false>(bwt, primary, &[], num_cap, num_rays)
+    encode_bwt_ns_v3_multiray_payload_impl::<DualProb, true, false, false>(bwt, primary, &[], num_cap, num_rays)
 }
 
+#[allow(dead_code)]
 fn encode_bwt_ns_v32_multiray_payload(
     bwt: &[u8],
     primary: u32,
@@ -2529,10 +2861,20 @@ fn encode_bwt_ns_v32_multiray_payload(
     num_cap: usize,
     num_rays: usize,
 ) -> Option<Vec<u8>> {
-    encode_bwt_ns_v3_multiray_payload_impl::<AdapProb, true, true>(bwt, primary, anchors, num_cap, num_rays)
+    encode_bwt_ns_v3_multiray_payload_impl::<AdapProb, true, true, false>(bwt, primary, anchors, num_cap, num_rays)
 }
 
-fn encode_bwt_ns_v3_multiray_payload_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
+fn encode_bwt_ns_v4_multiray_payload(
+    bwt: &[u8],
+    primary: u32,
+    anchors: &[u32],
+    num_cap: usize,
+    num_rays: usize,
+) -> Option<Vec<u8>> {
+    encode_bwt_ns_v3_multiray_payload_impl::<AdapProb, true, true, true>(bwt, primary, anchors, num_cap, num_rays)
+}
+
+fn encode_bwt_ns_v3_multiray_payload_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool, const V4: bool>(
     bwt: &[u8],
     primary: u32,
     anchors: &[u32],
@@ -2570,9 +2912,9 @@ fn encode_bwt_ns_v3_multiray_payload_impl<P: ProbCell, const Q20_SSE: bool, cons
             handles.push(s.spawn(move || {
                 let (m, _, rc_bytes) = if rev {
                     let rev_buf: Vec<u8> = slice.iter().rev().copied().collect();
-                    encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, false>(&rev_buf, num_cap, Some(mask_ref), None)
+                    encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, V4, false>(&rev_buf, num_cap, Some(mask_ref), None)
                 } else {
-                    encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, false>(slice, num_cap, Some(mask_ref), None)
+                    encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, V4, false>(slice, num_cap, Some(mask_ref), None)
                 };
                 (slice.len(), m, rc_bytes)
             }));
@@ -2604,14 +2946,18 @@ fn encode_bwt_ns_v3_multiray_payload_impl<P: ProbCell, const Q20_SSE: bool, cons
 }
 
 fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
-    decompress_block_bwt_ns_v3_multiray_impl::<DualProb, true, false>(data, pos, orig_n)
+    decompress_block_bwt_ns_v3_multiray_impl::<DualProb, true, false, false>(data, pos, orig_n)
 }
 
 fn decompress_block_bwt_ns_v32_multiray(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
-    decompress_block_bwt_ns_v3_multiray_impl::<AdapProb, true, true>(data, pos, orig_n)
+    decompress_block_bwt_ns_v3_multiray_impl::<AdapProb, true, true, false>(data, pos, orig_n)
 }
 
-fn decompress_block_bwt_ns_v3_multiray_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
+fn decompress_block_bwt_ns_v4_multiray(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    decompress_block_bwt_ns_v3_multiray_impl::<AdapProb, true, true, true>(data, pos, orig_n)
+}
+
+fn decompress_block_bwt_ns_v3_multiray_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool, const V4: bool>(
     data: &[u8],
     pos: &mut usize,
     orig_n: usize,
@@ -2708,7 +3054,7 @@ fn decompress_block_bwt_ns_v3_multiray_impl<P: ProbCell, const Q20_SSE: bool, co
             let rev = (r & 1) != 0;
             handles.push(s.spawn(move || {
                 let mut rc = RangeDecoder::new(rc_slice)?;
-                let mut part = decode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32>(&mut rc, rm, mask, rn, num_cap)?;
+                let mut part = decode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, V4>(&mut rc, rm, mask, rn, num_cap)?;
                 if rev {
                     part.reverse();
                 }
@@ -2735,7 +3081,7 @@ fn decompress_block_bwt_ns_v3_multiray_impl<P: ProbCell, const Q20_SSE: bool, co
     undo_bwt_prefilters(work, clean_flags, esc, orig_n)
 }
 
-fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
+fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool, const V4: bool>(
     rc: &mut RangeDecoder,
     m: usize,
     mask: &[u8],
@@ -2761,12 +3107,14 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
     let mut items = [0u64; 256];
 
     let lut = log_lut();
-    let mut mdl = BwtNsV3Model::<P>::new(Q20_SSE, V32);
+    let mut mdl = BwtNsV3Model::<P>::new(Q20_SSE, V32, V4);
     let mut r0_hist = 0usize;
     let mut run_hist = 0usize;
     let mut num_hist = 0usize;
+    let mut prev_run_b = 0usize;
     let mut prev_ch = 0u8;
     let mut prev2_ch = 0u8;
+    let mut prev3_ch = 0u8;
     let mut bwt = Vec::with_capacity(n);
 
     for cur_pos in 0..m {
@@ -2867,11 +3215,32 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             } else {
                 let el_b = sym_len_context(el_len) as usize;
                 let top_src = (3 - ((min_item >> 16) & 3)) as usize;
+                let top_ch = if Q20_SSE { symbols[(min_item & 0xFF) as usize].0 } else { 0 };
                 let rh = r0_hist & 7;
                 let rh2 = r0_hist & 3;
 
                 let r0_idx = (el_b * 8 + rh) * 4 + top_src;
-                let is_r0 = if Q20_SSE {
+                let is_r0 = if V4 {
+                    let m0_idx = el_b * 4 + top_src;
+                    let s0_idx = (el_b.min(3) * 4 + top_src) * 4 + rh2;
+                    let p_idx = (prev_ch as usize) * 4 + top_src;
+                    let t_idx = (top_ch as usize) * 2 + ((el_b > 0) as usize);
+                    let o2_idx = bwt_ns_v4_o2_hash(prev2_ch, prev_ch, top_src);
+                    let o3_idx = bwt_ns_v4_o3_hash(prev3_ch, prev2_ch, prev_ch, top_src);
+                    let tp_idx = bwt_ns_v4_tp_hash(prev_ch, top_ch, top_src);
+                    BwtNsV3Model::dec_lmix6_sse(
+                        rc,
+                        lut,
+                        &mut mdl.mix_rank0_v4[m0_idx],
+                        &mut mdl.sse_rank0_v4[s0_idx],
+                        &mut mdl.rank0[r0_idx],
+                        &mut mdl.rank0_prev[p_idx],
+                        &mut mdl.rank0_top[t_idx],
+                        &mut mdl.rank0_o2_v4[o2_idx],
+                        &mut mdl.rank0_o3_v4[o3_idx],
+                        &mut mdl.rank0_tp_v4[tp_idx],
+                    )
+                } else if Q20_SSE {
                     let m0_idx = el_b * 4 + top_src;
                     let top_ch = symbols[(min_item & 0xFF) as usize].0;
                     let p_idx = (prev_ch as usize) * 4 + top_src;
@@ -2894,7 +3263,20 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 let rank = if is_r0 {
                     0
                 } else if el_len == 2
-                    || if Q20_SSE {
+                    || if V4 {
+                        let m1_idx = el_b * 2 + ((top_src > 0) as usize);
+                        let p1_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
+                        let t1_idx = (top_ch as usize) * 2 + ((el_b > 1) as usize);
+                        BwtNsV3Model::dec_lmix3_sse(
+                            rc,
+                            lut,
+                            &mut mdl.mix_rank1_v4[m1_idx],
+                            &mut mdl.sse_rank1[m1_idx],
+                            &mut mdl.rank1[(el_b * 4 + top_src) * 4 + rh2],
+                            &mut mdl.rank1_prev[p1_idx],
+                            &mut mdl.rank1_top[t1_idx],
+                        )
+                    } else if Q20_SSE {
                         let m1_idx = el_b * 2 + ((top_src > 0) as usize);
                         let p1_idx = (prev_ch as usize) * 2 + ((top_src > 0) as usize);
                         BwtNsV3Model::dec_lmix2_sse(
@@ -2952,7 +3334,16 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     let o_ctx = el_b * 4 + rh2;
                     let mut oct = max_oct;
                     for o in 0..max_oct {
-                        let eq = if V32 {
+                        let eq = if V4 {
+                            BwtNsV3Model::dec_lmix2_sse(
+                                rc,
+                                lut,
+                                &mut mdl.mix_rank_oct[o],
+                                &mut mdl.sse_rank_oct[o],
+                                &mut mdl.rank_oct[o_ctx][o],
+                                &mut mdl.rank_oct_prev[prev_ch as usize][o],
+                            )
+                        } else if V32 {
                             BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_rank_oct[o], &mut mdl.rank_oct[o_ctx][o])
                         } else {
                             BwtNsV3Model::dec_dp(rc, &mut mdl.rank_oct[o_ctx][o])
@@ -2970,10 +3361,23 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     let mut hi = (1usize << bits) - 1;
                     let mut off = 0usize;
                     let rb_ctx = el_b.min(3);
+                    let rb_pcls = if V4 { bwt_ns_v3_ch_class(prev_ch) } else { 0 };
                     for b in (0..bits).rev() {
                         let mid = (lo + hi) >> 1;
                         let bit = if max_off > mid {
-                            if V32 {
+                            if V4 {
+                                let n_idx = node.min(127);
+                                let rbi = (rb_ctx * 7 + oct) * 128 + n_idx;
+                                let rbi_c = (rb_pcls * 7 + oct) * 128 + n_idx;
+                                BwtNsV3Model::dec_lmix2_sse(
+                                    rc,
+                                    lut,
+                                    &mut mdl.mix_rank_bits[oct],
+                                    &mut mdl.sse_rank_bits[oct],
+                                    &mut mdl.rank_bits_v32[rbi],
+                                    &mut mdl.rank_bits_cls[rbi_c],
+                                )
+                            } else if V32 {
                                 let rbi = (rb_ctx * 7 + oct) * 128 + node.min(127);
                                 BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_rank_bits[oct], &mut mdl.rank_bits_v32[rbi])
                             } else {
@@ -3051,6 +3455,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 }
             }
         }
+        prev3_ch = prev2_ch;
         prev2_ch = prev_ch;
         prev_ch = ch;
 
@@ -3066,7 +3471,20 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
         let run_ctx = ((from_sym as usize) * 4 + rb) * 8 + (run_hist & 7);
         let ch_ctx = (ch as usize) * 8 + (from_sym as usize) * 4 + (run_hist & 3);
         let mc = cls * 2 + (from_sym as usize);
-        let had_run = if Q20_SSE {
+        let had_run = if V4 {
+            let hr_p = (prev_for_run as usize) * 2 + (from_sym as usize);
+            let hr_pr = (ch as usize) * 4 + prev_run_b;
+            BwtNsV3Model::dec_lmix4_sse(
+                rc,
+                lut,
+                &mut mdl.mix_has_run4[mc],
+                &mut mdl.sse_has_run[mc],
+                &mut mdl.has_run_g[run_ctx],
+                &mut mdl.has_run_ch[ch_ctx],
+                &mut mdl.has_run_prev[hr_p],
+                &mut mdl.has_run_prun[hr_pr],
+            )
+        } else if Q20_SSE {
             let hr_p = (prev_for_run as usize) * 2 + (from_sym as usize);
             BwtNsV3Model::dec_lmix3_sse(
                 rc,
@@ -3085,29 +3503,58 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             let decode_tail = if V32 {
                 let eq_g = (cls * 4 + rb) * 2 + (from_sym as usize);
                 let eq_ch = (ch as usize) * 2 + (from_sym as usize);
-                if BwtNsV3Model::dec_lmix2_sse(
-                    rc,
-                    lut,
-                    &mut mdl.mix_run_eq1[mc],
-                    &mut mdl.sse_run_eq1[mc],
-                    &mut mdl.run_eq1_g[eq_g],
-                    &mut mdl.run_eq1_ch[eq_ch],
-                ) {
+                let eq_pr = (ch as usize) * 4 + prev_run_b;
+                let is_eq1 = if V4 {
+                    BwtNsV3Model::dec_lmix3_sse(
+                        rc,
+                        lut,
+                        &mut mdl.mix_run_eq1_v4[mc],
+                        &mut mdl.sse_run_eq1[mc],
+                        &mut mdl.run_eq1_g[eq_g],
+                        &mut mdl.run_eq1_ch[eq_ch],
+                        &mut mdl.run_eq1_prun[eq_pr],
+                    )
+                } else {
+                    BwtNsV3Model::dec_lmix2_sse(
+                        rc,
+                        lut,
+                        &mut mdl.mix_run_eq1[mc],
+                        &mut mdl.sse_run_eq1[mc],
+                        &mut mdl.run_eq1_g[eq_g],
+                        &mut mdl.run_eq1_ch[eq_ch],
+                    )
+                };
+                if is_eq1 {
                     extra = 1;
                     false
-                } else if BwtNsV3Model::dec_lmix2_sse(
-                    rc,
-                    lut,
-                    &mut mdl.mix_run_eq2[mc],
-                    &mut mdl.sse_run_eq2[mc],
-                    &mut mdl.run_eq2_g[eq_g],
-                    &mut mdl.run_eq2_ch[eq_ch],
-                ) {
-                    extra = 2;
-                    false
                 } else {
-                    extra = 2;
-                    true
+                    let is_eq2 = if V4 {
+                        BwtNsV3Model::dec_lmix3_sse(
+                            rc,
+                            lut,
+                            &mut mdl.mix_run_eq2_v4[mc],
+                            &mut mdl.sse_run_eq2[mc],
+                            &mut mdl.run_eq2_g[eq_g],
+                            &mut mdl.run_eq2_ch[eq_ch],
+                            &mut mdl.run_eq2_prun[eq_pr],
+                        )
+                    } else {
+                        BwtNsV3Model::dec_lmix2_sse(
+                            rc,
+                            lut,
+                            &mut mdl.mix_run_eq2[mc],
+                            &mut mdl.sse_run_eq2[mc],
+                            &mut mdl.run_eq2_g[eq_g],
+                            &mut mdl.run_eq2_ch[eq_ch],
+                        )
+                    };
+                    if is_eq2 {
+                        extra = 2;
+                        false
+                    } else {
+                        extra = 2;
+                        true
+                    }
                 }
             } else {
                 true
@@ -3117,7 +3564,17 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 let mut depth = 0usize;
                 loop {
                     let d_idx = depth.min(15);
-                    let d_bit = if Q20_SSE {
+                    let d_bit = if V4 {
+                        let d_ch = (ch as usize) * 4 + depth.min(3);
+                        BwtNsV3Model::dec_lmix2_sse(
+                            rc,
+                            lut,
+                            &mut mdl.mix_run_digit[cls],
+                            &mut mdl.sse_run_digit[cls],
+                            &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb],
+                            &mut mdl.run_digit_ch[d_ch],
+                        )
+                    } else if Q20_SSE {
                         BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_run_digit[cls], &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb])
                     } else {
                         BwtNsV3Model::dec_dp(rc, &mut mdl.run_digit[(d_idx * 8 + cls) * 4 + rb])
@@ -3132,7 +3589,18 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     }
                     weight = weight.saturating_mul(2);
                     let cont_idx = ((d_idx * 2 + (d_bit as usize)) * 4 + rb) * 2 + (from_sym as usize);
-                    let cont = if Q20_SSE {
+                    let cont = if V4 {
+                        let c_sse = rb * 2 + (from_sym as usize);
+                        let c_ch = (ch as usize) * 4 + depth.min(3);
+                        BwtNsV3Model::dec_lmix2_sse(
+                            rc,
+                            lut,
+                            &mut mdl.mix_run_cont[c_sse],
+                            &mut mdl.sse_run_cont[c_sse],
+                            &mut mdl.run_cont[cont_idx],
+                            &mut mdl.run_cont_ch[c_ch],
+                        )
+                    } else if Q20_SSE {
                         BwtNsV3Model::dec_dp_sse(rc, lut, &mut mdl.sse_run_cont[rb * 2 + (from_sym as usize)], &mut mdl.run_cont[cont_idx])
                     } else {
                         BwtNsV3Model::dec_dp(rc, &mut mdl.run_cont[cont_idx])
@@ -3146,6 +3614,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
         }
         ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) / 4;
         run_hist = ((run_hist << 1) | (had_run as usize)) & 7;
+        prev_run_b = bwt_ns_v4_prev_run_bucket(extra);
 
         if bwt.len().saturating_add(extra + 1) > n {
             return Err("Повреждённый поток BWT-NS v3: переполнение буфера BWT".into());
@@ -3173,7 +3642,20 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
 
         if avail_slots > 0 {
             let n_ch_ctx = (ch as usize) * 4 + (from_sym as usize) * 2 + (had_run as usize);
-            let is_num = if Q20_SSE {
+            let is_num = if V4 {
+                let n_gap_ctx = (ch as usize) * 6 + gap_b;
+                let n_o2_ctx = bwt_ns_v4_is_num_o2_hash(prev_for_run, ch, from_sym);
+                BwtNsV3Model::dec_lmix4_sse(
+                    rc,
+                    lut,
+                    &mut mdl.mix_is_num4[mc],
+                    &mut mdl.sse_is_num[mc],
+                    &mut mdl.is_num_g[num_ctx],
+                    &mut mdl.is_num_ch[n_ch_ctx],
+                    &mut mdl.is_num_gap[n_gap_ctx],
+                    &mut mdl.is_num_o2[n_o2_ctx],
+                )
+            } else if Q20_SSE {
                 let n_gap_ctx = (ch as usize) * 6 + gap_b;
                 BwtNsV3Model::dec_lmix3_sse(
                     rc,
@@ -3787,7 +4269,7 @@ fn encode_bwt_ns_v3_wrapped(
     anchors: &[u32],
     num_rays: usize,
 ) -> (u8, Vec<u8>) {
-    // BWT-NS v3.2 + AdapProb: mode = 10 (1-Way) или mode = 11 (Multi-Ray 2T/4T)
+    // BWT-NS v4 + AdapProb: mode = 13 (1-Way) или mode = 14 (Multi-Ray 2T/4T)
     let (full_flags, num_cap) = if (flags & 0x38) == 0 {
         if (flags & 2) != 0 {
             ((flags & 0x07) | (6 << 3) | 0xC0, 0usize)
@@ -3798,11 +4280,11 @@ fn encode_bwt_ns_v3_wrapped(
         (flags | 0xC0, 3usize)
     };
     if num_rays > 1 {
-        if let Some(mr) = encode_bwt_ns_v32_multiray_payload(bwt, primary, anchors, num_cap, num_rays) {
-            return (11u8, wrap_filtered_payload(full_flags, esc, filtered_len, &mr));
+        if let Some(mr) = encode_bwt_ns_v4_multiray_payload(bwt, primary, anchors, num_cap, num_rays) {
+            return (14u8, wrap_filtered_payload(full_flags, esc, filtered_len, &mr));
         }
     }
-    (10u8, wrap_filtered_payload(full_flags, esc, filtered_len, &encode_bwt_ns_v32_payload(bwt, primary, anchors, num_cap)))
+    (13u8, wrap_filtered_payload(full_flags, esc, filtered_len, &encode_bwt_ns_v4_payload(bwt, primary, anchors, num_cap)))
 }
 
 /// Дешёвый отсев кандидата `BCJ-Planar` на бинарных x86-64 / ARM64 блоках в режиме `Auto`.
@@ -4493,6 +4975,8 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
         10 => decompress_block_bwt_ns_v32(payload, &mut inner_pos, n)?,
         11 => decompress_block_bwt_ns_v32_multiray(payload, &mut inner_pos, n)?,
         12 => decompress_block_ns_text(payload, &mut inner_pos, n)?,
+        13 => decompress_block_bwt_ns_v4(payload, &mut inner_pos, n)?,
+        14 => decompress_block_bwt_ns_v4_multiray(payload, &mut inner_pos, n)?,
         1 => decompress_block_bwt_ns_v1(payload, &mut inner_pos, n)?,
         _ => return Err(format!("Неизвестный режим блока: {}", mode)),
     };
@@ -5228,7 +5712,7 @@ where
             }
             match block[8] {
                 0 => stats.raw += 1,
-                1 | 3 | 5 | 6 | 7 | 8 | 10 | 11 | 12 => stats.bwt_ns += 1,
+                1 | 3 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 => stats.bwt_ns += 1,
                 2 => stats.lzp += 1,
                 4 => stats.lz += 1,
                 9 => stats.precomp += 1,
@@ -5915,28 +6399,43 @@ mod bwt_ns_v3_tests {
         let n = src.len();
         let (bwt, primary) = bwt_encode(&src);
 
-        // 1-Way (mode 10: BWT-NS v3.2 + AdapProb) + проверка обратной совместимости mode 7 (v3.1)
+        // 1-Way (mode 13: BWT-NS v4 + AdapProb) + обратная совместимость mode 10 (v3.2) и mode 7 (v3.1)
         let (m, p) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &[], 1);
-        assert_eq!(m, 10);
+        assert_eq!(m, 13);
         let blk = wrap_block(n, m, &p);
         let mut pos = 0;
         assert_eq!(decompress_block(&blk, &mut pos).unwrap(), src);
+
+        let p10 = wrap_filtered_payload((6 << 3) | 0x40, 0, n, &encode_bwt_ns_v32_payload(&bwt, primary, &[], 2));
+        let blk10 = wrap_block(n, 10, &p10);
+        assert_eq!(decompress_block(&blk10, &mut 0).unwrap(), src);
 
         let p7 = wrap_filtered_payload((6 << 3) | 0x40, 0, n, &encode_bwt_ns_v31_payload(&bwt, primary, 2));
         let blk7 = wrap_block(n, 7, &p7);
         assert_eq!(decompress_block(&blk7, &mut 0).unwrap(), src);
 
-        // Multi-Ray v3.2 (mode 11) + проверка обратной совместимости v3.1 (mode 8) на 2 и 4 лучах
+        // Multi-Ray v4 (mode 14) + обратная совместимость v3.2 (mode 11) и v3.1 (mode 8) на 2 и 4 лучах
         for rays in [2usize, 4] {
-            let (m11, p11) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &[], rays);
-            assert_eq!(m11, 11);
-            let blk11 = wrap_block(n, m11, &p11);
+            let (m14, p14) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &[], rays);
+            assert_eq!(m14, 14);
+            let blk14 = wrap_block(n, m14, &p14);
             assert_eq!(
-                decompress_block(&blk11, &mut 0).unwrap(),
+                decompress_block(&blk14, &mut 0).unwrap(),
                 src,
-                "multi-ray v3.2 ({} rays) roundtrip mismatch",
+                "multi-ray v4 ({} rays) roundtrip mismatch",
                 rays
             );
+
+            if let Some(mr32) = encode_bwt_ns_v32_multiray_payload(&bwt, primary, &[], 2, rays) {
+                let pmr32 = wrap_filtered_payload((6 << 3) | 0x40, 0, n, &mr32);
+                let blkmr32 = wrap_block(n, 11, &pmr32);
+                assert_eq!(
+                    decompress_block(&blkmr32, &mut 0).unwrap(),
+                    src,
+                    "multi-ray v3.2 ({} rays) roundtrip mismatch",
+                    rays
+                );
+            }
 
             if let Some(mr) = encode_bwt_ns_v31_multiray_payload(&bwt, primary, 2, rays) {
                 let pmr = wrap_filtered_payload((6 << 3) | 0x40, 0, n, &mr);
@@ -5971,21 +6470,21 @@ mod bwt_ns_v3_tests {
         let dec = bwt_decode_anchors(&bwt, primary, &anchors);
         assert_eq!(dec, src);
 
-        // Полный roundtrip через mode 10 (1-Way) и mode 11 (Multi-Ray 4T) с якорями
-        let (m10, p10) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &anchors, 1);
-        assert_eq!(m10, 10);
-        let blk10 = wrap_block(n, m10, &p10);
-        assert_eq!(decompress_block(&blk10, &mut 0).unwrap(), src);
+        // Полный roundtrip через mode 13 (1-Way v4) и mode 14 (Multi-Ray 4T v4) с якорями
+        let (m13, p13) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &anchors, 1);
+        assert_eq!(m13, 13);
+        let blk13 = wrap_block(n, m13, &p13);
+        assert_eq!(decompress_block(&blk13, &mut 0).unwrap(), src);
 
-        let (m11, p11) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &anchors, 4);
-        assert_eq!(m11, 11);
-        let blk11 = wrap_block(n, m11, &p11);
-        assert_eq!(decompress_block(&blk11, &mut 0).unwrap(), src);
+        let (m14, p14) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &anchors, 4);
+        assert_eq!(m14, 14);
+        let blk14 = wrap_block(n, m14, &p14);
+        assert_eq!(decompress_block(&blk14, &mut 0).unwrap(), src);
 
         // Повреждённая таблица якорей (num_anchors = 255) не должна паниковать
-        let mut bad_p10 = p10.clone();
-        bad_p10[5] = 255; // flags(1) + primary(4) -> num_anchors
-        let bad_blk = wrap_block(n, 10, &bad_p10);
+        let mut bad_p13 = p13.clone();
+        bad_p13[5] = 255; // flags(1) + primary(4) -> num_anchors
+        let bad_blk = wrap_block(n, 13, &bad_p13);
         assert!(decompress_block(&bad_blk, &mut 0).is_err());
     }
 
@@ -6252,14 +6751,14 @@ mod bwt_ns_v3_tests {
 
             let t1 = Instant::now();
             let mut prof = BwtNsBitProfile::default();
-            let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<DualProb, true, false, true>(&bwt, num_cap, None, Some(&mut prof));
+            let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<DualProb, true, false, false, true>(&bwt, num_cap, None, Some(&mut prof));
             let dt_enc = t1.elapsed().as_secs_f64() * 1000.0;
             prof.total_bytes = rc_bytes.len();
             prof.m_runs = m;
 
             let t2 = Instant::now();
             let mut rc = RangeDecoder::new(&rc_bytes).unwrap();
-            let dec_bwt = decode_bwt_ns_v3_stream_impl::<DualProb, true, false>(&mut rc, m, &mask, bwt.len(), num_cap).unwrap();
+            let dec_bwt = decode_bwt_ns_v3_stream_impl::<DualProb, true, false, false>(&mut rc, m, &mask, bwt.len(), num_cap).unwrap();
             let dt_dec_ns = t2.elapsed().as_secs_f64() * 1000.0;
 
             let t3 = Instant::now();
@@ -6269,11 +6768,11 @@ mod bwt_ns_v3_tests {
 
             // A/B тест BWT-NS v3.2 + AdapProb (mode = 10)
             let t4 = Instant::now();
-            let (m32, mask32, rc32) = encode_bwt_ns_v3_stream_impl::<AdapProb, true, true, false>(&bwt, num_cap, None, None);
+            let (m32, mask32, rc32) = encode_bwt_ns_v3_stream_impl::<AdapProb, true, true, false, false>(&bwt, num_cap, None, None);
             let dt_enc32 = t4.elapsed().as_secs_f64() * 1000.0;
             let t5 = Instant::now();
             let mut dec_rc32 = RangeDecoder::new(&rc32).unwrap();
-            let dec_bwt32 = decode_bwt_ns_v3_stream_impl::<AdapProb, true, true>(&mut dec_rc32, m32, &mask32, bwt.len(), num_cap).unwrap();
+            let dec_bwt32 = decode_bwt_ns_v3_stream_impl::<AdapProb, true, true, false>(&mut dec_rc32, m32, &mask32, bwt.len(), num_cap).unwrap();
             let dt_dec32 = t5.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(dec_bwt32, bwt, "BWT-NS v3.2 roundtrip mismatch!");
             let diff32 = rc32.len() as isize - rc_bytes.len() as isize;
@@ -6285,6 +6784,26 @@ mod bwt_ns_v3_tests {
                 diff32_pct,
                 dt_enc32,
                 dt_dec32
+            );
+
+            // A/B тест BWT-NS v4 + AdapProb (mode = 13)
+            let t6 = Instant::now();
+            let (m4, mask4, rc4) = encode_bwt_ns_v3_stream_impl::<AdapProb, true, true, true, false>(&bwt, num_cap, None, None);
+            let dt_enc4 = t6.elapsed().as_secs_f64() * 1000.0;
+            let t7 = Instant::now();
+            let mut dec_rc4 = RangeDecoder::new(&rc4).unwrap();
+            let dec_bwt4 = decode_bwt_ns_v3_stream_impl::<AdapProb, true, true, true>(&mut dec_rc4, m4, &mask4, bwt.len(), num_cap).unwrap();
+            let dt_dec4 = t7.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(dec_bwt4, bwt, "BWT-NS v4 roundtrip mismatch!");
+            let diff4 = rc4.len() as isize - rc32.len() as isize;
+            let diff4_pct = diff4 as f64 / rc32.len().max(1) as f64 * 100.0;
+            println!(
+                "  A/B v4 vs v3.2:    {} B ({:+} B, {:+.2}%) | enc={:.1}ms, dec={:.1}ms",
+                rc4.len(),
+                diff4,
+                diff4_pct,
+                dt_enc4,
+                dt_dec4
             );
 
             let tot = prof.total_bytes.max(1) as f64;

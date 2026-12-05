@@ -7757,7 +7757,7 @@ fn no_pre_lzp_promising(data: &[u8]) -> bool {
 const LZ_SAMPLE_MIN_BLOCK: usize = 2 * 1024 * 1024;
 const LZ_SAMPLE_PART: usize = 256 * 1024;
 const LZ_SAMPLE_MARGIN_AUTO_PCT: usize = 107;
-const LZ_SAMPLE_MARGIN_ULTRA_PCT: usize = 122;
+const LZ_SAMPLE_MARGIN_ULTRA_PCT: usize = 112;
 const LZ_SAMPLE_MARGIN_ULTRA_NSTEXT_PCT: usize = 108;
 
 fn lz_dp_candidate_promising(data: &[u8], lz_level: u8, margin_pct: usize, check_ns_text: bool) -> bool {
@@ -11852,6 +11852,16 @@ mod bwt_ns_v3_tests {
     }
 
     #[test]
+    fn test_lz_sample_margins_calibrated() {
+        // Откалибровано по Silesia (osdb=115.9%, samba=112.7% через NS-Text) и табличным JSON (~102%)
+        assert!((105..=109).contains(&LZ_SAMPLE_MARGIN_AUTO_PCT));
+        assert!((106..=110).contains(&LZ_SAMPLE_MARGIN_ULTRA_NSTEXT_PCT));
+        assert!((110..=114).contains(&LZ_SAMPLE_MARGIN_ULTRA_PCT));
+        assert!(LZ_SAMPLE_MARGIN_AUTO_PCT <= LZ_SAMPLE_MARGIN_ULTRA_NSTEXT_PCT);
+        assert!(LZ_SAMPLE_MARGIN_ULTRA_NSTEXT_PCT <= LZ_SAMPLE_MARGIN_ULTRA_PCT);
+    }
+
+    #[test]
     fn test_bwt_ns_v3_and_multiray_roundtrip() {
         let mut src = Vec::with_capacity(300 * 1024);
         for i in 0..4000usize {
@@ -12304,11 +12314,12 @@ mod bwt_ns_v3_tests {
         let (c_ultra, st_ultra) = compress_bytes_with_progress(&json_tbl, CompressMode::Ultra, 32 * 1024 * 1024, |_, _, _, _| {});
         let dt_u = t_u.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "\n=== Tabular JSON ({} B): Auto={} B ({:.0}ms, NS:{} LZ:{}) vs Ultra={} B ({:.0}ms, NS:{} LZ:{}) | promising={} ===",
+            "\n=== Tabular JSON ({} B): Auto={} B ({:.0}ms, NS:{} LZ:{}) vs Ultra={} B ({:.0}ms, NS:{} LZ:{}) | promising(auto={}, ultra={}) ===",
             json_tbl.len(),
             c_auto.len(), dt_a, st_auto.bwt_ns, st_auto.lz,
             c_ultra.len(), dt_u, st_ultra.bwt_ns, st_ultra.lz,
-            lz_dp_candidate_promising(&json_tbl, 1, LZ_SAMPLE_MARGIN_AUTO_PCT, false)
+            lz_dp_candidate_promising(&json_tbl, 1, LZ_SAMPLE_MARGIN_AUTO_PCT, false),
+            lz_dp_candidate_promising(&json_tbl, 2, LZ_SAMPLE_MARGIN_ULTRA_PCT, false),
         );
         profile_dataset("tabular_json_3MB", &json_tbl, 2);
 

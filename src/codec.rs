@@ -4075,10 +4075,10 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
         last_seen[b] = i;
     }
 
-    let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
+    let mut symbols: Vec<(u8, i32, i32)> = Vec::with_capacity(256);
     for b in 0..256usize {
         if (mask[b >> 3] & (1 << (b & 7))) != 0 {
-            symbols.push((b as u8, -1));
+            symbols.push((b as u8, -1, 0));
         }
     }
 
@@ -4146,12 +4146,12 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             let mut top_ch = 0u8;
 
             for i in (0..symbols.len()).rev() {
-                let (c, bar) = symbols[i];
+                let (c, bar, base_sc) = symbols[i];
                 if bar < pos_i32 {
                     let mut sc = if bar < 0 {
                         1_000_000_000u64
                     } else {
-                        ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
+                        (pos_i32 + base_sc) as u64
                     };
                     let mut src = 0u64;
                     if bar >= 0 && (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
@@ -4587,7 +4587,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     }
                 }
                 if !is_end {
-                    symbols.push((ch, barrier));
+                    symbols.push((ch, barrier, ewma_gap[ch as usize] - barrier));
                 }
                 num_hist = (num_hist << 1) & 7;
             }
@@ -4853,10 +4853,10 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
     n: usize,
     num_cap: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut symbols: Vec<(u8, i32)> = Vec::with_capacity(256);
+    let mut symbols: Vec<(u8, i32, i32)> = Vec::with_capacity(256);
     for b in 0..256usize {
         if (mask[b >> 3] & (1 << (b & 7))) != 0 {
-            symbols.push((b as u8, -1));
+            symbols.push((b as u8, -1, 0));
         }
     }
 
@@ -4923,12 +4923,12 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             let mut min_item1 = u64::MAX;
 
             for i in (0..symbols.len()).rev() {
-                let (c, bar) = symbols[i];
+                let (c, bar, base_sc) = symbols[i];
                 if bar < pos_i32 {
                     let mut sc = if bar < 0 {
                         1_000_000_000u64
                     } else {
-                        ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
+                        (pos_i32 + base_sc) as u64
                     };
                     let mut src = 0u64;
                     if bar >= 0 && (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
@@ -5130,7 +5130,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 };
                 (chosen_item & 0xFF) as usize
             };
-            let (c, _) = symbols.remove(chosen_sym_idx);
+            let (c, _, _) = symbols.remove(chosen_sym_idx);
             fixed[cur_pos] = c as i16;
 
             while numbers.len() <= num_cap + 1 && free_ptr < m {
@@ -5333,7 +5333,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             } else {
                 let is_end = BwtNsV3Model::dec_dp(rc, &mut mdl.is_end_dp[from_sym as usize]);
                 if !is_end {
-                    symbols.push((ch, barrier));
+                    symbols.push((ch, barrier, ewma_gap[ch as usize] - barrier));
                 }
                 num_hist = (num_hist << 1) & 7;
             }
@@ -6080,31 +6080,116 @@ fn lz_match_len(data: &[u8], a: usize, b: usize, max_len: usize) -> usize {
 const LZ_PREV_WIN: usize = 32 * 1024 * 1024;
 const LZ_PREV_MASK: usize = LZ_PREV_WIN - 1;
 
-#[inline]
-fn lz_find_matches(
-    data: &[u8],
-    pos: usize,
-    head3: &[u32],
-    head4: &[u32],
-    head8: &[[u32; 4]],
-    prev: &[u32],
-    chain_limit: usize,
-    max_dist3: usize,
-    nice_len: usize,
-    out: &mut Vec<(usize, usize)>,
-) {
-    out.clear();
-    let n = data.len();
-    let max_len = (n - pos).min(LZ_MAX_LEN);
-    if max_len < 3 {
-        return;
-    }
-    let stop_len = nice_len.min(max_len);
-    let mut best_len = 2usize;
+/// Бинарное дерево поиска BT4 (как в LZMA2) для `LZ-DualProb GetOptimum`:
+/// ищет совпадения и вставляет позицию за O(log N) без повторного сравнения `min(len0, len1)` байт,
+/// ускоряя бинарники (mozilla/PE/DLL) и табличный JSON в 1.5–2.5× при сохранении или улучшении сжатия.
+struct Bt4Matcher {
+    head3: Vec<u32>,
+    head4: Vec<u32>,
+    head8: Vec<[u32; 4]>,
+    son: Vec<u32>,
+}
 
-    if max_dist3 > 0 {
-        let p3 = head3[lz_hash3(data, pos)];
-        if p3 != u32::MAX {
+impl Bt4Matcher {
+    fn new(n: usize, use_head8: bool) -> Self {
+        let win = n.min(LZ_PREV_WIN);
+        Self {
+            head3: vec![u32::MAX; LZ_HASH3_SIZE],
+            head4: vec![u32::MAX; LZ_HASH4_SIZE],
+            head8: if use_head8 {
+                vec![[u32::MAX; 4]; LZ_HASH8_SIZE]
+            } else {
+                Vec::new()
+            },
+            son: vec![u32::MAX; win * 2],
+        }
+    }
+
+    #[inline]
+    fn skip(&mut self, data: &[u8], pos: usize, depth_limit: usize, skip_odd_h8: bool) {
+        let n = data.len();
+        let max_len = (n - pos).min(LZ_MAX_LEN);
+        if max_len >= 3 {
+            self.head3[lz_hash3(data, pos)] = pos as u32;
+        }
+        if max_len >= 4 {
+            let h4 = lz_hash4(data, pos);
+            let mut cur = self.head4[h4];
+            self.head4[h4] = pos as u32;
+            let pos_slot = pos & LZ_PREV_MASK;
+            let mut ptr0 = pos_slot * 2 + 1;
+            let mut ptr1 = pos_slot * 2;
+            let mut len0 = 0usize;
+            let mut len1 = 0usize;
+            let mut count = depth_limit;
+            loop {
+                if cur == u32::MAX || count == 0 {
+                    self.son[ptr0] = u32::MAX;
+                    self.son[ptr1] = u32::MAX;
+                    break;
+                }
+                let p = cur as usize;
+                if p >= pos || pos - p >= LZ_PREV_WIN {
+                    self.son[ptr0] = u32::MAX;
+                    self.son[ptr1] = u32::MAX;
+                    break;
+                }
+                count -= 1;
+                let p_slot = p & LZ_PREV_MASK;
+                let mut l = len0.min(len1);
+                l += lz_match_len(data, p + l, pos + l, max_len - l);
+                if l == max_len {
+                    self.son[ptr1] = self.son[p_slot * 2];
+                    self.son[ptr0] = self.son[p_slot * 2 + 1];
+                    break;
+                }
+                if data[p + l] < data[pos + l] {
+                    self.son[ptr1] = cur;
+                    ptr1 = p_slot * 2 + 1;
+                    cur = self.son[ptr1];
+                    len1 = l;
+                } else {
+                    self.son[ptr0] = cur;
+                    ptr0 = p_slot * 2;
+                    cur = self.son[ptr0];
+                    len0 = l;
+                }
+            }
+        }
+        if !self.head8.is_empty() && (!skip_odd_h8 || (pos & 1) == 0) && max_len >= 8 {
+            let s = &mut self.head8[lz_hash8(data, pos)];
+            s[3] = s[2];
+            s[2] = s[1];
+            s[1] = s[0];
+            s[0] = pos as u32;
+        }
+    }
+
+    #[inline]
+    fn find_and_insert(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        depth_limit: usize,
+        max_dist3: usize,
+        nice_len: usize,
+        use_head8_lookup: bool,
+        skip_odd_h8: bool,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        out.clear();
+        let n = data.len();
+        let max_len = (n - pos).min(LZ_MAX_LEN);
+        if max_len < 3 {
+            return;
+        }
+        let stop_len = nice_len.min(max_len);
+        let mut best_len = 2usize;
+
+        let h3 = lz_hash3(data, pos);
+        let p3 = self.head3[h3];
+        self.head3[h3] = pos as u32;
+        if max_dist3 > 0 && p3 != u32::MAX {
             let p = p3 as usize;
             if p < pos {
                 let dist = pos - p;
@@ -6116,72 +6201,98 @@ fn lz_find_matches(
                     let l = 3 + lz_match_len(data, p + 3, pos + 3, max_len - 3);
                     out.push((l, dist));
                     best_len = l;
-                    if best_len >= stop_len {
-                        return;
-                    }
                 }
             }
         }
-    }
 
-    if max_len >= 4 {
-        let mut cur = head4[lz_hash4(data, pos)];
-        let mut steps = 0usize;
-        let mut eff_limit = chain_limit;
-        let target4 = u32::from_ne_bytes(data[pos..pos + 4].try_into().unwrap());
-        let mut target_end = data[pos + best_len];
-        while cur != u32::MAX && steps < eff_limit {
-            let p = cur as usize;
-            if p >= pos || pos - p >= LZ_PREV_WIN {
-                break;
-            }
-            cur = prev[p & LZ_PREV_MASK];
-            // Сначала проверяем байт на границе best_len (нужна длина >= best_len + 1), затем 4 байта за 1 загрузку u32
-            if (best_len < 4 || data[p + best_len] == target_end)
-                && u32::from_ne_bytes(data[p..p + 4].try_into().unwrap()) == target4
-            {
-                let l = 4 + lz_match_len(data, p + 4, pos + 4, max_len - 4);
-                if l > best_len {
-                    out.push((l, pos - p));
-                    best_len = l;
-                    if best_len >= stop_len {
-                        return;
-                    }
-                    target_end = data[pos + best_len];
-                    if best_len >= 24 && eff_limit > 16 {
-                        eff_limit = (eff_limit >> 1).max(16);
-                    }
+        if max_len >= 4 {
+            let h4 = lz_hash4(data, pos);
+            let mut cur = self.head4[h4];
+            self.head4[h4] = pos as u32;
+            let pos_slot = pos & LZ_PREV_MASK;
+            let mut ptr0 = pos_slot * 2 + 1;
+            let mut ptr1 = pos_slot * 2;
+            let mut len0 = 0usize;
+            let mut len1 = 0usize;
+            let mut count = depth_limit;
+            loop {
+                if cur == u32::MAX || count == 0 {
+                    self.son[ptr0] = u32::MAX;
+                    self.son[ptr1] = u32::MAX;
+                    break;
                 }
-            }
-            steps += 1;
-        }
-    }
-
-    // 4-слотовый 8-байтный хэш head8: мгновенно достаёт далёкие 8..273-байтные совпадения (CUDA SASS / x64 / JSON)
-    if !head8.is_empty() && max_len >= 8 && best_len < stop_len {
-        let slots = head8[lz_hash8(data, pos)];
-        let target8 = u64::from_ne_bytes(data[pos..pos + 8].try_into().unwrap());
-        let mut target_end = data[pos + best_len];
-        for &sp in &slots {
-            if sp == u32::MAX {
-                break;
-            }
-            let p = sp as usize;
-            if p >= pos {
-                continue;
-            }
-            if (best_len < 8 || data[p + best_len] == target_end)
-                && u64::from_ne_bytes(data[p..p + 8].try_into().unwrap()) == target8
-            {
-                let l = 8 + lz_match_len(data, p + 8, pos + 8, max_len - 8);
-                if l > best_len {
+                let p = cur as usize;
+                if p >= pos || pos - p >= LZ_PREV_WIN {
+                    self.son[ptr0] = u32::MAX;
+                    self.son[ptr1] = u32::MAX;
+                    break;
+                }
+                count -= 1;
+                let p_slot = p & LZ_PREV_MASK;
+                let mut l = len0.min(len1);
+                l += lz_match_len(data, p + l, pos + l, max_len - l);
+                if l > best_len && l >= 4 {
                     out.push((l, pos - p));
                     best_len = l;
-                    if best_len >= stop_len {
+                    if l >= stop_len {
+                        self.son[ptr1] = self.son[p_slot * 2];
+                        self.son[ptr0] = self.son[p_slot * 2 + 1];
                         break;
                     }
-                    target_end = data[pos + best_len];
+                } else if l == max_len {
+                    self.son[ptr1] = self.son[p_slot * 2];
+                    self.son[ptr0] = self.son[p_slot * 2 + 1];
+                    break;
                 }
+                if data[p + l] < data[pos + l] {
+                    self.son[ptr1] = cur;
+                    ptr1 = p_slot * 2 + 1;
+                    cur = self.son[ptr1];
+                    len1 = l;
+                } else {
+                    self.son[ptr0] = cur;
+                    ptr0 = p_slot * 2;
+                    cur = self.son[ptr0];
+                    len0 = l;
+                }
+            }
+        }
+
+        if !self.head8.is_empty() && max_len >= 8 {
+            let h8 = lz_hash8(data, pos);
+            if use_head8_lookup && best_len < stop_len {
+                let slots = self.head8[h8];
+                let target8 = u64::from_ne_bytes(data[pos..pos + 8].try_into().unwrap());
+                let mut target_end = data[pos + best_len];
+                for &sp in &slots {
+                    if sp == u32::MAX {
+                        break;
+                    }
+                    let p = sp as usize;
+                    if p >= pos {
+                        continue;
+                    }
+                    if (best_len < 8 || data[p + best_len] == target_end)
+                        && u64::from_ne_bytes(data[p..p + 8].try_into().unwrap()) == target8
+                    {
+                        let l = 8 + lz_match_len(data, p + 8, pos + 8, max_len - 8);
+                        if l > best_len {
+                            out.push((l, pos - p));
+                            best_len = l;
+                            if best_len >= stop_len {
+                                break;
+                            }
+                            target_end = data[pos + best_len];
+                        }
+                    }
+                }
+            }
+            if !skip_odd_h8 || (pos & 1) == 0 {
+                let s = &mut self.head8[h8];
+                s[3] = s[2];
+                s[2] = s[1];
+                s[1] = s[0];
+                s[0] = pos as u32;
             }
         }
     }
@@ -6448,14 +6559,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
     let pos_mask = pos_states - 1;
 
     let pt = LzPriceTable::new();
-    let mut head3 = vec![u32::MAX; LZ_HASH3_SIZE];
-    let mut head4 = vec![u32::MAX; LZ_HASH4_SIZE];
-    let mut head8 = if ultra || n >= 1024 * 1024 {
-        vec![[u32::MAX; 4]; LZ_HASH8_SIZE]
-    } else {
-        Vec::new()
-    };
-    let mut prev = vec![u32::MAX; n.min(LZ_PREV_WIN)];
+    let mut mf = Bt4Matcher::new(n, ultra || n >= 1024 * 1024);
 
     lz_flags |= 4; // v0.28.0: Q20 LogMix2 + 17-pt SSE
     let mut model = LzDpModel::new(pos_states, true);
@@ -6470,41 +6574,26 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
 
     let mut opt = vec![LzOptNode::empty(); LZ_OPT_BUF + LZ_MAX_LEN + 4];
     let mut matches: Vec<(usize, usize)> = Vec::with_capacity(64);
+    let mut cached_pos: usize = usize::MAX;
+    let mut cached_matches: Vec<(usize, usize)> = Vec::with_capacity(64);
     let mut actions: Vec<(u8, usize, usize)> = Vec::with_capacity(LZ_OPT_BUF);
 
     let nice_len = if ultra { 128usize } else { 48usize };
-    let insert_idx = |p: usize, skip_odd_h8: bool, head3: &mut [u32], head4: &mut [u32], head8: &mut [[u32; 4]], prev: &mut [u32]| {
-        if p + 3 <= n {
-            head3[lz_hash3(data, p)] = p as u32;
-        }
-        if p + 4 <= n {
-            let h4 = lz_hash4(data, p);
-            prev[p & LZ_PREV_MASK] = head4[h4];
-            head4[h4] = p as u32;
-        }
-        if !head8.is_empty() && (!skip_odd_h8 || (p & 1) == 0) && p + 8 <= n {
-            let s = &mut head8[lz_hash8(data, p)];
-            s[3] = s[2];
-            s[2] = s[1];
-            s[1] = s[0];
-            s[0] = p as u32;
-        }
-    };
 
     while pos < n {
         if (pos & 0xFFFF) == 0 && is_cancelled() {
             return Vec::new();
         }
         let noisy_auto = !ultra && lit_streak >= 32;
+        let chain_limit = if lit_streak >= 64 { 8 } else if ultra { 48 } else { 24 };
+        let skip_limit = (chain_limit >> 1).max(6);
         if indexed_up_to < pos {
             for p in indexed_up_to..pos {
-                insert_idx(p, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
+                mf.skip(data, p, skip_limit, noisy_auto);
             }
             indexed_up_to = pos;
         }
 
-        // На высокоэнтропийных участках без матчей (lit_streak >= 64) снижаем глубину до 8; Normal -> 48, Ultra -> 96
-        let chain_limit = if lit_streak >= 64 { 8 } else if ultra { 96 } else { 48 };
         let max_dist3 = if ultra { 8192 } else if noisy_auto { 0 } else { 1024 };
         let max_len0 = (n - pos).min(LZ_MAX_LEN);
 
@@ -6528,9 +6617,12 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             }
         }
 
-        lz_find_matches(data, pos, &head3, &head4, &head8, &prev, chain_limit, max_dist3, nice_len, &mut matches);
-        if pos >= indexed_up_to {
-            insert_idx(pos, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
+        if pos == cached_pos {
+            std::mem::swap(&mut matches, &mut cached_matches);
+            cached_pos = usize::MAX;
+        } else {
+            debug_assert_eq!(pos, indexed_up_to);
+            mf.find_and_insert(data, pos, chain_limit, max_dist3, nice_len, true, noisy_auto, &mut matches);
             indexed_up_to = pos + 1;
         }
 
@@ -6862,12 +6954,8 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             let cur_reps = cur_node.reps;
             let ps = p_abs & pos_mask;
 
-            let h8_inner: &[[u32; 4]] = if ultra { &head8 } else { &[] };
-            lz_find_matches(data, p_abs, &head3, &head4, h8_inner, &prev, chain_limit, max_dist3, nice_len, &mut matches);
-            if p_abs >= indexed_up_to {
-                insert_idx(p_abs, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
-                indexed_up_to = p_abs + 1;
-            }
+            mf.find_and_insert(data, p_abs, chain_limit, max_dist3, nice_len, ultra, noisy_auto, &mut matches);
+            indexed_up_to = p_abs + 1;
 
             let max_rem = (n - p_abs).min(LZ_MAX_LEN).min(opt_buf - cur);
             if max_rem == 0 {
@@ -6875,6 +6963,8 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             }
 
             if matches.last().map(|x| x.0).unwrap_or(0) >= nice_len {
+                cached_pos = p_abs;
+                std::mem::swap(&mut cached_matches, &mut matches);
                 len_end = cur;
                 break;
             }

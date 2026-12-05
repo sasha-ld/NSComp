@@ -53,6 +53,16 @@ fn is_cyrillic_utf8_at(data: &[u8], i: usize) -> bool {
 }
 
 #[inline]
+fn is_latin_utf8_at(data: &[u8], i: usize) -> bool {
+    if i + 1 >= data.len() {
+        return false;
+    }
+    let b0 = data[i];
+    let b1 = data[i + 1];
+    (0xC3..=0xC5).contains(&b0) && (0x80..=0xBF).contains(&b1)
+}
+
+#[inline]
 fn is_title_case_ascii(word: &[u8]) -> bool {
     word.len() >= 2
         && word[0].is_ascii_uppercase()
@@ -96,8 +106,8 @@ fn detect_text_mode(data: &[u8]) -> Option<u8> {
     if checked == 0 {
         return None;
     }
-    // Режим 0: преимущественно ASCII-текст (enwik8, английский XML/JSON/код)
-    if high_bytes * 100 < checked * 6 && alpha_bytes * 100 >= checked * 35 {
+    // Режим 0: ASCII и европейские языки (enwik8, польский/немецкий/французский UTF-8/Latin-1, XML/JSON/код)
+    if high_bytes * 100 < checked * 16 && alpha_bytes * 100 >= checked * 35 {
         return Some(MODE_ASCII);
     }
     // Режим 1: русскоязычный UTF-8 текст/XML/JSON (почти без байтов в 0xC0..=0xCF / 0xD2..=0xFF)
@@ -138,14 +148,24 @@ pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
     let mut i = 0usize;
     while i < n {
         let b = input[i];
-        if is_ascii_alpha(b) {
+        if is_ascii_alpha(b) || (mode == MODE_ASCII && is_latin_utf8_at(input, i)) {
             let start = i;
-            i += 1;
-            while i < n && is_ascii_alpha(input[i]) {
+            if is_ascii_alpha(b) {
                 i += 1;
+            } else {
+                i += 2;
+            }
+            while i < n {
+                if is_ascii_alpha(input[i]) {
+                    i += 1;
+                } else if mode == MODE_ASCII && is_latin_utf8_at(input, i) {
+                    i += 2;
+                } else {
+                    break;
+                }
             }
             let len = i - start;
-            if (2..=24).contains(&len) {
+            if (2..=28).contains(&len) {
                 let w = &input[start..i];
                 if is_title_case_ascii(w) {
                     tmp[0] = w[0].to_ascii_lowercase();
@@ -241,16 +261,26 @@ pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
     let mut i = 0usize;
     while i < n {
         let b = input[i];
-        if is_ascii_alpha(b) {
+        if is_ascii_alpha(b) || (mode == MODE_ASCII && is_latin_utf8_at(input, i)) {
             let start = i;
-            i += 1;
-            while i < n && is_ascii_alpha(input[i]) {
+            if is_ascii_alpha(b) {
                 i += 1;
+            } else {
+                i += 2;
+            }
+            while i < n {
+                if is_ascii_alpha(input[i]) {
+                    i += 1;
+                } else if mode == MODE_ASCII && is_latin_utf8_at(input, i) {
+                    i += 2;
+                } else {
+                    break;
+                }
             }
             let w = &input[start..i];
             let len = w.len();
             let mut matched = false;
-            if (2..=24).contains(&len) {
+            if (2..=28).contains(&len) {
                 if let Some(&id) = word_to_id.get(w) {
                     emit_code(&mut out, mode, id);
                     matched = true;
@@ -268,7 +298,16 @@ pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
                 }
             }
             if !matched {
-                out.extend_from_slice(w);
+                if mode == MODE_ASCII {
+                    for &wb in w {
+                        if wb >= 0x80 {
+                            out.push(ESC_BYTE);
+                        }
+                        out.push(wb);
+                    }
+                } else {
+                    out.extend_from_slice(w);
+                }
             }
         } else if mode == MODE_CYRILLIC && is_cyrillic_utf8_at(input, i) {
             let start = i;

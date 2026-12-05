@@ -70,15 +70,19 @@ fn is_single_byte_euro_letter(b: u8) -> bool {
 }
 
 fn is_single_byte_euro_text(data: &[u8]) -> bool {
-    // Проверяем на срезе до 64 КиБ: если есть одиночные байты >= 0x80, не являющиеся валидным UTF-8,
-    // и их доля заметна (>0.5%), значит это однобайтная кодировка (Windows-1250 / Latin-1).
+    // Проверяем на срезе до 64 КиБ: настоящий однобайтный текст (Windows-1250 / Latin-1)
+    // не содержит бинарных управляющих байтов (0x00..0x08, 0x0E..0x1F, как в БД вроде `osdb`),
+    // но имеет заметную долю не-UTF8 байтов >= 0x80.
     let lim = data.len().min(65_536);
     let mut high = 0usize;
     let mut invalid_utf8_high = 0usize;
+    let mut ctrl = 0usize;
     let mut i = 0usize;
     while i < lim {
         let b = data[i];
-        if b >= 0x80 {
+        if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+            ctrl += 1;
+        } else if b >= 0x80 {
             high += 1;
             if (0xC2..=0xDF).contains(&b) && i + 1 < lim && (0x80..=0xBF).contains(&data[i + 1]) {
                 i += 2;
@@ -96,7 +100,7 @@ fn is_single_byte_euro_text(data: &[u8]) -> bool {
         }
         i += 1;
     }
-    high >= 32 && invalid_utf8_high * 100 >= high * 50
+    ctrl * 1000 < lim && high >= 32 && invalid_utf8_high * 100 >= high * 50
 }
 
 #[inline]

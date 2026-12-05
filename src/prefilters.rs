@@ -1,0 +1,663 @@
+//! Биективные префильтры перед BWT: детектор бинарных блоков, Byte-Shuffle, Delta16-Planar,
+//! Float32-Planar, x86/x64 E8/E9 + RIP-relative, Pre-BWT LZP(12).
+
+use crate::codec::lzp_hash4;
+use crate::entropy::write_varint;
+
+pub(crate) const PRE_LZP_MIN_MATCH: usize = 12;
+
+// --- UTF-8-безопасный детектор бинарного блока по 8 срезам (~0.1 мс) ---
+// Не ломается на 30-байтных заголовках PK\x03\x04 внутри .xlsx/.docx/Preflate и на русском/CJK UTF-8 тексте!
+pub(crate) fn is_binary_block(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 256 {
+        return false;
+    }
+    if e8e9_should_apply(data) {
+        return true;
+    }
+
+    const WINDOWS: usize = 8;
+    const SL: usize = 2048;
+    let mut total_bytes = 0usize;
+    let mut text_bytes = 0usize;
+    let mut zero_bytes = 0usize;
+
+    let count_slice = |s: &[u8], total: &mut usize, text: &mut usize, zeros: &mut usize| {
+        let len = s.len();
+        *total += len;
+        let mut i = 0usize;
+        while i < len {
+            let b = s[i];
+            if b == 0 {
+                *zeros += 1;
+                i += 1;
+            } else if (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t' {
+                *text += 1;
+                i += 1;
+            } else if (b & 0xE0) == 0xC0 && i + 1 < len && (s[i + 1] & 0xC0) == 0x80 && b >= 0xC2 {
+                *text += 2;
+                i += 2;
+            } else if (b & 0xF0) == 0xE0
+                && i + 2 < len
+                && (s[i + 1] & 0xC0) == 0x80
+                && (s[i + 2] & 0xC0) == 0x80
+            {
+                *text += 3;
+                i += 3;
+            } else if (b & 0xF8) == 0xF0
+                && i + 3 < len
+                && b <= 0xF4
+                && (s[i + 1] & 0xC0) == 0x80
+                && (s[i + 2] & 0xC0) == 0x80
+                && (s[i + 3] & 0xC0) == 0x80
+            {
+                *text += 4;
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+    };
+
+    if n <= WINDOWS * SL {
+        count_slice(data, &mut total_bytes, &mut text_bytes, &mut zero_bytes);
+    } else {
+        let step = (n - SL) / (WINDOWS - 1);
+        for w in 0..WINDOWS {
+            let off = w * step;
+            count_slice(&data[off..off + SL], &mut total_bytes, &mut text_bytes, &mut zero_bytes);
+        }
+    }
+
+    // Если >= 80% байтов по всему блоку — текст/UTF-8 (даже при наличии PK-заголовков!), это текстовый блок -> BWT-NS!
+    if text_bytes * 100 >= total_bytes * 80 {
+        return false;
+    }
+    zero_bytes > total_bytes / 512 || text_bytes * 100 < total_bytes * 70
+}
+
+// --- Биективный Byte-Shuffle (stride = 2, 4, 8) для массивов f16/f32/f64, PCM и таблиц ---
+pub(crate) fn stride_delta_entropy(s: &[u8], stride: usize) -> f64 {
+    let n = s.len();
+    if n <= stride {
+        return 8.0;
+    }
+    let mut cnt = [0u32; 256];
+    let total = n - stride;
+    for i in stride..n {
+        cnt[s[i].wrapping_sub(s[i - stride]) as usize] += 1;
+    }
+    let tf = total as f64;
+    let mut h = 0.0f64;
+    for &c in &cnt {
+        if c > 0 {
+            let p = (c as f64) / tf;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
+pub(crate) fn choose_byte_shuffle_stride(data: &[u8]) -> usize {
+    let n = data.len();
+    if n < 4096 {
+        return 1;
+    }
+    let sl = n.min(16_384);
+    let off = (n - sl) / 2;
+    let sample = &data[off..off + sl];
+    let hd1 = stride_delta_entropy(sample, 1);
+    let mut best_s = 1usize;
+    let mut best_h = hd1 - 0.45;
+    for &s in &[2usize, 4, 8, 16] {
+        let hs = stride_delta_entropy(sample, s);
+        if hs < best_h {
+            best_h = hs;
+            best_s = s;
+        }
+    }
+    best_s
+}
+
+pub(crate) fn byte_shuffle_encode(data: &[u8], stride: usize) -> Vec<u8> {
+    let n = data.len();
+    let mut out = Vec::with_capacity(n);
+    for lane in 0..stride {
+        let mut i = lane;
+        while i < n {
+            out.push(data[i]);
+            i += stride;
+        }
+    }
+    out
+}
+
+pub(crate) fn byte_shuffle_decode(data: &[u8], stride: usize) -> Vec<u8> {
+    let n = data.len();
+    let mut out = vec![0u8; n];
+    let mut pos = 0usize;
+    for lane in 0..stride {
+        let mut i = lane;
+        while i < n {
+            out[i] = data[pos];
+            pos += 1;
+            i += stride;
+        }
+    }
+    out
+}
+
+// --- Биективный префильтр 16-bit LE Delta + ZigZag + Planar(2) (shuf_code = 7) для x-ray/mr/16-bit сенсоров ---
+pub(crate) fn byte_order0_entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 8.0;
+    }
+    let mut cnt = [0u32; 256];
+    for &b in data {
+        cnt[b as usize] += 1;
+    }
+    let tf = data.len() as f64;
+    let mut h = 0.0f64;
+    for &c in &cnt {
+        if c > 0 {
+            let p = (c as f64) / tf;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
+pub(crate) fn delta16_planar_encode(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let pairs = n / 2;
+    let tail = n & 1;
+    let mut out = vec![0u8; n];
+    let (hi_plane, lo_rest) = out.split_at_mut(pairs);
+    let mut prev = 0u16;
+    for i in 0..pairs {
+        let cur = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]);
+        let d = cur.wrapping_sub(prev) as i16;
+        prev = cur;
+        let zz = ((d << 1) ^ (d >> 15)) as u16;
+        hi_plane[i] = (zz >> 8) as u8;
+        lo_rest[i] = zz as u8;
+    }
+    if tail == 1 {
+        lo_rest[pairs] = data[n - 1];
+    }
+    out
+}
+
+pub(crate) fn delta16_planar_decode(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let pairs = n / 2;
+    let tail = n & 1;
+    let mut out = vec![0u8; n];
+    let hi_plane = &data[..pairs];
+    let lo_rest = &data[pairs..];
+    let mut prev = 0u16;
+    for i in 0..pairs {
+        let zz = ((hi_plane[i] as u16) << 8) | (lo_rest[i] as u16);
+        let d = ((zz >> 1) ^ (0u16.wrapping_sub(zz & 1))) as i16;
+        let cur = prev.wrapping_add(d as u16);
+        prev = cur;
+        let le = cur.to_le_bytes();
+        out[i * 2] = le[0];
+        out[i * 2 + 1] = le[1];
+    }
+    if tail == 1 {
+        out[n - 1] = lo_rest[pairs];
+    }
+    out
+}
+
+pub(crate) fn is_delta16_block(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 16_384 {
+        return false;
+    }
+    let sl = n.min(65_536) & !1;
+    let off = ((n - sl) / 2) & !1;
+    let sample = &data[off..off + sl];
+    let h_raw = byte_order0_entropy(sample);
+    let h_s2 = stride_delta_entropy(sample, 2);
+    let enc = delta16_planar_encode(sample);
+    let pairs = sl / 2;
+    let h_d16 = byte_order0_entropy(&enc);
+    let h_hi = byte_order0_entropy(&enc[..pairs]);
+    let h_lo = byte_order0_entropy(&enc[pairs..]);
+    // 16-bit LE плавный сигнал: дельта+ZigZag резко снижает энтропию относительно сырых байт,
+    // не проигрывает побайтовой stride-2 дельте, а старшая плоскость намного разреженнее младшей.
+    h_d16 + 0.60 < h_raw && h_d16 <= h_s2 + 0.10 && h_hi + 1.0 < h_lo
+}
+
+// --- Биективный префильтр IEEE-754 Float32: rotate_left(1) совмещает всю 8-битную экспоненту в 1 байт + Planar(4) ---
+pub(crate) fn is_float32_block(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 4096 {
+        return false;
+    }
+    let sl = (n.min(16_384)) & !3;
+    let off = ((n - sl) / 2) & !3;
+    let sample = &data[off..off + sl];
+    let count = sl / 4;
+    if count < 512 {
+        return false;
+    }
+
+    let mut plausible = 0usize;
+    let mut non_zero = 0usize;
+    let mut cnt_rot_b3 = [0u32; 256];
+    let mut cnt_b1 = [0u32; 256];
+    for i in 0..count {
+        let v = u32::from_le_bytes(sample[i * 4..i * 4 + 4].try_into().unwrap());
+        let exp = (v >> 23) & 0xFF;
+        if v == 0 || v == 0x8000_0000 {
+            plausible += 1;
+        } else if (105..=145).contains(&exp) {
+            plausible += 1;
+            non_zero += 1;
+        }
+        cnt_rot_b3[(v.rotate_left(1) >> 24) as usize] += 1;
+        cnt_b1[sample[i * 4 + 1] as usize] += 1;
+    }
+
+    if plausible * 100 < count * 75 || non_zero * 4 < count {
+        return false;
+    }
+    let cf = count as f64;
+    let mut h_rot = 0.0f64;
+    let mut h_b1 = 0.0f64;
+    for b in 0..256 {
+        if cnt_rot_b3[b] > 0 {
+            let p = (cnt_rot_b3[b] as f64) / cf;
+            h_rot -= p * p.log2();
+        }
+        if cnt_b1[b] > 0 {
+            let p = (cnt_b1[b] as f64) / cf;
+            h_b1 -= p * p.log2();
+        }
+    }
+    // В паре BF16 байт b1 (биты 8..15) — такая же экспонента, как b3 (h_b1 ≈ h_rot);
+    // в настоящем FP32 байт b1 — средняя мантисса с заметно более высокой энтропией.
+    h_rot < 4.8 && h_b1 > h_rot + 1.0
+}
+
+pub(crate) fn float32_planar_encode(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let count = n / 4;
+    let mut out = vec![0u8; n];
+    for i in 0..count {
+        let v = u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap()).rotate_left(1);
+        out[i] = (v >> 24) as u8;
+        out[count + i] = (v >> 16) as u8;
+        out[2 * count + i] = (v >> 8) as u8;
+        out[3 * count + i] = v as u8;
+    }
+    let rem = count * 4;
+    if rem < n {
+        out[rem..].copy_from_slice(&data[rem..]);
+    }
+    out
+}
+
+pub(crate) fn float32_planar_decode(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let count = n / 4;
+    let mut out = vec![0u8; n];
+    for i in 0..count {
+        let rot = ((data[i] as u32) << 24)
+            | ((data[count + i] as u32) << 16)
+            | ((data[2 * count + i] as u32) << 8)
+            | (data[3 * count + i] as u32);
+        let v = rot.rotate_right(1);
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let rem = count * 4;
+    if rem < n {
+        out[rem..].copy_from_slice(&data[rem..]);
+    }
+    out
+}
+
+// --- Биективный x86/x64 фильтр (E8/E9 + 0F 80..8F Jcc + 48/4C 8D RIP-LEA + FF 15/25 RIP-CALL/JMP) ---
+#[inline]
+pub(crate) fn x64_transform_rel32(buf: &mut [u8], disp_off: usize, pos: i32, n: i32, encode: bool) {
+    let v = i32::from_le_bytes(buf[disp_off..disp_off + 4].try_into().unwrap());
+    let nv = if encode {
+        if v >= -pos && v < n - pos {
+            v + pos
+        } else if v >= n - pos && v < n {
+            v - n
+        } else {
+            return;
+        }
+    } else {
+        if v >= 0 && v < n {
+            v - pos
+        } else if v >= -pos && v < 0 {
+            v + n
+        } else {
+            return;
+        }
+    };
+    buf[disp_off..disp_off + 4].copy_from_slice(&nv.to_le_bytes());
+}
+
+pub(crate) fn x64_filter_pass(buf: &mut [u8], encode: bool) {
+    let n = buf.len() as i32;
+    let len = buf.len();
+    let mut i = 0usize;
+    while i < len {
+        let b0 = buf[i];
+        if (b0 == 0xE8 || b0 == 0xE9) && i + 5 <= len {
+            x64_transform_rel32(buf, i + 1, i as i32, n, encode);
+            i += 5;
+        } else if b0 == 0x0F && i + 6 <= len && (0x80..=0x8F).contains(&buf[i + 1]) {
+            x64_transform_rel32(buf, i + 2, i as i32, n, encode);
+            i += 6;
+        } else if (b0 == 0x48 || b0 == 0x4C)
+            && i + 7 <= len
+            && buf[i + 1] == 0x8D
+            && (buf[i + 2] & 0xC7) == 0x05
+        {
+            x64_transform_rel32(buf, i + 3, i as i32, n, encode);
+            i += 7;
+        } else if b0 == 0xFF && i + 6 <= len && (buf[i + 1] == 0x15 || buf[i + 1] == 0x25) {
+            x64_transform_rel32(buf, i + 2, i as i32, n, encode);
+            i += 6;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// --- Биективный x86/x64 фильтр E8/E9 (CALL/JMP, 0 бит оверхеда) ---
+pub(crate) fn e8e9_should_apply(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 16_384 {
+        return false;
+    }
+    let mut real_hits = 0usize;
+    let mut neg_hits = 0usize;
+    let mut zero_hits = 0usize;
+    let mut i = 0usize;
+    while i + 5 <= n {
+        let op = data[i];
+        if op == 0xE8 || op == 0xE9 {
+            let v = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]);
+            if v == 0 {
+                // Неслинкованные релокации E8 00 00 00 00 в .rlib/.lib/.o/.obj — x64_filter_pass их портит!
+                zero_hits += 1;
+            } else {
+                let hi = data[i + 4];
+                if hi == 0x00 {
+                    real_hits += 1;
+                } else if hi == 0xFF {
+                    real_hits += 1;
+                    neg_hits += 1;
+                }
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+    // В реальном x86/x64 коде переходы назад (hi == 0xFF) составляют ~25-50% вызовов;
+    // в таблицах положительных 32-битных индексов (.rmeta, .pdb) hi == 0xFF < 1%.
+    real_hits >= 64
+        && real_hits * 2000 >= n
+        && zero_hits.saturating_mul(3) < real_hits
+        && neg_hits.saturating_mul(12) >= real_hits
+}
+
+pub(crate) fn e8e9_encode(buf: &mut [u8]) {
+    let n = buf.len() as i32;
+    let mut i = 0usize;
+    while i + 5 <= buf.len() {
+        let op = buf[i];
+        if op == 0xE8 || op == 0xE9 {
+            let pos = i as i32;
+            let v = i32::from_le_bytes(buf[i + 1..i + 5].try_into().unwrap());
+            if v >= -pos && v < n - pos {
+                buf[i + 1..i + 5].copy_from_slice(&(v + pos).to_le_bytes());
+            } else if v >= n - pos && v < n {
+                buf[i + 1..i + 5].copy_from_slice(&(v - n).to_le_bytes());
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub(crate) fn e8e9_decode(buf: &mut [u8]) {
+    let n = buf.len() as i32;
+    let mut i = 0usize;
+    while i + 5 <= buf.len() {
+        let op = buf[i];
+        if op == 0xE8 || op == 0xE9 {
+            let pos = i as i32;
+            let v = i32::from_le_bytes(buf[i + 1..i + 5].try_into().unwrap());
+            if v >= 0 && v < n {
+                buf[i + 1..i + 5].copy_from_slice(&(v - pos).to_le_bytes());
+            } else if v >= -pos && v < 0 {
+                buf[i + 1..i + 5].copy_from_slice(&(v + n).to_le_bytes());
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// --- Префильтр Pre-BWT LZP(min_match = 12) с редчайшим байтом как escape (архитектура libbsc) ---
+pub(crate) fn pre_lzp_encode(data: &[u8]) -> Option<(Vec<u8>, u8)> {
+    let n = data.len();
+    if n < 4096 {
+        return None;
+    }
+    let mut counts = [0u32; 256];
+    for &b in data {
+        counts[b as usize] += 1;
+    }
+    let mut esc = 0u8;
+    let mut min_c = u32::MAX;
+    for b in 0..256usize {
+        if counts[b] < min_c {
+            min_c = counts[b];
+            esc = b as u8;
+            if min_c == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut table = vec![u32::MAX; 262_144];
+    let mut out = Vec::with_capacity(n);
+
+    let init = n.min(4);
+    for &b in &data[..init] {
+        out.push(b);
+        if b == esc {
+            out.push(0);
+        }
+    }
+
+    let mut i = init;
+    while i < n {
+        let h = lzp_hash4(data, i);
+        let pred = table[h];
+        table[h] = i as u32;
+
+        let mut mlen = 0usize;
+        if pred != u32::MAX {
+            let p = pred as usize;
+            while i + mlen < n && data[p + mlen] == data[i + mlen] {
+                mlen += 1;
+            }
+        }
+
+        if mlen >= PRE_LZP_MIN_MATCH {
+            out.push(esc);
+            let mut rem = mlen - PRE_LZP_MIN_MATCH + 1;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+            i += mlen;
+        } else {
+            let b = data[i];
+            out.push(b);
+            if b == esc {
+                out.push(0);
+            }
+            i += 1;
+        }
+    }
+
+    if out.len() < n * 95 / 100 {
+        Some((out, esc))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn pre_lzp_decode(inp: &[u8], esc: u8, orig_len: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(orig_len);
+    let mut table = vec![u32::MAX; 262_144];
+    let mut ptr = 0usize;
+
+    let init = orig_len.min(4);
+    for _ in 0..init {
+        if ptr >= inp.len() {
+            return Err("Повреждённый Pre-LZP поток (init)".into());
+        }
+        let b = inp[ptr];
+        ptr += 1;
+        if b == esc {
+            if ptr >= inp.len() || inp[ptr] != 0 {
+                return Err("Некорректный escape в Pre-LZP (init)".into());
+            }
+            ptr += 1;
+        }
+        out.push(b);
+    }
+
+    while out.len() < orig_len {
+        let pos = out.len();
+        let h = lzp_hash4(&out, pos);
+        let pred = table[h];
+        table[h] = pos as u32;
+
+        if ptr >= inp.len() {
+            return Err("Неожиданный конец Pre-LZP потока".into());
+        }
+        let b = inp[ptr];
+        ptr += 1;
+
+        if b != esc {
+            out.push(b);
+        } else {
+            if ptr >= inp.len() {
+                return Err("Неожиданный конец escape в Pre-LZP".into());
+            }
+            let code = inp[ptr];
+            ptr += 1;
+            if code == 0 {
+                out.push(esc);
+            } else {
+                if pred == u32::MAX {
+                    return Err("Пустая ссылка в Pre-LZP декодере".into());
+                }
+                let mut total = 0usize;
+                let mut cur = code;
+                while cur == 255 {
+                    total += 255;
+                    if ptr >= inp.len() {
+                        return Err("Повреждённая длина совпадения Pre-LZP".into());
+                    }
+                    cur = inp[ptr];
+                    ptr += 1;
+                }
+                total += cur as usize;
+                let mlen = PRE_LZP_MIN_MATCH - 1 + total;
+                let p = pred as usize;
+                for k in 0..mlen {
+                    let byte = out[p + k];
+                    out.push(byte);
+                }
+            }
+        }
+    }
+
+    if out.len() != orig_len {
+        return Err(format!("Ошибка длины Pre-LZP: {} != {}", out.len(), orig_len));
+    }
+    Ok(out)
+}
+
+pub(crate) fn apply_bwt_prefilters(data: &[u8]) -> (Vec<u8>, u8, u8) {
+    let mut flags = 0u8;
+    let mut esc = 0u8;
+
+    let mut work_buf: Option<Vec<u8>> = None;
+    if e8e9_should_apply(data) {
+        let mut buf = data.to_vec();
+        x64_filter_pass(&mut buf, true);
+        work_buf = Some(buf);
+        flags |= 4; // расширенный x86-64 фильтр (E8/E9 + Jcc + RIP-LEA + FF 15/25)
+    } else if is_binary_block(data) {
+        if is_float32_block(data) {
+            // IEEE-754 Float32: rotate_left(1) + Planar(4) (shuf_code = 5)
+            work_buf = Some(float32_planar_encode(data));
+            flags |= 5 << 3;
+        } else if is_delta16_block(data) {
+            // 16-bit LE Delta + ZigZag + Planar(2) (shuf_code = 7) для x-ray/mr/16-bit сенсоров
+            work_buf = Some(delta16_planar_encode(data));
+            flags |= 7 << 3;
+        } else {
+            // Byte-Shuffle (stride 2/4/8/16) только для бинарных блоков (не ломает 2-байтный русский UTF-8!)
+            let stride = choose_byte_shuffle_stride(data);
+            if stride > 1 {
+                work_buf = Some(byte_shuffle_encode(data, stride));
+                flags |= match stride {
+                    2 => 1 << 3,
+                    4 => 2 << 3,
+                    8 => 3 << 3,
+                    16 => 4 << 3,
+                    _ => 0,
+                };
+            }
+        }
+    }
+
+    let cur_slice: &[u8] = match &work_buf {
+        Some(b) => b.as_slice(),
+        None => data,
+    };
+    if let Some((lzp_buf, e)) = pre_lzp_encode(cur_slice) {
+        work_buf = Some(lzp_buf);
+        esc = e;
+        flags |= 2;
+    }
+
+    let final_buf = match work_buf {
+        Some(b) => b,
+        None => data.to_vec(),
+    };
+    (final_buf, flags, esc)
+}
+
+pub(crate) fn wrap_filtered_payload(flags: u8, esc: u8, filtered_len: usize, inner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + inner.len());
+    out.push(flags);
+    if (flags & 2) != 0 {
+        out.push(esc);
+        write_varint(&mut out, filtered_len);
+    }
+    out.extend_from_slice(inner);
+    out
+}

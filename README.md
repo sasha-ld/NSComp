@@ -46,10 +46,10 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
 
 ### Standard Corpora (`Silesia 212 MB` & `enwik8 100 MB`)
 
-| Corpus | `7-Zip -mx=9` | `bsc -b32 -e2` | `zpaq -m4` | **`NSComp v0.31 normal`** | **`NSComp v0.31 ultra`** |
+| Corpus | `7-Zip -mx=9` | `bsc -b32 -e2` | `zpaq -m4` | **`NSComp v0.31 normal` (32 MB)** | **`NSComp v0.31 ultra` (64 MB)** |
 |---|---:|---:|---:|---:|---:|
-| **Silesia** (212 MB, 12 files) | — | 46 536 916 B | 42 627 841 B | **42 425 877 B** (**−0.5%** vs `zpaq -m4`) | **41 753 434 B** (**−2.1%** vs `zpaq -m4`, **−10.3%** vs `bsc -e2`) |
-| **`enwik8`** (100 MB XML) | 24 799 463 B | 21 983 674 B | 20 740 609 B | **22 015 423 B** (1.761 bpb, 37s / 7.3s) | **21 520 293 B** (1.722 bpb, vs `bsc -b64 -e2` 21.48 MB) |
+| **Silesia** (212 MB, 12 files) | — | 46 536 916 B | 42 627 841 B | **42 415 683 B** (**−0.5%** vs `zpaq -m4`) | **41 759 201 B** (**−2.1%** vs `zpaq -m4`, **−10.3%** vs `bsc -e2`) |
+| **`enwik8`** (100 MB XML) | 24 799 463 B | 21 983 674 B (`-b32`) / 21 480 530 B (`-b64`) | 20 740 609 B | **22 015 423 B** (1.761 bpb, 37s / 7.3s) | **21 520 293 B** (1.722 bpb, vs `bsc -b64 -e2` 21.48 MB) |
 
 ### 26-File Mixed Real-World Corpus (`23.51 GiB`, default `Normal` preset)
 Sizes reported in KiB (matching Windows Explorer) across 26 anonymized real-world files (`PDF`, `DOCX`, `XLSX`, `JSON`, `EXE`, `DLL`, `JPG`, `ISO`, `PST`):

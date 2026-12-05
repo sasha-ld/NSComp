@@ -1,6 +1,6 @@
 ; Inno Setup 6 Script for NSComp (NS11 / NSCA Archiver)
 #define MyAppName "NSComp"
-#define MyAppVersion "0.31.0"
+#define MyAppVersion "0.32.0"
 #define MyAppPublisher "A. Ksenofontov"
 #define MyAppExeName "nscomp-gui.exe"
 

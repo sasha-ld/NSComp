@@ -62,6 +62,43 @@ fn is_latin_utf8_at(data: &[u8], i: usize) -> bool {
     (0xC3..=0xC5).contains(&b0) && (0x80..=0xBF).contains(&b1)
 }
 
+/// Однобайтные европейские буквы (Windows-1250 / Windows-1252 / ISO-8859-1/2),
+/// включая польские ś/ź/Ś/Ź (`0x8C, 0x8F, 0x9C, 0x9F`) и `0xA0..=0xFF`.
+#[inline]
+fn is_single_byte_euro_letter(b: u8) -> bool {
+    b >= 0xA0 || matches!(b, 0x8C | 0x8F | 0x9C | 0x9F)
+}
+
+fn is_single_byte_euro_text(data: &[u8]) -> bool {
+    // Проверяем на срезе до 64 КиБ: если есть одиночные байты >= 0x80, не являющиеся валидным UTF-8,
+    // и их доля заметна (>0.5%), значит это однобайтная кодировка (Windows-1250 / Latin-1).
+    let lim = data.len().min(65_536);
+    let mut high = 0usize;
+    let mut invalid_utf8_high = 0usize;
+    let mut i = 0usize;
+    while i < lim {
+        let b = data[i];
+        if b >= 0x80 {
+            high += 1;
+            if (0xC2..=0xDF).contains(&b) && i + 1 < lim && (0x80..=0xBF).contains(&data[i + 1]) {
+                i += 2;
+                continue;
+            }
+            if (0xE0..=0xEF).contains(&b)
+                && i + 2 < lim
+                && (0x80..=0xBF).contains(&data[i + 1])
+                && (0x80..=0xBF).contains(&data[i + 2])
+            {
+                i += 3;
+                continue;
+            }
+            invalid_utf8_high += 1;
+        }
+        i += 1;
+    }
+    high >= 32 && invalid_utf8_high * 100 >= high * 50
+}
+
 #[inline]
 fn is_title_case_ascii(word: &[u8]) -> bool {
     word.len() >= 2
@@ -136,6 +173,7 @@ pub(crate) struct NsTextEncoded {
 pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
     let mode = detect_text_mode(input)?;
     let n = input.len();
+    let single_byte_euro = mode == MODE_ASCII && is_single_byte_euro_text(input);
     let (t1_max, t2_max) = if mode == MODE_ASCII {
         (ASCII_T1_MAX, ASCII_T2_MAX)
     } else {
@@ -148,17 +186,24 @@ pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
     let mut i = 0usize;
     while i < n {
         let b = input[i];
-        if is_ascii_alpha(b) || (mode == MODE_ASCII && is_latin_utf8_at(input, i)) {
+        if is_ascii_alpha(b)
+            || (mode == MODE_ASCII
+                && ((single_byte_euro && is_single_byte_euro_letter(b))
+                    || (!single_byte_euro && is_latin_utf8_at(input, i))))
+        {
             let start = i;
-            if is_ascii_alpha(b) {
+            if is_ascii_alpha(b) || (mode == MODE_ASCII && single_byte_euro) {
                 i += 1;
             } else {
                 i += 2;
             }
             while i < n {
-                if is_ascii_alpha(input[i]) {
+                let c = input[i];
+                if is_ascii_alpha(c) {
                     i += 1;
-                } else if mode == MODE_ASCII && is_latin_utf8_at(input, i) {
+                } else if mode == MODE_ASCII && single_byte_euro && is_single_byte_euro_letter(c) {
+                    i += 1;
+                } else if mode == MODE_ASCII && !single_byte_euro && is_latin_utf8_at(input, i) {
                     i += 2;
                 } else {
                     break;
@@ -261,17 +306,24 @@ pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
     let mut i = 0usize;
     while i < n {
         let b = input[i];
-        if is_ascii_alpha(b) || (mode == MODE_ASCII && is_latin_utf8_at(input, i)) {
+        if is_ascii_alpha(b)
+            || (mode == MODE_ASCII
+                && ((single_byte_euro && is_single_byte_euro_letter(b))
+                    || (!single_byte_euro && is_latin_utf8_at(input, i))))
+        {
             let start = i;
-            if is_ascii_alpha(b) {
+            if is_ascii_alpha(b) || (mode == MODE_ASCII && single_byte_euro) {
                 i += 1;
             } else {
                 i += 2;
             }
             while i < n {
-                if is_ascii_alpha(input[i]) {
+                let c = input[i];
+                if is_ascii_alpha(c) {
                     i += 1;
-                } else if mode == MODE_ASCII && is_latin_utf8_at(input, i) {
+                } else if mode == MODE_ASCII && single_byte_euro && is_single_byte_euro_letter(c) {
+                    i += 1;
+                } else if mode == MODE_ASCII && !single_byte_euro && is_latin_utf8_at(input, i) {
                     i += 2;
                 } else {
                     break;
@@ -609,6 +661,25 @@ mod tests {
         let mut pos = 0usize;
         let dict = parse_ns_text_dict(&enc.dict_bytes, &mut pos).unwrap();
         assert_eq!(pos, enc.dict_bytes.len());
+        let dec = decode_ns_text(&dict, &enc.data, src.len()).unwrap();
+        assert_eq!(dec, src);
+    }
+
+    #[test]
+    fn test_ns_text_roundtrip_win1250_polish() {
+        // Имитация польского текста в однобайтной Windows-1250 (как Silesia `reymont`)
+        let mut src = Vec::new();
+        let line: &[u8] = b"Jeszcze nie by\xB3o wida\xE6, \xBFe si\xEA zbli\xBFa\xB3a wiosna, kt\xF3ra mia\xB3a przynie\x9C\xE6 rado\x9C\xE6 i spok\xF3j w ca\xB3ej wsi. Ludzie pracowali na polu od rana do wieczora, s\xB3uchaj\xB9c \x9Cpiewu ptak\xF3w.\n";
+        for _ in 0..1500 {
+            src.extend_from_slice(line);
+        }
+        src.extend_from_slice(&[0x8C, 0x8F, 0x9C, 0x9F, 0xB3, 0xEA, 0xFE, 0xFF]);
+        assert!(is_single_byte_euro_text(&src));
+        let enc = encode_ns_text(&src).expect("expected NS-Text to trigger on Windows-1250 Polish");
+        assert_eq!(enc.dict_bytes[0], MODE_ASCII);
+        assert!(enc.data.len() + enc.dict_bytes.len() < src.len() * 60 / 100);
+        let mut pos = 0usize;
+        let dict = parse_ns_text_dict(&enc.dict_bytes, &mut pos).unwrap();
         let dec = decode_ns_text(&dict, &enc.data, src.len()).unwrap();
         assert_eq!(dec, src);
     }

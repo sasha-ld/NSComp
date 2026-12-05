@@ -1844,6 +1844,14 @@ fn try_sort_lms_parallel_2byte(data: &[u8], is_s_bits: &[u64]) -> Option<Vec<u32
     if raw_n < 131_072 {
         return None;
     }
+    let num_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(8);
+    // На 1–2 ядрах накладные расходы 65536-корзинной сортировки не окупаются против линейного SA-IS
+    if num_threads < 4 {
+        return None;
+    }
     #[inline(always)]
     fn is_lms_fast(bits: &[u64], i: usize) -> bool {
         let s_i = ((bits[i >> 6] >> (i & 63)) & 1) != 0;
@@ -1886,10 +1894,6 @@ fn try_sort_lms_parallel_2byte(data: &[u8], is_s_bits: &[u64]) -> Option<Vec<u32
     drop(write_pos);
 
     // Делим 65 536 корзин на сбалансированные диапазоны для параллельной сортировки
-    let num_threads = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4)
-        .min(8);
     let target_per_thread = (total_lms / num_threads).max(16_384);
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_threads);
     let mut b_start = 0usize;
@@ -11420,13 +11424,13 @@ where
             let b_end = b_start + len;
             precomp_ranges.iter().any(|&(s, e)| s < b_end && e > b_start)
         };
-        // Адаптивный Multi-Ray BWT-NS v3.1 (mode = 8): ускоряет одиночные крупные блоки в 1.7-3.0x,
-        // когда свободных ядер CPU больше, чем число блоков; в Ultra всегда используем 1-Way (mode = 7) ради макс. плотности.
+        // Детерминированный Multi-Ray BWT-NS v3.2 (mode = 11): число лучей зависит только от числа
+        // блоков и размера потока (не от числа ядер CPU!), поэтому архив побайтово воспроизводим на любой машине.
         let rays_per_block = if mode == CompressMode::Ultra {
             1usize
-        } else if total_blocks == 1 && max_threads >= 4 && total_bytes >= 2 * 1024 * 1024 {
+        } else if total_blocks == 1 && total_bytes >= 2 * 1024 * 1024 {
             4usize
-        } else if total_blocks.saturating_mul(2) <= max_threads && max_threads >= 2 && total_bytes >= 1024 * 1024 {
+        } else if total_blocks <= 4 && total_bytes >= 1024 * 1024 {
             2usize
         } else {
             1usize

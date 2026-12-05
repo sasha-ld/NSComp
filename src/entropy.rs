@@ -23,18 +23,17 @@ impl DualProb16 {
     #[inline(always)]
     pub(crate) fn prob(&self) -> u16 {
         let p = ((self.fast as u32 + self.slow as u32) >> 5) as u16;
-        p.clamp(1, 4095)
+        p.max(1)
     }
 
     #[inline(always)]
     pub(crate) fn update(&mut self, bit: bool) {
-        if bit {
-            self.fast += ((65535u32 - self.fast as u32) >> 4) as u16;
-            self.slow += ((65535u32 - self.slow as u32) >> 7) as u16;
-        } else {
-            self.fast -= self.fast >> 4;
-            self.slow -= self.slow >> 7;
-        }
+        let f = self.fast as u32;
+        let s = self.slow as u32;
+        let df = (if bit { 65535 - f } else { f }) >> 4;
+        let ds = (if bit { 65535 - s } else { s }) >> 7;
+        self.fast = (if bit { f + df } else { f - df }) as u16;
+        self.slow = (if bit { s + ds } else { s - ds }) as u16;
     }
 }
 
@@ -47,6 +46,28 @@ pub(crate) struct AdapProb {
     slow: u16,
     cnt: u8,
 }
+
+const ADAP_SHIFT_LUT: [(u8, u8); 256] = {
+    let mut t = [(5u8, 8u8); 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = if i < 4 {
+            (2, 3)
+        } else if i < 12 {
+            (3, 4)
+        } else if i < 32 {
+            (4, 5)
+        } else if i < 80 {
+            (4, 6)
+        } else if i < 180 {
+            (4, 7)
+        } else {
+            (5, 8)
+        };
+        i += 1;
+    }
+    t
+};
 
 impl AdapProb {
     #[inline(always)]
@@ -62,32 +83,19 @@ impl AdapProb {
     #[inline(always)]
     pub(crate) fn prob(&self) -> u16 {
         let p = ((self.fast as u32 + self.slow as u32) >> 5) as u16;
-        p.clamp(1, 4095)
+        p.max(1)
     }
 
     #[inline(always)]
     pub(crate) fn update(&mut self, bit: bool) {
         let c = self.cnt;
-        let (sf, ss) = if c < 4 {
-            (2u32, 3u32)
-        } else if c < 12 {
-            (3u32, 4u32)
-        } else if c < 32 {
-            (4u32, 5u32)
-        } else if c < 80 {
-            (4u32, 6u32)
-        } else if c < 180 {
-            (4u32, 7u32)
-        } else {
-            (5u32, 8u32)
-        };
-        if bit {
-            self.fast += ((65535u32 - self.fast as u32) >> sf) as u16;
-            self.slow += ((65535u32 - self.slow as u32) >> ss) as u16;
-        } else {
-            self.fast -= self.fast >> sf;
-            self.slow -= self.slow >> ss;
-        }
+        let (sf, ss) = ADAP_SHIFT_LUT[c as usize];
+        let f = self.fast as u32;
+        let s = self.slow as u32;
+        let df = (if bit { 65535 - f } else { f }) >> sf;
+        let ds = (if bit { 65535 - s } else { s }) >> ss;
+        self.fast = (if bit { f + df } else { f - df }) as u16;
+        self.slow = (if bit { s + ds } else { s - ds }) as u16;
         self.cnt = c.saturating_add(1);
     }
 }
@@ -168,12 +176,10 @@ impl RangeEncoder {
     #[inline(always)]
     pub(crate) fn encode_lower(&mut self, prob: u32, is_lower: bool) {
         let bound = (self.range >> 12) * prob;
-        if is_lower {
-            self.range = bound;
-        } else {
-            self.low += bound as u64;
-            self.range -= bound;
-        }
+        let r_hi = self.range - bound;
+        let low_hi = self.low + bound as u64;
+        self.range = if is_lower { bound } else { r_hi };
+        self.low = if is_lower { self.low } else { low_hi };
         while self.range < RC_TOP {
             self.range <<= 8;
             self.shift_low();
@@ -284,14 +290,11 @@ impl<'a> RangeDecoder<'a> {
     #[inline(always)]
     pub(crate) fn decode_lower(&mut self, prob: u32) -> bool {
         let bound = (self.range >> 12) * prob;
-        let is_lower = if self.code < bound {
-            self.range = bound;
-            true
-        } else {
-            self.code -= bound;
-            self.range -= bound;
-            false
-        };
+        let is_lower = self.code < bound;
+        let r_hi = self.range - bound;
+        let c_hi = self.code.wrapping_sub(bound);
+        self.range = if is_lower { bound } else { r_hi };
+        self.code = if is_lower { self.code } else { c_hi };
         while self.range < RC_TOP {
             self.range <<= 8;
             self.code = (self.code << 8) | (self.read_byte() as u32);

@@ -471,7 +471,7 @@ fn encode_bwt_ns_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
 
         if prev_pos[ch as usize] >= 0 {
             let g = pos_i32 - prev_pos[ch as usize];
-            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) >> 2;
         }
         prev_pos[ch as usize] = pos_i32;
 
@@ -599,26 +599,15 @@ fn rank_octave(rem: usize) -> usize {
     (32 - ((rem + 2) as u32).leading_zeros() - 2) as usize
 }
 
-#[inline]
+#[inline(always)]
 fn gap_bucket(g: i32) -> usize {
-    match g {
-        ..=3 => 0,
-        4..=7 => 1,
-        8..=15 => 2,
-        16..=31 => 3,
-        32..=63 => 4,
-        _ => 5,
-    }
+    let v = (g.max(0) as u32) | 3;
+    (30u32.saturating_sub(v.leading_zeros()) as usize).min(5)
 }
 
-#[inline]
+#[inline(always)]
 fn run_bucket(r: i32) -> usize {
-    match r {
-        ..=4 => 0,
-        5..=16 => 1,
-        17..=48 => 2,
-        _ => 3,
-    }
+    (r > 4) as usize + (r > 16) as usize + (r > 48) as usize
 }
 
 pub(crate) struct BwtNsModel {
@@ -897,7 +886,7 @@ fn encode_bwt_ns_v2_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
 
         if prev_pos[ch as usize] >= 0 {
             let g = pos_i32 - prev_pos[ch as usize];
-            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) >> 2;
         }
         prev_pos[ch as usize] = pos_i32;
 
@@ -927,7 +916,7 @@ fn encode_bwt_ns_v2_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
                 depth += 1;
             }
         }
-        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (raw_extra.min(64) as i32) * 16) / 4;
+        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (raw_extra.min(64) as i32) * 16) >> 2;
         prev_had_run = had_run;
 
         // 2. Кодирование следующего вхождения next_pos
@@ -1302,7 +1291,7 @@ fn decompress_block_bwt_ns_inner(
 
         if prev_pos[ch as usize] >= 0 {
             let g = pos_i32 - prev_pos[ch as usize];
-            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) >> 2;
         }
         prev_pos[ch as usize] = pos_i32;
 
@@ -1329,7 +1318,7 @@ fn decompress_block_bwt_ns_inner(
                 depth += 1;
             }
         }
-        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) / 4;
+        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) >> 2;
         prev_had_run = had_run;
 
         if bwt.len().saturating_add(extra).saturating_add(1) > n {
@@ -1448,7 +1437,7 @@ impl LogMix2 {
     }
     #[inline(always)]
     pub(crate) fn update(&mut self, bit: bool, p_mix: u16, x0: i32, x1: i32) {
-        let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
+        let err = ((bit as i32) << 12) - (p_mix as i32);
         self.w[0] = (self.w[0] + (err * x0) / 512).clamp(0, 2048 << 10);
         self.w[1] = (self.w[1] + (err * x1) / 512).clamp(0, 2048 << 10);
     }
@@ -1475,7 +1464,7 @@ impl LogMix3 {
     }
     #[inline(always)]
     fn update(&mut self, bit: bool, p_mix: u16, x: [i32; 3]) {
-        let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
+        let err = ((bit as i32) << 12) - (p_mix as i32);
         self.w[0] = (self.w[0] + (err * x[0]) / 512).clamp(0, 2048 << 10);
         self.w[1] = (self.w[1] + (err * x[1]) / 512).clamp(0, 2048 << 10);
         self.w[2] = (self.w[2] + (err * x[2]) / 512).clamp(0, 2048 << 10);
@@ -1508,7 +1497,7 @@ impl LogMix4 {
     }
     #[inline(always)]
     fn update(&mut self, bit: bool, p_mix: u16, x: [i32; 4]) {
-        let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
+        let err = ((bit as i32) << 12) - (p_mix as i32);
         self.w[0] = (self.w[0] + (err * x[0]) / 512).clamp(0, 2048 << 10);
         self.w[1] = (self.w[1] + (err * x[1]) / 512).clamp(0, 2048 << 10);
         self.w[2] = (self.w[2] + (err * x[2]) / 512).clamp(0, 2048 << 10);
@@ -1545,7 +1534,7 @@ impl LogMix6 {
     }
     #[inline(always)]
     fn update(&mut self, bit: bool, p_mix: u16, x: [i32; 6]) {
-        let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
+        let err = ((bit as i32) << 12) - (p_mix as i32);
         self.w[0] = (self.w[0] + (err * x[0]) / 512).clamp(0, 2048 << 10);
         self.w[1] = (self.w[1] + (err * x[1]) / 512).clamp(0, 2048 << 10);
         self.w[2] = (self.w[2] + (err * x[2]) / 512).clamp(0, 2048 << 10);
@@ -1570,24 +1559,21 @@ impl SseRow {
     }
     #[inline(always)]
     pub(crate) fn refine(&self, lut: &LogLut, prob: u16) -> (u16, usize, u32) {
-        let st = (lut.stretch(prob) + 2048).clamp(0, 4095) as u32;
-        let idx = ((st >> 8) as usize).min(15);
+        let st = (lut.stretch(prob) + 2048) as u32;
+        let idx = ((st >> 8) as usize) & 15;
         let frac = st & 255;
         let p0 = self.p[idx] as u32;
         let p1 = self.p[idx + 1] as u32;
-        let interp = ((p0 * (256 - frac) + p1 * frac) >> 12).clamp(1, 4095) as u16;
-        let out = (((interp as u32 * 3 + prob as u32) >> 2) as u16).clamp(1, 4095);
+        let interp = ((p0 * (256 - frac) + p1 * frac) >> 12).max(1);
+        let out = ((interp * 3 + prob as u32) >> 2) as u16;
         (out, idx, frac)
     }
     #[inline(always)]
     pub(crate) fn update(&mut self, bit: bool, idx: usize, frac: u32) {
-        let slot = if frac >= 128 { idx + 1 } else { idx };
+        let slot = idx + ((frac >> 7) as usize);
         let v = self.p[slot] as u32;
-        self.p[slot] = if bit {
-            (v + ((65535 - v) >> 6)) as u16
-        } else {
-            (v - (v >> 6)) as u16
-        };
+        let dv = (if bit { 65535 - v } else { v }) >> 6;
+        self.p[slot] = (if bit { v + dv } else { v - dv }) as u16;
     }
 }
 
@@ -1622,27 +1608,32 @@ fn bwt_ns_v4_is_num_o2_hash(prev: u8, ch: u8, from_sym: bool) -> usize {
 
 #[inline(always)]
 fn bwt_ns_v4_prev_run_bucket(extra: usize) -> usize {
-    match extra {
-        0 => 0,
-        1 => 1,
-        2..=4 => 2,
-        _ => 3,
-    }
+    (extra > 0) as usize + (extra > 1) as usize + (extra > 4) as usize
 }
 
 // --- BWT-NS v3 / v3.1 (v0.24.0–v0.28.0): Order-2 last_after2 + адаптивное дерево rank_bits + Q20 LogMix + 17-pt SSE ---
-#[inline]
-fn bwt_ns_v3_ch_class(c: u8) -> usize {
-    match c {
-        0 => 0,
-        b'\n' | b'\r' | b'\t' | b' ' => 1,
-        b'0'..=b'9' => 2,
-        b'a'..=b'z' => 3,
-        b'A'..=b'Z' => 4,
-        b'"' | b',' | b':' | b'{' | b'}' | b'[' | b']' | b'<' | b'>' | b'/' => 5,
-        33..=126 => 6,
-        _ => 7,
+const BWT_NS_V3_CH_CLASS_LUT: [u8; 256] = {
+    let mut t = [7u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = match i as u8 {
+            0 => 0,
+            b'\n' | b'\r' | b'\t' | b' ' => 1,
+            b'0'..=b'9' => 2,
+            b'a'..=b'z' => 3,
+            b'A'..=b'Z' => 4,
+            b'"' | b',' | b':' | b'{' | b'}' | b'[' | b']' | b'<' | b'>' | b'/' => 5,
+            33..=126 => 6,
+            _ => 7,
+        };
+        i += 1;
     }
+    t
+};
+
+#[inline(always)]
+fn bwt_ns_v3_ch_class(c: u8) -> usize {
+    BWT_NS_V3_CH_CLASS_LUT[c as usize] as usize
 }
 
 pub(crate) trait ProbCell: Copy {
@@ -2635,7 +2626,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
 
         if prev_pos[ch as usize] >= 0 {
             let g = pos_i32 - prev_pos[ch as usize];
-            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) >> 2;
         }
         prev_pos[ch as usize] = pos_i32;
 
@@ -2804,7 +2795,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 }
             }
         }
-        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (raw_extra.min(64) as i32) * 16) / 4;
+        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (raw_extra.min(64) as i32) * 16) >> 2;
         run_hist = ((run_hist << 1) | (had_run as usize)) & 7;
         prev_run_b = bwt_ns_v4_prev_run_bucket(raw_extra);
 
@@ -3561,7 +3552,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
 
         if prev_pos[ch as usize] >= 0 {
             let g = pos_i32 - prev_pos[ch as usize];
-            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) >> 2;
         }
         prev_pos[ch as usize] = pos_i32;
 
@@ -3712,7 +3703,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 }
             }
         }
-        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) / 4;
+        ewma_run[ch as usize] = (ewma_run[ch as usize] * 3 + (extra.min(64) as i32) * 16) >> 2;
         run_hist = ((run_hist << 1) | (had_run as usize)) & 7;
         prev_run_b = bwt_ns_v4_prev_run_bucket(extra);
 
@@ -5253,7 +5244,7 @@ fn decompress_block_bwt_ns_v1(data: &[u8], pos: &mut usize, n: usize) -> Result<
 
         if prev_pos[ch as usize] >= 0 {
             let g = pos_i32 - prev_pos[ch as usize];
-            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) / 4;
+            ewma_gap[ch as usize] = (ewma_gap[ch as usize] * 3 + g) >> 2;
         }
         prev_pos[ch as usize] = pos_i32;
 

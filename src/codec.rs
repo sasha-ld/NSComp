@@ -1546,9 +1546,12 @@ impl LogMix6 {
     #[inline(always)]
     fn update(&mut self, bit: bool, p_mix: u16, x: [i32; 6]) {
         let err = if bit { 4096 - p_mix as i32 } else { -(p_mix as i32) };
-        for i in 0..6 {
-            self.w[i] = (self.w[i] + (err * x[i]) / 512).clamp(0, 2048 << 10);
-        }
+        self.w[0] = (self.w[0] + (err * x[0]) / 512).clamp(0, 2048 << 10);
+        self.w[1] = (self.w[1] + (err * x[1]) / 512).clamp(0, 2048 << 10);
+        self.w[2] = (self.w[2] + (err * x[2]) / 512).clamp(0, 2048 << 10);
+        self.w[3] = (self.w[3] + (err * x[3]) / 512).clamp(0, 2048 << 10);
+        self.w[4] = (self.w[4] + (err * x[4]) / 512).clamp(0, 2048 << 10);
+        self.w[5] = (self.w[5] + (err * x[5]) / 512).clamp(0, 2048 << 10);
     }
 }
 
@@ -2080,6 +2083,101 @@ impl SmallNumbers {
     }
 }
 
+/// SOA-таблица активных символов BWT-NS на стеке (0 аллокаций, 2.25 КиБ в L1-кэше).
+/// Инвариант: префикс `0..unseen` содержит только символы с `bar == -1`,
+/// суффикс `unseen..len` — только символы с `bar >= 0`.
+struct SymTable {
+    c: [u8; 256],
+    bar: [i32; 256],
+    base: [i32; 256],
+    len: usize,
+    unseen: usize,
+}
+
+impl SymTable {
+    #[inline]
+    fn from_mask(mask: &[u8]) -> Self {
+        let mut t = Self {
+            c: [0u8; 256],
+            bar: [-1i32; 256],
+            base: [0i32; 256],
+            len: 0,
+            unseen: 0,
+        };
+        for b in 0..256usize {
+            if (mask[b >> 3] & (1 << (b & 7))) != 0 {
+                t.c[t.len] = b as u8;
+                t.len += 1;
+            }
+        }
+        t.unseen = t.len;
+        t
+    }
+
+    #[inline(always)]
+    fn push(&mut self, c: u8, bar: i32, base: i32) {
+        let idx = self.len;
+        self.c[idx] = c;
+        self.bar[idx] = bar;
+        self.base[idx] = base;
+        self.len = idx + 1;
+    }
+
+    #[inline(always)]
+    fn remove(&mut self, idx: usize) -> u8 {
+        let ch = self.c[idx];
+        let n = self.len;
+        if idx + 1 < n {
+            self.c.copy_within(idx + 1..n, idx);
+            self.bar.copy_within(idx + 1..n, idx);
+            self.base.copy_within(idx + 1..n, idx);
+        }
+        self.len = n - 1;
+        if idx < self.unseen {
+            self.unseen -= 1;
+        }
+        ch
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_smask_boost<const V32: bool>(
+    c: u8,
+    mut sc: u64,
+    has_pos2: bool,
+    la: [u8; 2],
+    la2: [u8; 2],
+    lb_opt: Option<[u8; 2]>,
+) -> (u64, u64) {
+    let mut src = 0u64;
+    if has_pos2 && c == la2[0] {
+        sc >>= 3;
+        src = if c == la[0] { 3 } else { 2 };
+    } else if c == la[0] {
+        sc >>= 2;
+        src = 1;
+    } else if has_pos2 && c == la2[1] {
+        sc = (sc * 2) / 5;
+        src = 1;
+    } else if c == la[1] {
+        sc = (sc * 2) / 3;
+    }
+    if V32 {
+        if let Some(lb) = lb_opt {
+            if c == lb[0] {
+                sc = (sc * 3) / 5;
+                if src == 0 {
+                    src = 1;
+                }
+            } else if c == lb[1] {
+                sc = (sc * 4) / 5;
+            }
+        }
+    }
+    (sc, src)
+}
+
 #[cfg(test)]
 fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
     encode_bwt_ns_v3_payload_impl::<DualProb, false, false, false>(bwt, primary, &[], num_cap)
@@ -2154,12 +2252,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
         last_seen[b] = i;
     }
 
-    let mut symbols: Vec<(u8, i32, i32)> = Vec::with_capacity(256);
-    for b in 0..256usize {
-        if (mask[b >> 3] & (1 << (b & 7))) != 0 {
-            symbols.push((b as u8, -1, 0));
-        }
-    }
+    let mut symbols = SymTable::from_mask(&mask);
 
     let mut fixed = vec![-1i16; m];
     let mut numbers = SmallNumbers::new();
@@ -2223,46 +2316,30 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             let mut el_len = 0usize;
             let mut target_sym_idx = 0usize;
             let mut target_key = 0u64;
+            let mut found_target = false;
             let mut min_key = u64::MAX;
             let mut top_ch = 0u8;
 
-            for i in (0..symbols.len()).rev() {
-                let (c, bar, base_sc) = symbols[i];
-                if bar < pos_i32 {
-                    let mut sc = if bar < 0 {
-                        1_000_000_000u64
+            let sym_len = symbols.len;
+            let unseen = symbols.unseen;
+            let has_pos2 = pos > 1;
+            let bars = &symbols.bar[..sym_len];
+            let cs = &symbols.c[..sym_len];
+            let bases = &symbols.base[..sym_len];
+            let mut i = sym_len;
+            while i > unseen {
+                i -= 1;
+                if bars[i] < pos_i32 {
+                    let c = cs[i];
+                    let base_sc = bases[i];
+                    let sc0 = (pos_i32 + base_sc) as u64;
+                    let (sc, src) = if (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
+                        apply_smask_boost::<V32>(c, sc0, has_pos2, la, la2, lb_opt)
                     } else {
-                        (pos_i32 + base_sc) as u64
+                        (sc0, 0u64)
                     };
-                    let mut src = 0u64;
-                    if bar >= 0 && (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
-                        if pos > 1 && c == la2[0] {
-                            sc >>= 3;
-                            src = if c == la[0] { 3 } else { 2 };
-                        } else if c == la[0] {
-                            sc >>= 2;
-                            src = 1;
-                        } else if pos > 1 && c == la2[1] {
-                            sc = (sc * 2) / 5;
-                            src = 1;
-                        } else if c == la[1] {
-                            sc = (sc * 2) / 3;
-                        }
-                        if V32 {
-                            if let Some(lb) = lb_opt {
-                                if c == lb[0] {
-                                    sc = (sc * 3) / 5;
-                                    if src == 0 {
-                                        src = 1;
-                                    }
-                                } else if c == lb[1] {
-                                    sc = (sc * 4) / 5;
-                                }
-                            }
-                        }
-                    }
                     let k = (sc << 10) | ((3 - src) << 8) | (el_len as u64);
-                    keys[el_len] = k;
+                    keys[el_len & 255] = k;
                     if k < min_key {
                         min_key = k;
                         top_ch = c;
@@ -2270,20 +2347,44 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     if c == ch {
                         target_sym_idx = i;
                         target_key = k;
+                        found_target = true;
                     }
                     el_len += 1;
                 }
             }
-
-            if el_len > 1 {
-                let mut rank = 0usize;
-                if target_key != min_key {
-                    for j in 0..el_len {
-                        if keys[j] < target_key {
-                            rank += 1;
-                        }
+            let seen_el_len = el_len;
+            el_len = seen_el_len + unseen;
+            if seen_el_len == 0 && unseen > 0 {
+                min_key = (1_000_000_000u64 << 10) | (3u64 << 8);
+                top_ch = symbols.c[unseen - 1];
+            }
+            let mut unseen_rank = 0usize;
+            if !found_target {
+                let mut ui = unseen;
+                while ui > 0 {
+                    ui -= 1;
+                    if symbols.c[ui] == ch {
+                        target_sym_idx = ui;
+                        unseen_rank = seen_el_len + (unseen - 1 - ui);
+                        break;
                     }
                 }
+            }
+
+            if el_len > 1 {
+                let rank = if !found_target {
+                    unseen_rank
+                } else if target_key == min_key {
+                    0
+                } else {
+                    let mut r = 0usize;
+                    for j in 0..seen_el_len {
+                        if keys[j] < target_key {
+                            r += 1;
+                        }
+                    }
+                    r
+                };
                 let el_b = sym_len_context(el_len) as usize;
                 let top_src = (3 - ((min_key >> 8) & 3)) as usize;
                 let rh = r0_hist & 7;
@@ -2807,7 +2908,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     }
                 }
                 if !is_end {
-                    symbols.push((ch, barrier, ewma_gap[ch as usize] - barrier));
+                    symbols.push(ch, barrier, ewma_gap[ch as usize] - barrier);
                 }
                 num_hist = (num_hist << 1) & 7;
             }
@@ -3088,12 +3189,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
     n: usize,
     num_cap: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut symbols: Vec<(u8, i32, i32)> = Vec::with_capacity(256);
-    for b in 0..256usize {
-        if (mask[b >> 3] & (1 << (b & 7))) != 0 {
-            symbols.push((b as u8, -1, 0));
-        }
-    }
+    let mut symbols = SymTable::from_mask(&mask);
 
     let mut fixed = vec![-1i16; m];
     let mut numbers = SmallNumbers::new();
@@ -3159,50 +3255,47 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             let mut min_item = u64::MAX;
             let mut min_item1 = u64::MAX;
 
-            for i in (0..symbols.len()).rev() {
-                let (c, bar, base_sc) = symbols[i];
-                if bar < pos_i32 {
-                    let mut sc = if bar < 0 {
-                        1_000_000_000u64
+            let sym_len = symbols.len;
+            let unseen = symbols.unseen;
+            let has_pos2 = cur_pos > 1;
+            let bars = &symbols.bar[..sym_len];
+            let cs = &symbols.c[..sym_len];
+            let bases = &symbols.base[..sym_len];
+            let mut i = sym_len;
+            while i > unseen {
+                i -= 1;
+                if bars[i] < pos_i32 {
+                    let c = cs[i];
+                    let base_sc = bases[i];
+                    let sc0 = (pos_i32 + base_sc) as u64;
+                    let (sc, src) = if (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
+                        apply_smask_boost::<V32>(c, sc0, has_pos2, la, la2, lb_opt)
                     } else {
-                        (pos_i32 + base_sc) as u64
+                        (sc0, 0u64)
                     };
-                    let mut src = 0u64;
-                    if bar >= 0 && (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
-                        if cur_pos > 1 && c == la2[0] {
-                            sc >>= 3;
-                            src = if c == la[0] { 3 } else { 2 };
-                        } else if c == la[0] {
-                            sc >>= 2;
-                            src = 1;
-                        } else if cur_pos > 1 && c == la2[1] {
-                            sc = (sc * 2) / 5;
-                            src = 1;
-                        } else if c == la[1] {
-                            sc = (sc * 2) / 3;
-                        }
-                        if V32 {
-                            if let Some(lb) = lb_opt {
-                                if c == lb[0] {
-                                    sc = (sc * 3) / 5;
-                                    if src == 0 {
-                                        src = 1;
-                                    }
-                                } else if c == lb[1] {
-                                    sc = (sc * 4) / 5;
-                                }
-                            }
-                        }
-                    }
                     let it = (sc << 18) | ((3 - src) << 16) | ((el_len as u64) << 8) | (i as u64);
-                    items[el_len] = it;
-                    if it < min_item {
-                        min_item1 = min_item;
-                        min_item = it;
-                    } else if it < min_item1 {
-                        min_item1 = it;
+                    items[el_len & 255] = it;
+                    if it < min_item1 {
+                        if it < min_item {
+                            min_item1 = min_item;
+                            min_item = it;
+                        } else {
+                            min_item1 = it;
+                        }
                     }
                     el_len += 1;
+                }
+            }
+            let seen_el_len = el_len;
+            el_len = seen_el_len + unseen;
+            if unseen > 0 && seen_el_len < 2 {
+                if seen_el_len == 0 {
+                    min_item = (1_000_000_000u64 << 18) | (3u64 << 16) | ((unseen - 1) as u64);
+                    if unseen >= 2 {
+                        min_item1 = (1_000_000_000u64 << 18) | (3u64 << 16) | (1u64 << 8) | ((unseen - 2) as u64);
+                    }
+                } else {
+                    min_item1 = (1_000_000_000u64 << 18) | (3u64 << 16) | (1u64 << 8) | ((unseen - 1) as u64);
                 }
             }
 
@@ -3211,11 +3304,15 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             }
 
             let chosen_sym_idx = if el_len == 1 {
-                (items[0] & 0xFF) as usize
+                if seen_el_len == 1 {
+                    (items[0] & 0xFF) as usize
+                } else {
+                    unseen - 1
+                }
             } else {
                 let el_b = sym_len_context(el_len) as usize;
                 let top_src = (3 - ((min_item >> 16) & 3)) as usize;
-                let top_ch = if Q20_SSE { symbols[(min_item & 0xFF) as usize].0 } else { 0 };
+                let top_ch = if Q20_SSE { symbols.c[(min_item & 0xFF) as usize] } else { 0 };
                 let rh = r0_hist & 7;
                 let rh2 = r0_hist & 3;
 
@@ -3242,7 +3339,6 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     )
                 } else if Q20_SSE {
                     let m0_idx = el_b * 4 + top_src;
-                    let top_ch = symbols[(min_item & 0xFF) as usize].0;
                     let p_idx = (prev_ch as usize) * 4 + top_src;
                     let t_idx = (top_ch as usize) * 2 + ((el_b > 0) as usize);
                     let o2_idx = bwt_ns_v31_o2_hash(prev2_ch, prev_ch, top_src);
@@ -3401,29 +3497,33 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     return Err("Повреждённый поток BWT-NS v3: ранг вне диапазона".into());
                 }
 
-                let chosen_item = match rank {
-                    0 => min_item,
-                    1 => min_item1,
-                    2 => {
-                        let mut m0 = u64::MAX;
-                        let mut m1 = u64::MAX;
-                        let mut m2 = u64::MAX;
-                        for j in 0..el_len {
-                            let v = items[j];
-                            if v < m0 { m2 = m1; m1 = m0; m0 = v; }
-                            else if v < m1 { m2 = m1; m1 = v; }
-                            else if v < m2 { m2 = v; }
+                if rank >= seen_el_len {
+                    unseen - 1 - (rank - seen_el_len)
+                } else {
+                    let chosen_item = match rank {
+                        0 => min_item,
+                        1 => min_item1,
+                        2 => {
+                            let mut m0 = u64::MAX;
+                            let mut m1 = u64::MAX;
+                            let mut m2 = u64::MAX;
+                            for j in 0..seen_el_len {
+                                let v = items[j];
+                                if v < m0 { m2 = m1; m1 = m0; m0 = v; }
+                                else if v < m1 { m2 = m1; m1 = v; }
+                                else if v < m2 { m2 = v; }
+                            }
+                            m2
                         }
-                        m2
-                    }
-                    _ => {
-                        let (_, nth, _) = items[..el_len].select_nth_unstable(rank);
-                        *nth
-                    }
-                };
-                (chosen_item & 0xFF) as usize
+                        _ => {
+                            let (_, nth, _) = items[..seen_el_len].select_nth_unstable(rank);
+                            *nth
+                        }
+                    };
+                    (chosen_item & 0xFF) as usize
+                }
             };
-            let (c, _, _) = symbols.remove(chosen_sym_idx);
+            let c = symbols.remove(chosen_sym_idx);
             fixed[cur_pos] = c as i16;
 
             while numbers.len() <= num_cap + 1 && free_ptr < m {
@@ -3704,7 +3804,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             } else {
                 let is_end = BwtNsV3Model::dec_dp(rc, &mut mdl.is_end_dp[from_sym as usize]);
                 if !is_end {
-                    symbols.push((ch, barrier, ewma_gap[ch as usize] - barrier));
+                    symbols.push(ch, barrier, ewma_gap[ch as usize] - barrier);
                 }
                 num_hist = (num_hist << 1) & 7;
             }

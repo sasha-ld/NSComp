@@ -6138,9 +6138,14 @@ impl Bt4Matcher {
                 let p_slot = p & LZ_PREV_MASK;
                 let mut l = len0.min(len1);
                 l += lz_match_len(data, p + l, pos + l, max_len - l);
-                if l == max_len {
+                if l == LZ_MAX_LEN {
                     self.son[ptr1] = self.son[p_slot * 2];
                     self.son[ptr0] = self.son[p_slot * 2 + 1];
+                    break;
+                }
+                if l == max_len {
+                    self.son[ptr0] = u32::MAX;
+                    self.son[ptr1] = u32::MAX;
                     break;
                 }
                 if data[p + l] < data[pos + l] {
@@ -6232,16 +6237,27 @@ impl Bt4Matcher {
                 let mut l = len0.min(len1);
                 l += lz_match_len(data, p + l, pos + l, max_len - l);
                 if l > best_len && l >= 4 {
+                    debug_assert_eq!(&data[p..p + l], &data[pos..pos + l], "BT4 phantom match");
                     out.push((l, pos - p));
                     best_len = l;
                     if l >= stop_len {
-                        self.son[ptr1] = self.son[p_slot * 2];
-                        self.son[ptr0] = self.son[p_slot * 2 + 1];
+                        if l == LZ_MAX_LEN {
+                            self.son[ptr1] = self.son[p_slot * 2];
+                            self.son[ptr0] = self.son[p_slot * 2 + 1];
+                        } else {
+                            self.son[ptr0] = u32::MAX;
+                            self.son[ptr1] = u32::MAX;
+                        }
                         break;
                     }
                 } else if l == max_len {
-                    self.son[ptr1] = self.son[p_slot * 2];
-                    self.son[ptr0] = self.son[p_slot * 2 + 1];
+                    if l == LZ_MAX_LEN {
+                        self.son[ptr1] = self.son[p_slot * 2];
+                        self.son[ptr0] = self.son[p_slot * 2 + 1];
+                    } else {
+                        self.son[ptr0] = u32::MAX;
+                        self.son[ptr1] = u32::MAX;
+                    }
                     break;
                 }
                 if data[p + l] < data[pos + l] {
@@ -12194,6 +12210,33 @@ mod bwt_ns_v3_tests {
         assert!(tb > 0 && db == tb && dbytes == tbytes, "прогресс должен доходить до 100%, получено ({}/{}, {}/{})", db, tb, dbytes, tbytes);
         let dec = decompress_bytes_with_progress(&comp, |_, _, _, _| {}).unwrap();
         assert_eq!(dec, data);
+    }
+
+    #[test]
+    fn test_bt4_preserves_bst_invariant_on_long_partial_matches() {
+        // Стресс-тест на баг BST-инварианта BT4: множество записей с общим префиксом 50..90 байт
+        // (больше nice_len=48 в Auto, но меньше LZ_MAX_LEN=273), расходящихся в хвосте.
+        let mut data = Vec::with_capacity(512 * 1024);
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let base_a = [0x48u8, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20];
+        for i in 0..4500usize {
+            // 64-байтный общий префикс (> nice_len=48)
+            for k in 0..64usize {
+                data.push(base_a[k % base_a.len()] ^ ((i & 3) as u8));
+            }
+            // Расходящийся хвост 48 байт (нарушал BST при подмене потомков на l=64 < 273)
+            for _ in 0..48 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                data.push((rng >> 56) as u8);
+            }
+        }
+        for level in [1u8, 2u8] {
+            let p = encode_lz_dp_payload_level(&data, level);
+            let mut pos = 0usize;
+            let dec = decompress_block_lz_dp(&p, &mut pos, data.len()).expect("LZ-DP BT4 decode failed");
+            assert_eq!(pos, p.len());
+            assert_eq!(dec, data, "LZ-DP BT4 roundtrip mismatch at level={}", level);
+        }
     }
 
     #[test]

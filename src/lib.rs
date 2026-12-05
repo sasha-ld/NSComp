@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod codec;
 pub(crate) mod entropy;
+pub(crate) mod ns_text;
 pub mod ns_deflate;
 pub mod ns_gguf;
 pub mod ns_jpeg;

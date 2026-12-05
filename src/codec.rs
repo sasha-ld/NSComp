@@ -1881,6 +1881,57 @@ fn sais_u8(data: &[u8]) -> Vec<u32> {
     sa
 }
 
+const BWT_ANCHOR_MIN_LEN: usize = 1024 * 1024;
+const BWT_ANCHOR_SEGMENTS: usize = 16;
+const BWT_ANCHOR_COUNT: usize = BWT_ANCHOR_SEGMENTS - 1;
+const BWT_ANCHOR_ALIGN_MASK: usize = 4095;
+
+#[inline]
+fn bwt_anchor_boundary(n: usize, k: usize, segs: usize) -> usize {
+    ((n * (k + 1)) / segs) & !BWT_ANCHOR_ALIGN_MASK
+}
+
+fn bwt_encode_anchors(data: &[u8]) -> (Vec<u8>, u32, Vec<u32>) {
+    let n = data.len();
+    if n <= 1 {
+        return (data.to_vec(), 0, Vec::new());
+    }
+    let sa = sais_u8(data);
+    let mut out = Vec::with_capacity(n);
+    let mut primary = 0u32;
+    if n < BWT_ANCHOR_MIN_LEN {
+        for (i, &p) in sa.iter().enumerate() {
+            if p == 0 {
+                primary = i as u32;
+            } else {
+                out.push(data[(p - 1) as usize]);
+            }
+        }
+        return (out, primary, Vec::new());
+    }
+    let mut targets = [0u32; BWT_ANCHOR_COUNT];
+    for k in 0..BWT_ANCHOR_COUNT {
+        targets[k] = bwt_anchor_boundary(n, k, BWT_ANCHOR_SEGMENTS) as u32;
+    }
+    let mut anchors = vec![0u32; BWT_ANCHOR_COUNT];
+    for (i, &p) in sa.iter().enumerate() {
+        if p == 0 {
+            primary = i as u32;
+        } else {
+            out.push(data[(p - 1) as usize]);
+            if (p as usize & BWT_ANCHOR_ALIGN_MASK) == 0 {
+                for k in 0..BWT_ANCHOR_COUNT {
+                    if p == targets[k] {
+                        anchors[k] = i as u32;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (out, primary, anchors)
+}
+
 fn bwt_encode(data: &[u8]) -> (Vec<u8>, u32) {
     let n = data.len();
     if n <= 1 {
@@ -1897,6 +1948,206 @@ fn bwt_encode(data: &[u8]) -> (Vec<u8>, u32) {
         }
     }
     (out, primary)
+}
+
+fn bwt_decode_anchors(last: &[u8], primary: u32, anchors: &[u32]) -> Vec<u8> {
+    let n = last.len();
+    let prim = primary as usize;
+    if n <= 1 || anchors.is_empty() || n < BWT_ANCHOR_MIN_LEN || prim == 0 || prim > n {
+        return bwt_decode(last, primary);
+    }
+    let segs = anchors.len() + 1;
+    let mut bounds = Vec::with_capacity(segs + 1);
+    bounds.push(0usize);
+    for k in 0..anchors.len() {
+        let b = bwt_anchor_boundary(n, k, segs);
+        if b <= *bounds.last().unwrap() || b >= n {
+            return bwt_decode(last, primary);
+        }
+        bounds.push(b);
+    }
+    bounds.push(n);
+
+    let mut cnt = [0u32; 256];
+    for &b in last {
+        cnt[b as usize] += 1;
+    }
+    let mut starts = [0u32; 256];
+    let mut sum = 1u32;
+    for i in 0..256 {
+        starts[i] = sum;
+        sum += cnt[i];
+    }
+
+    let mut start_rows = Vec::with_capacity(segs);
+    for &a in anchors {
+        if a == 0 || (a as usize) > n || (a as usize) == prim {
+            return bwt_decode(last, primary);
+        }
+        start_rows.push(a as usize);
+    }
+    start_rows.push(0usize);
+
+    let mut out = vec![0u8; n];
+    let num_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(segs);
+
+    if n < (1 << 24) {
+        let mut lf = vec![0u32; n + 1];
+        let mut pos = starts;
+        for i in 0..n {
+            let row = if i < prim { i } else { i + 1 };
+            let b = last[i] as usize;
+            lf[row] = (pos[b] << 8) | (b as u32);
+            pos[b] += 1;
+        }
+        let lf_ref = lf.as_slice();
+        let mut tasks: Vec<(usize, &mut [u8])> = Vec::with_capacity(segs);
+        let mut rest = out.as_mut_slice();
+        for s in 0..segs {
+            let len = bounds[s + 1] - bounds[s];
+            let (head, tail) = rest.split_at_mut(len);
+            tasks.push((start_rows[s], head));
+            rest = tail;
+        }
+        let per_thread = (segs + num_threads - 1) / num_threads;
+        std::thread::scope(|scope| {
+            let mut it = tasks.into_iter();
+            for _ in 0..num_threads {
+                let mut chunk: Vec<(usize, &mut [u8])> = Vec::with_capacity(per_thread);
+                for _ in 0..per_thread {
+                    if let Some(t) = it.next() {
+                        chunk.push(t);
+                    }
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                scope.spawn(move || {
+                    let mut ci = 0usize;
+                    while ci + 1 < chunk.len() {
+                        let (left, right) = chunk.split_at_mut(ci + 1);
+                        let (mut c0, ref mut s0) = left[ci];
+                        let (mut c1, ref mut s1) = right[0];
+                        let mut i0 = s0.len();
+                        let mut i1 = s1.len();
+                        let common = i0.min(i1);
+                        for _ in 0..common {
+                            i0 -= 1;
+                            i1 -= 1;
+                            let e0 = lf_ref[c0];
+                            let e1 = lf_ref[c1];
+                            s0[i0] = (e0 & 0xFF) as u8;
+                            s1[i1] = (e1 & 0xFF) as u8;
+                            c0 = (e0 >> 8) as usize;
+                            c1 = (e1 >> 8) as usize;
+                        }
+                        while i0 > 0 {
+                            i0 -= 1;
+                            let e0 = lf_ref[c0];
+                            s0[i0] = (e0 & 0xFF) as u8;
+                            c0 = (e0 >> 8) as usize;
+                        }
+                        while i1 > 0 {
+                            i1 -= 1;
+                            let e1 = lf_ref[c1];
+                            s1[i1] = (e1 & 0xFF) as u8;
+                            c1 = (e1 >> 8) as usize;
+                        }
+                        ci += 2;
+                    }
+                    if ci < chunk.len() {
+                        let (mut c0, ref mut s0) = chunk[ci];
+                        for i in (0..s0.len()).rev() {
+                            let e0 = lf_ref[c0];
+                            s0[i] = (e0 & 0xFF) as u8;
+                            c0 = (e0 >> 8) as usize;
+                        }
+                    }
+                });
+            }
+        });
+        return out;
+    }
+
+    let mut lf = vec![0u32; n + 1];
+    let mut pos = starts;
+    for i in 0..n {
+        let row = if i < prim { i } else { i + 1 };
+        let b = last[i] as usize;
+        lf[row] = pos[b];
+        pos[b] += 1;
+    }
+    let lf_ref = lf.as_slice();
+    let mut tasks: Vec<(usize, &mut [u8])> = Vec::with_capacity(segs);
+    let mut rest = out.as_mut_slice();
+    for s in 0..segs {
+        let len = bounds[s + 1] - bounds[s];
+        let (head, tail) = rest.split_at_mut(len);
+        tasks.push((start_rows[s], head));
+        rest = tail;
+    }
+    let per_thread = (segs + num_threads - 1) / num_threads;
+    std::thread::scope(|scope| {
+        let mut it = tasks.into_iter();
+        for _ in 0..num_threads {
+            let mut chunk: Vec<(usize, &mut [u8])> = Vec::with_capacity(per_thread);
+            for _ in 0..per_thread {
+                if let Some(t) = it.next() {
+                    chunk.push(t);
+                }
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            scope.spawn(move || {
+                let mut ci = 0usize;
+                while ci + 1 < chunk.len() {
+                    let (left, right) = chunk.split_at_mut(ci + 1);
+                    let (mut c0, ref mut s0) = left[ci];
+                    let (mut c1, ref mut s1) = right[0];
+                    let mut i0 = s0.len();
+                    let mut i1 = s1.len();
+                    let common = i0.min(i1);
+                    for _ in 0..common {
+                        i0 -= 1;
+                        i1 -= 1;
+                        let li0 = if c0 < prim { c0 } else { c0 - 1 };
+                        let li1 = if c1 < prim { c1 } else { c1 - 1 };
+                        s0[i0] = last[li0];
+                        s1[i1] = last[li1];
+                        c0 = lf_ref[c0] as usize;
+                        c1 = lf_ref[c1] as usize;
+                    }
+                    while i0 > 0 {
+                        i0 -= 1;
+                        let li0 = if c0 < prim { c0 } else { c0 - 1 };
+                        s0[i0] = last[li0];
+                        c0 = lf_ref[c0] as usize;
+                    }
+                    while i1 > 0 {
+                        i1 -= 1;
+                        let li1 = if c1 < prim { c1 } else { c1 - 1 };
+                        s1[i1] = last[li1];
+                        c1 = lf_ref[c1] as usize;
+                    }
+                    ci += 2;
+                }
+                if ci < chunk.len() {
+                    let (mut c0, ref mut s0) = chunk[ci];
+                    for i in (0..s0.len()).rev() {
+                        let li0 = if c0 < prim { c0 } else { c0 - 1 };
+                        s0[i] = last[li0];
+                        c0 = lf_ref[c0] as usize;
+                    }
+                }
+            });
+        }
+    });
+    out
 }
 
 fn bwt_decode(last: &[u8], primary: u32) -> Vec<u8> {
@@ -2540,7 +2791,7 @@ fn encode_bwt_ns_v2_payload(bwt: &[u8], primary: u32) -> Vec<u8> {
         let mut avail_slots = 0usize;
         let mut found = None;
         let mut barrier = pos_i32;
-        for (raw_i, &slot) in numbers.iter().enumerate() {
+        for (raw_i, &slot) in numbers.as_slice().iter().enumerate() {
             if slot == pos + 1 {
                 continue;
             }
@@ -2733,6 +2984,28 @@ fn decompress_block_bwt_ns_inner(
     }
     let primary = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
     *pos += 4;
+    let mut anchors: Vec<u32> = Vec::new();
+    if use_v32 {
+        if *pos >= data.len() {
+            return Err("Неожиданный конец заголовка якорей BWT-NS v3.2".into());
+        }
+        let num_anchors = data[*pos] as usize;
+        *pos += 1;
+        if num_anchors > 31 || *pos + num_anchors * 4 > data.len() {
+            return Err("Повреждённая таблица якорей BWT-NS v3.2".into());
+        }
+        if num_anchors > 0 {
+            anchors.reserve_exact(num_anchors);
+            for _ in 0..num_anchors {
+                let a = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+                *pos += 4;
+                if a == 0 || (a as usize) > n || a == primary {
+                    return Err("Некорректный индекс якоря BWT-NS v3.2".into());
+                }
+                anchors.push(a);
+            }
+        }
+    }
     let m = read_varint(data, pos)?;
     if n > orig_n.saturating_mul(2).saturating_add(64)
         || m > n
@@ -2773,7 +3046,11 @@ fn decompress_block_bwt_ns_inner(
         } else {
             decode_bwt_ns_v3_stream_impl::<DualProb, false, false>(&mut rc, m, mask, n, num_cap)?
         };
-        let work = bwt_decode(&bwt, primary);
+        let work = if anchors.is_empty() {
+            bwt_decode(&bwt, primary)
+        } else {
+            bwt_decode_anchors(&bwt, primary, &anchors)
+        };
         return undo_bwt_prefilters(work, clean_flags, esc, orig_n);
     }
 
@@ -2915,7 +3192,7 @@ fn decompress_block_bwt_ns_inner(
         // 2. Декодирование следующего вхождения
         let mut avail_slots = 0usize;
         let mut barrier = pos_i32;
-        for &slot in &numbers {
+        for &slot in numbers.as_slice() {
             if slot == cur_pos + 1 {
                 continue;
             }
@@ -3433,27 +3710,76 @@ struct BwtNsBitProfile {
     next_fixed_known: usize,
 }
 
+struct SmallNumbers {
+    buf: [usize; 8],
+    len: usize,
+}
+
+impl SmallNumbers {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [0; 8], len: 0 }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    #[inline]
+    fn push(&mut self, v: usize) {
+        self.buf[self.len] = v;
+        self.len += 1;
+    }
+    #[inline]
+    fn remove(&mut self, idx: usize) -> usize {
+        let v = self.buf[idx];
+        let last = self.len - 1;
+        let mut i = idx;
+        while i < last {
+            self.buf[i] = self.buf[i + 1];
+            i += 1;
+        }
+        self.len = last;
+        v
+    }
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        &self.buf[..self.len]
+    }
+}
+
 #[cfg(test)]
 fn encode_bwt_ns_v3_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
-    encode_bwt_ns_v3_payload_impl::<DualProb, false, false>(bwt, primary, num_cap)
+    encode_bwt_ns_v3_payload_impl::<DualProb, false, false>(bwt, primary, &[], num_cap)
 }
 
 fn encode_bwt_ns_v31_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
-    encode_bwt_ns_v3_payload_impl::<DualProb, true, false>(bwt, primary, num_cap)
+    encode_bwt_ns_v3_payload_impl::<DualProb, true, false>(bwt, primary, &[], num_cap)
 }
 
-fn encode_bwt_ns_v32_payload(bwt: &[u8], primary: u32, num_cap: usize) -> Vec<u8> {
-    encode_bwt_ns_v3_payload_impl::<AdapProb, true, true>(bwt, primary, num_cap)
+fn encode_bwt_ns_v32_payload(bwt: &[u8], primary: u32, anchors: &[u32], num_cap: usize) -> Vec<u8> {
+    encode_bwt_ns_v3_payload_impl::<AdapProb, true, true>(bwt, primary, anchors, num_cap)
 }
 
 fn encode_bwt_ns_v3_payload_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
     bwt: &[u8],
     primary: u32,
+    anchors: &[u32],
     num_cap: usize,
 ) -> Vec<u8> {
     let (m, mask, rc_bytes) = encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, false>(bwt, num_cap, None, None);
-    let mut payload = Vec::with_capacity(4 + 5 + 32 + 5 + rc_bytes.len());
+    let anchor_bytes = if V32 { 1 + anchors.len() * 4 } else { 0 };
+    let mut payload = Vec::with_capacity(4 + anchor_bytes + 5 + 32 + 5 + rc_bytes.len());
     payload.extend_from_slice(&primary.to_le_bytes());
+    if V32 {
+        payload.push(anchors.len() as u8);
+        for &a in anchors {
+            payload.extend_from_slice(&a.to_le_bytes());
+        }
+    }
     write_varint(&mut payload, m);
     payload.extend_from_slice(&mask);
     write_varint(&mut payload, rc_bytes.len());
@@ -3503,7 +3829,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
     }
 
     let mut fixed = vec![-1i16; m];
-    let mut numbers: Vec<usize> = Vec::with_capacity(num_cap + 4);
+    let mut numbers = SmallNumbers::new();
     let mut free_ptr = 0usize;
     let mut prev_pos = [-1i32; 256];
     let mut ewma_gap = [64i32; 256];
@@ -3908,7 +4234,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
         let mut avail_slots = 0usize;
         let mut found = None;
         let mut barrier = pos_i32;
-        for (raw_i, &slot) in numbers.iter().enumerate() {
+        for (raw_i, &slot) in numbers.as_slice().iter().enumerate() {
             if slot == pos + 1 {
                 continue;
             }
@@ -4026,9 +4352,30 @@ fn find_run_aligned_cut(bwt: &[u8], target: usize, lo: usize, hi: usize) -> Opti
     None
 }
 
+#[cfg(test)]
 fn encode_bwt_ns_v31_multiray_payload(
     bwt: &[u8],
     primary: u32,
+    num_cap: usize,
+    num_rays: usize,
+) -> Option<Vec<u8>> {
+    encode_bwt_ns_v3_multiray_payload_impl::<DualProb, true, false>(bwt, primary, &[], num_cap, num_rays)
+}
+
+fn encode_bwt_ns_v32_multiray_payload(
+    bwt: &[u8],
+    primary: u32,
+    anchors: &[u32],
+    num_cap: usize,
+    num_rays: usize,
+) -> Option<Vec<u8>> {
+    encode_bwt_ns_v3_multiray_payload_impl::<AdapProb, true, true>(bwt, primary, anchors, num_cap, num_rays)
+}
+
+fn encode_bwt_ns_v3_multiray_payload_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
+    bwt: &[u8],
+    primary: u32,
+    anchors: &[u32],
     num_cap: usize,
     num_rays: usize,
 ) -> Option<Vec<u8>> {
@@ -4063,9 +4410,9 @@ fn encode_bwt_ns_v31_multiray_payload(
             handles.push(s.spawn(move || {
                 let (m, _, rc_bytes) = if rev {
                     let rev_buf: Vec<u8> = slice.iter().rev().copied().collect();
-                    encode_bwt_ns_v3_stream_impl::<DualProb, true, false, false>(&rev_buf, num_cap, Some(mask_ref), None)
+                    encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, false>(&rev_buf, num_cap, Some(mask_ref), None)
                 } else {
-                    encode_bwt_ns_v3_stream_impl::<DualProb, true, false, false>(slice, num_cap, Some(mask_ref), None)
+                    encode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32, false>(slice, num_cap, Some(mask_ref), None)
                 };
                 (slice.len(), m, rc_bytes)
             }));
@@ -4076,8 +4423,15 @@ fn encode_bwt_ns_v31_multiray_payload(
     });
 
     let total_rc: usize = ray_results.iter().map(|x| x.2.len()).sum();
-    let mut payload = Vec::with_capacity(4 + 1 + 32 + num_rays * 15 + total_rc);
+    let anchor_bytes = if V32 { 1 + anchors.len() * 4 } else { 0 };
+    let mut payload = Vec::with_capacity(4 + anchor_bytes + 1 + 32 + num_rays * 15 + total_rc);
     payload.extend_from_slice(&primary.to_le_bytes());
+    if V32 {
+        payload.push(anchors.len() as u8);
+        for &a in anchors {
+            payload.extend_from_slice(&a.to_le_bytes());
+        }
+    }
     payload.push(num_rays as u8);
     payload.extend_from_slice(&mask);
     for (rn, rm, rc_bytes) in ray_results {
@@ -4090,6 +4444,18 @@ fn encode_bwt_ns_v31_multiray_payload(
 }
 
 fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    decompress_block_bwt_ns_v3_multiray_impl::<DualProb, true, false>(data, pos, orig_n)
+}
+
+fn decompress_block_bwt_ns_v32_multiray(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    decompress_block_bwt_ns_v3_multiray_impl::<AdapProb, true, true>(data, pos, orig_n)
+}
+
+fn decompress_block_bwt_ns_v3_multiray_impl<P: ProbCell, const Q20_SSE: bool, const V32: bool>(
+    data: &[u8],
+    pos: &mut usize,
+    orig_n: usize,
+) -> Result<Vec<u8>, String> {
     if *pos >= data.len() {
         return Err("Неожиданный конец заголовка BWT-NS Multi-Ray".into());
     }
@@ -4108,11 +4474,36 @@ fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: us
     };
 
     let n = bwt_n;
-    if *pos + 5 + 32 > data.len() {
+    if *pos + 4 > data.len() {
         return Err("Повреждённый заголовок BWT-NS Multi-Ray".into());
     }
     let primary = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
     *pos += 4;
+    let mut anchors: Vec<u32> = Vec::new();
+    if V32 {
+        if *pos >= data.len() {
+            return Err("Неожиданный конец якорей BWT-NS Multi-Ray".into());
+        }
+        let num_anchors = data[*pos] as usize;
+        *pos += 1;
+        if num_anchors > 31 || *pos + num_anchors * 4 > data.len() {
+            return Err("Повреждённая таблица якорей BWT-NS Multi-Ray".into());
+        }
+        if num_anchors > 0 {
+            anchors.reserve_exact(num_anchors);
+            for _ in 0..num_anchors {
+                let a = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+                *pos += 4;
+                if a == 0 || (a as usize) > n || a == primary {
+                    return Err("Некорректный индекс якоря BWT-NS Multi-Ray".into());
+                }
+                anchors.push(a);
+            }
+        }
+    }
+    if *pos + 1 + 32 > data.len() {
+        return Err("Повреждённый заголовок BWT-NS Multi-Ray".into());
+    }
     let num_rays = data[*pos] as usize;
     *pos += 1;
     if (num_rays != 2 && num_rays != 4)
@@ -4157,7 +4548,7 @@ fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: us
             let rev = (r & 1) != 0;
             handles.push(s.spawn(move || {
                 let mut rc = RangeDecoder::new(rc_slice)?;
-                let mut part = decode_bwt_ns_v3_stream_impl::<DualProb, true, false>(&mut rc, rm, mask, rn, num_cap)?;
+                let mut part = decode_bwt_ns_v3_stream_impl::<P, Q20_SSE, V32>(&mut rc, rm, mask, rn, num_cap)?;
                 if rev {
                     part.reverse();
                 }
@@ -4176,7 +4567,11 @@ fn decompress_block_bwt_ns_v31_multiray(data: &[u8], pos: &mut usize, orig_n: us
     if bwt.len() != n {
         return Err("Ошибка сборки BWT из лучей Multi-Ray".into());
     }
-    let work = bwt_decode(&bwt, primary);
+    let work = if anchors.is_empty() {
+        bwt_decode(&bwt, primary)
+    } else {
+        bwt_decode_anchors(&bwt, primary, &anchors)
+    };
     undo_bwt_prefilters(work, clean_flags, esc, orig_n)
 }
 
@@ -4195,7 +4590,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
     }
 
     let mut fixed = vec![-1i16; m];
-    let mut numbers: Vec<usize> = Vec::with_capacity(num_cap + 4);
+    let mut numbers = SmallNumbers::new();
     let mut free_ptr = 0usize;
     let mut prev_pos = [-1i32; 256];
     let mut ewma_gap = [64i32; 256];
@@ -4592,7 +4987,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
         // 2. Декодирование следующего вхождения
         let mut avail_slots = 0usize;
         let mut barrier = pos_i32;
-        for &slot in &numbers {
+        for &slot in numbers.as_slice() {
             if slot == cur_pos + 1 {
                 continue;
             }
@@ -4641,7 +5036,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                 }
                 let mut v = 0usize;
                 let mut raw_i = 0usize;
-                for (i, &slot) in numbers.iter().enumerate() {
+                for (i, &slot) in numbers.as_slice().iter().enumerate() {
                     if slot == cur_pos + 1 {
                         continue;
                     }
@@ -7236,9 +7631,10 @@ fn encode_bwt_ns_v3_wrapped(
     filtered_len: usize,
     bwt: &[u8],
     primary: u32,
+    anchors: &[u32],
     num_rays: usize,
 ) -> (u8, Vec<u8>) {
-    // BWT-NS v3.1+MTF (Q20 LogMix + 17-pt SSE + MTF+EWMA+Barrier): mode = 7 (1-Way) или mode = 8 (Multi-Ray 2T/4T)
+    // BWT-NS v3.2 + AdapProb: mode = 10 (1-Way) или mode = 11 (Multi-Ray 2T/4T)
     let (full_flags, num_cap) = if (flags & 0x38) == 0 {
         if (flags & 2) != 0 {
             ((flags & 0x07) | (6 << 3) | 0xC0, 0usize)
@@ -7249,11 +7645,11 @@ fn encode_bwt_ns_v3_wrapped(
         (flags | 0xC0, 3usize)
     };
     if num_rays > 1 {
-        if let Some(mr) = encode_bwt_ns_v31_multiray_payload(bwt, primary, num_cap, num_rays) {
-            return (8u8, wrap_filtered_payload(full_flags, esc, filtered_len, &mr));
+        if let Some(mr) = encode_bwt_ns_v32_multiray_payload(bwt, primary, anchors, num_cap, num_rays) {
+            return (11u8, wrap_filtered_payload(full_flags, esc, filtered_len, &mr));
         }
     }
-    (10u8, wrap_filtered_payload(full_flags, esc, filtered_len, &encode_bwt_ns_v32_payload(bwt, primary, num_cap)))
+    (10u8, wrap_filtered_payload(full_flags, esc, filtered_len, &encode_bwt_ns_v32_payload(bwt, primary, anchors, num_cap)))
 }
 
 /// Дешёвый отсев кандидата `BCJ-Planar` на бинарных x86-64 / ARM64 блоках в режиме `Auto`.
@@ -7296,9 +7692,10 @@ fn bcj_planar_candidate_promising(data: &[u8], is_arm64: bool, lz_level: u8) -> 
 /// Выбор режима хранится в блоке, поэтому формат и декодер не меняются.
 const LZ_SAMPLE_MIN_BLOCK: usize = 2 * 1024 * 1024;
 const LZ_SAMPLE_PART: usize = 256 * 1024;
-const LZ_SAMPLE_MARGIN_PCT: usize = 115;
+const LZ_SAMPLE_MARGIN_AUTO_PCT: usize = 107;
+const LZ_SAMPLE_MARGIN_ULTRA_PCT: usize = 110;
 
-fn lz_dp_candidate_promising(data: &[u8], lz_level: u8) -> bool {
+fn lz_dp_candidate_promising(data: &[u8], lz_level: u8, margin_pct: usize, check_ns_text: bool) -> bool {
     let n = data.len();
     if n < LZ_SAMPLE_MIN_BLOCK {
         return true;
@@ -7311,11 +7708,44 @@ fn lz_dp_candidate_promising(data: &[u8], lz_level: u8) -> bool {
         let start = (n / 3) * k - LZ_SAMPLE_PART / 2;
         sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
     }
-    let (bwt, primary) = bwt_encode(&sample);
+    let (filtered, flags, _) = apply_bwt_prefilters(&sample);
     if is_cancelled() {
         return false;
     }
-    let ns_len = encode_bwt_ns_v31_payload(&bwt, primary, 2).len();
+    let (bwt, primary) = bwt_encode(&filtered);
+    if is_cancelled() {
+        return false;
+    }
+    let num_cap = if (flags & 0x38) == 0 {
+        if (flags & 2) != 0 { 0usize } else { 2usize }
+    } else {
+        3usize
+    };
+    let mut ns_len = encode_bwt_ns_v32_payload(&bwt, primary, &[], num_cap).len();
+    if (flags & 2) != 0 && (flags & 0x38) == 0 {
+        let (bwt0, prim0) = bwt_encode(&sample);
+        if is_cancelled() {
+            return false;
+        }
+        let ns0 = encode_bwt_ns_v32_payload(&bwt0, prim0, &[], 2).len();
+        if ns0 < ns_len {
+            ns_len = ns0;
+        }
+    }
+    if check_ns_text {
+        if let Some(enc) = crate::ns_text::encode_ns_text(&sample) {
+            if is_cancelled() {
+                return false;
+            }
+            let (ft, flt, _) = apply_bwt_prefilters(&enc.data);
+            let (bt, pt) = bwt_encode(&ft);
+            let ct = if (flt & 0x38) == 0 { if (flt & 2) != 0 { 0 } else { 2 } } else { 3 };
+            let nst = encode_bwt_ns_v32_payload(&bt, pt, &[], ct).len() + enc.dict_bytes.len() / 4;
+            if nst < ns_len {
+                ns_len = nst;
+            }
+        }
+    }
     if is_cancelled() {
         return false;
     }
@@ -7323,7 +7753,130 @@ fn lz_dp_candidate_promising(data: &[u8], lz_level: u8) -> bool {
     if is_cancelled() {
         return false;
     }
-    lz_len.saturating_mul(100) <= ns_len.saturating_mul(LZ_SAMPLE_MARGIN_PCT)
+    lz_len.saturating_mul(100) <= ns_len.saturating_mul(margin_pct)
+}
+
+/// Результат быстрой оценки NS-Text на выборке 2 × 256 КиБ:
+/// - `Skip`: не запускать NS-Text
+/// - `TryBoth`: запустить и NS-Text, и обычный BWT-NS, взять минимум
+/// - `PreferOnly`: NS-Text уверенно выигрывает на выборке — в `Auto` запускаем только его (быстрее и плотнее!)
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NsTextDecision {
+    Skip,
+    TryBoth,
+    PreferOnly,
+}
+
+fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextDecision {
+    if !crate::ns_text::is_text_dict_candidate(data) {
+        return NsTextDecision::Skip;
+    }
+    let n = data.len();
+    if n < LZ_SAMPLE_MIN_BLOCK {
+        return NsTextDecision::TryBoth;
+    }
+    if is_cancelled() {
+        return NsTextDecision::Skip;
+    }
+    let mut sample = Vec::with_capacity(2 * LZ_SAMPLE_PART);
+    for k in [1usize, 2] {
+        let start = (n / 3) * k - LZ_SAMPLE_PART / 2;
+        sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
+    }
+    let enc = match crate::ns_text::encode_ns_text(&sample) {
+        Some(e) => e,
+        None => return NsTextDecision::Skip,
+    };
+    if is_cancelled() {
+        return NsTextDecision::Skip;
+    }
+    // Сравниваем NS-Text + BWT-NS v3.2 против обычного (Pre-LZP +) BWT-NS v3.2 на выборке.
+    // На 512 КиБ словарь (~10 КиБ) весит ~2%, тогда как на 32 МиБ — всего ~0.05%, поэтому учитываем только 25% его размера.
+    let (filt_t, flags_t, _) = apply_bwt_prefilters(&enc.data);
+    let (bwt_t, prim_t) = bwt_encode(&filt_t);
+    let cap_t = if (flags_t & 0x38) == 0 { if (flags_t & 2) != 0 { 0 } else { 2 } } else { 3 };
+    let text_len = encode_bwt_ns_v32_payload(&bwt_t, prim_t, &[], cap_t).len() + enc.dict_bytes.len() / 4;
+    if is_cancelled() {
+        return NsTextDecision::Skip;
+    }
+    let (filt_r, flags_r, _) = apply_bwt_prefilters(&sample);
+    let (bwt_r, prim_r) = bwt_encode(&filt_r);
+    let cap_r = if (flags_r & 0x38) == 0 { if (flags_r & 2) != 0 { 0 } else { 2 } } else { 3 };
+    let mut raw_len = encode_bwt_ns_v32_payload(&bwt_r, prim_r, &[], cap_r).len();
+    if (flags_r & 2) != 0 && (flags_r & 0x38) == 0 {
+        let (bwt0, prim0) = bwt_encode(&sample);
+        let r0 = encode_bwt_ns_v32_payload(&bwt0, prim0, &[], 2).len();
+        if r0 < raw_len {
+            raw_len = r0;
+        }
+    }
+    if text_len.saturating_mul(100) <= raw_len.saturating_mul(98) {
+        if is_ultra { NsTextDecision::TryBoth } else { NsTextDecision::PreferOnly }
+    } else if text_len.saturating_mul(100) <= raw_len.saturating_mul(102) {
+        NsTextDecision::TryBoth
+    } else {
+        NsTextDecision::Skip
+    }
+}
+
+fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize) -> Option<Vec<u8>> {
+    let enc = crate::ns_text::encode_ns_text(data)?;
+    if is_cancelled() {
+        return None;
+    }
+    let (filtered, flags, esc) = apply_bwt_prefilters(&enc.data);
+    let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
+    let (mut inner_mode, mut inner_p) =
+        encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
+    if (flags & 2) != 0 && (flags & 0x38) == 0 && filtered.len() * 100 >= enc.data.len() * 20 {
+        let (bwt0, prim0, anc0) = bwt_encode_anchors(&enc.data);
+        let (m0, p0) = encode_bwt_ns_v3_wrapped(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays);
+        if p0.len() < inner_p.len() {
+            inner_mode = m0;
+            inner_p = p0;
+        }
+    }
+    let inner_block = wrap_block(enc.data.len(), inner_mode, &inner_p);
+    // Сжимаем сам словарь (15–20 КБ -> ~6–7 КБ, экономит ~35–40 КБ на enwik8 за <3 мс)
+    let dict_block = {
+        let (dbwt, dprim) = bwt_encode(&enc.dict_bytes);
+        let dp = wrap_filtered_payload((6 << 3) | 0x40, 0, enc.dict_bytes.len(), &encode_bwt_ns_v32_payload(&dbwt, dprim, &[], 2));
+        if dp.len() < enc.dict_bytes.len() {
+            wrap_block(enc.dict_bytes.len(), 10, &dp)
+        } else {
+            wrap_block(enc.dict_bytes.len(), 0, &enc.dict_bytes)
+        }
+    };
+    let mut payload = Vec::with_capacity(dict_block.len() + inner_block.len());
+    payload.extend_from_slice(&dict_block);
+    payload.extend_from_slice(&inner_block);
+    Some(payload)
+}
+
+fn decompress_block_ns_text(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    if *pos + 9 > data.len() {
+        return Err("Повреждённый заголовок словаря NS-Text".into());
+    }
+    if data[*pos + 8] == 12 {
+        return Err("Некорректная вложенность словаря NS-Text".into());
+    }
+    let dict_raw = decompress_block(data, pos)?;
+    let mut dpos = 0usize;
+    let dict = crate::ns_text::parse_ns_text_dict(&dict_raw, &mut dpos)?;
+    if dpos != dict_raw.len() {
+        return Err("Повреждённый блок NS-Text: лишние байты в словаре".into());
+    }
+
+    // Читаем внутренний блок (запрещаем вложенный mode = 12 во избежание рекурсии)
+    if *pos + 9 > data.len() {
+        return Err("Повреждённый внутренний заголовок NS-Text".into());
+    }
+    let inner_mode = data[*pos + 8];
+    if inner_mode == 12 {
+        return Err("Некорректная вложенность NS-Text блока".into());
+    }
+    let transformed = decompress_block(data, pos)?;
+    crate::ns_text::decode_ns_text(&dict, &transformed, orig_n)
 }
 
 fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_rays: usize) -> Vec<u8> {
@@ -7370,8 +7923,8 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 }
             }
             let (filtered, flags, esc) = apply_bwt_prefilters(data);
-            let (bwt, primary) = bwt_encode(&filtered);
-            let (mut best_ns_mode, mut best_p) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, num_rays);
+            let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
+            let (mut best_ns_mode, mut best_p) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
             if (flags & 2) != 0
                 && (n <= 262_144 || ((flags & 0x38) == 0 && n <= 20 * 1024 * 1024 && filtered.len() * 100 >= n * 15))
             {
@@ -7387,8 +7940,8 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 } else {
                     data.to_vec()
                 };
-                let (bwt0, prim0) = bwt_encode(&base_buf);
-                let (m0, p0) = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, num_rays);
+                let (bwt0, prim0, anc0) = bwt_encode_anchors(&base_buf);
+                let (m0, p0) = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, &anc0, num_rays);
                 if p0.len() < best_p.len() {
                     best_ns_mode = m0;
                     best_p = p0;
@@ -7529,51 +8082,74 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                     best_owned = Some(p_lzp);
                 }
 
-                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3 (Order-2 + mix2 + cap=0/2/3)
-                let (filtered, flags, esc) = apply_bwt_prefilters(data);
-                let (bwt, primary) = bwt_encode(&filtered);
-                let (mut ns_mode, mut p_ns) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, num_rays);
-
-                // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP
-                // (в Ultra проверяем на любом размере блока, чтобы 64-МиБ блок не проигрывал 32-МиБ Auto).
-                if (flags & 2) != 0
-                    && (flags & 0x38) == 0
-                    && (n <= 262_144
-                        || ((mode == CompressMode::Ultra || n <= 20 * 1024 * 1024)
-                            && filtered.len() * 100 >= n * 15))
-                {
-                    let raw_flags = flags & 5;
-                    let base_buf = if (raw_flags & 4) != 0 {
-                        let mut b = data.to_vec();
-                        x64_filter_pass(&mut b, true);
-                        b
-                    } else if (raw_flags & 1) != 0 {
-                        let mut b = data.to_vec();
-                        e8e9_encode(&mut b);
-                        b
-                    } else {
-                        data.to_vec()
-                    };
-                    let (bwt0, prim0) = bwt_encode(&base_buf);
-                    let (m_ns0, p_ns0) = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, num_rays);
-                    if p_ns0.len() < p_ns.len() {
-                        ns_mode = m_ns0;
-                        p_ns = p_ns0;
+                // NS-Text (mode = 12): обратимый словарный префильтр для натурального текста/XML перед BWT
+                let ns_text_dec = if !is_bin {
+                    ns_text_sample_decision(data, mode == CompressMode::Ultra)
+                } else {
+                    NsTextDecision::Skip
+                };
+                if ns_text_dec != NsTextDecision::Skip {
+                    if let Some(p_txt) = encode_ns_text_bwt_payload(data, num_rays) {
+                        if p_txt.len() < best_len {
+                            best_mode = 12;
+                            best_len = p_txt.len();
+                            best_owned = Some(p_txt);
+                        }
                     }
                 }
 
-                if p_ns.len() < best_len {
-                    best_mode = ns_mode;
-                    best_len = p_ns.len();
-                    best_owned = Some(p_ns);
+                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3.2 (AdapProb + Anchors)
+                if ns_text_dec != NsTextDecision::PreferOnly || best_mode != 12 {
+                    let (filtered, flags, esc) = apply_bwt_prefilters(data);
+                    let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
+                    let (mut ns_mode, mut p_ns) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
+
+                    // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP
+                    // (в Ultra проверяем на любом размере блока, чтобы 64-МиБ блок не проигрывал 32-МиБ Auto).
+                    if (flags & 2) != 0
+                        && (flags & 0x38) == 0
+                        && (n <= 262_144
+                            || ((mode == CompressMode::Ultra || n <= 20 * 1024 * 1024)
+                                && filtered.len() * 100 >= n * 15))
+                    {
+                        let raw_flags = flags & 5;
+                        let base_buf = if (raw_flags & 4) != 0 {
+                            let mut b = data.to_vec();
+                            x64_filter_pass(&mut b, true);
+                            b
+                        } else if (raw_flags & 1) != 0 {
+                            let mut b = data.to_vec();
+                            e8e9_encode(&mut b);
+                            b
+                        } else {
+                            data.to_vec()
+                        };
+                        let (bwt0, prim0, anc0) = bwt_encode_anchors(&base_buf);
+                        let (m_ns0, p_ns0) = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, &anc0, num_rays);
+                        if p_ns0.len() < p_ns.len() {
+                            ns_mode = m_ns0;
+                            p_ns = p_ns0;
+                        }
+                    }
+
+                    if p_ns.len() < best_len {
+                        best_mode = ns_mode;
+                        best_len = p_ns.len();
+                        best_owned = Some(p_ns);
+                    }
                 }
 
                 // На числовых/табличных текстах (где BWT-NS >= 7% размера, напр. 12.json, ruleset_3.json)
-                // проверяем LZ-DualProb GetOptimum (в Auto — после быстрого отсева по выборке 2×256 КиБ).
+                // проверяем LZ-DualProb GetOptimum после быстрого отсева по выборке 2×256 КиБ.
+                let lz_margin = if mode == CompressMode::Ultra {
+                    LZ_SAMPLE_MARGIN_ULTRA_PCT
+                } else {
+                    LZ_SAMPLE_MARGIN_AUTO_PCT
+                };
                 if !is_bin
                     && (mode == CompressMode::Ultra || n <= 32 * 1024 * 1024)
                     && best_len * 100 >= n * 7
-                    && (mode == CompressMode::Ultra || lz_dp_candidate_promising(data, lz_level))
+                    && lz_dp_candidate_promising(data, lz_level, lz_margin, best_mode == 12)
                 {
                     let p_lz = encode_lz_dp_payload_level(data, lz_level);
                     if p_lz.len() < best_len {
@@ -7654,6 +8230,8 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
         7 => decompress_block_bwt_ns_v31(payload, &mut inner_pos, n)?,
         8 => decompress_block_bwt_ns_v31_multiray(payload, &mut inner_pos, n)?,
         10 => decompress_block_bwt_ns_v32(payload, &mut inner_pos, n)?,
+        11 => decompress_block_bwt_ns_v32_multiray(payload, &mut inner_pos, n)?,
+        12 => decompress_block_ns_text(payload, &mut inner_pos, n)?,
         1 => decompress_block_bwt_ns_v1(payload, &mut inner_pos, n)?,
         _ => return Err(format!("Неизвестный режим блока: {}", mode)),
     };
@@ -10557,7 +11135,7 @@ where
             }
             match block[8] {
                 0 => stats.raw += 1,
-                1 | 3 | 5 | 6 | 7 | 8 | 10 => stats.bwt_ns += 1,
+                1 | 3 | 5 | 6 | 7 | 8 | 10 | 11 | 12 => stats.bwt_ns += 1,
                 2 => stats.lzp += 1,
                 4 => stats.lz += 1,
                 9 => stats.precomp += 1,
@@ -11175,7 +11753,7 @@ mod bwt_ns_v3_tests {
         let (bwt, primary) = bwt_encode(&src);
 
         // 1-Way (mode 10: BWT-NS v3.2 + AdapProb) + проверка обратной совместимости mode 7 (v3.1)
-        let (m, p) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, 1);
+        let (m, p) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &[], 1);
         assert_eq!(m, 10);
         let blk = wrap_block(n, m, &p);
         let mut pos = 0;
@@ -11185,8 +11763,18 @@ mod bwt_ns_v3_tests {
         let blk7 = wrap_block(n, 7, &p7);
         assert_eq!(decompress_block(&blk7, &mut 0).unwrap(), src);
 
-        // Multi-Ray (mode 8) на 2 и 4 лучах с чистым NS
+        // Multi-Ray v3.2 (mode 11) + проверка обратной совместимости v3.1 (mode 8) на 2 и 4 лучах
         for rays in [2usize, 4] {
+            let (m11, p11) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &[], rays);
+            assert_eq!(m11, 11);
+            let blk11 = wrap_block(n, m11, &p11);
+            assert_eq!(
+                decompress_block(&blk11, &mut 0).unwrap(),
+                src,
+                "multi-ray v3.2 ({} rays) roundtrip mismatch",
+                rays
+            );
+
             if let Some(mr) = encode_bwt_ns_v31_multiray_payload(&bwt, primary, 2, rays) {
                 let pmr = wrap_filtered_payload((6 << 3) | 0x40, 0, n, &mr);
                 let blkmr = wrap_block(n, 8, &pmr);
@@ -11194,11 +11782,48 @@ mod bwt_ns_v3_tests {
                 assert_eq!(
                     decompress_block(&blkmr, &mut posmr).unwrap(),
                     src,
-                    "multi-ray ({} rays) roundtrip mismatch",
+                    "multi-ray v3.1 ({} rays) roundtrip mismatch",
                     rays
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_bwt_decode_anchors_roundtrip_and_malformed() {
+        // 1.15 MiB (> BWT_ANCHOR_MIN_LEN = 1 MiB) с неровной длиной
+        let n = 1_205_137usize;
+        let mut src = Vec::with_capacity(n);
+        let mut x = 0x1234_5678u32;
+        for i in 0..n {
+            if (i & 31) < 20 {
+                src.push(b"alpha beta gamma delta\n"[i % 23]);
+            } else {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                src.push((x >> 24) as u8);
+            }
+        }
+        let (bwt, primary, anchors) = bwt_encode_anchors(&src);
+        assert_eq!(anchors.len(), BWT_ANCHOR_COUNT);
+        let dec = bwt_decode_anchors(&bwt, primary, &anchors);
+        assert_eq!(dec, src);
+
+        // Полный roundtrip через mode 10 (1-Way) и mode 11 (Multi-Ray 4T) с якорями
+        let (m10, p10) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &anchors, 1);
+        assert_eq!(m10, 10);
+        let blk10 = wrap_block(n, m10, &p10);
+        assert_eq!(decompress_block(&blk10, &mut 0).unwrap(), src);
+
+        let (m11, p11) = encode_bwt_ns_v3_wrapped(0, 0, n, &bwt, primary, &anchors, 4);
+        assert_eq!(m11, 11);
+        let blk11 = wrap_block(n, m11, &p11);
+        assert_eq!(decompress_block(&blk11, &mut 0).unwrap(), src);
+
+        // Повреждённая таблица якорей (num_anchors = 255) не должна паниковать
+        let mut bad_p10 = p10.clone();
+        bad_p10[5] = 255; // flags(1) + primary(4) -> num_anchors
+        let bad_blk = wrap_block(n, 10, &bad_p10);
+        assert!(decompress_block(&bad_blk, &mut 0).is_err());
     }
 
     #[test]
@@ -11569,7 +12194,7 @@ mod bwt_ns_v3_tests {
             json_tbl.len(),
             c_auto.len(), dt_a, st_auto.bwt_ns, st_auto.lz,
             c_ultra.len(), dt_u, st_ultra.bwt_ns, st_ultra.lz,
-            lz_dp_candidate_promising(&json_tbl, 1)
+            lz_dp_candidate_promising(&json_tbl, 1, LZ_SAMPLE_MARGIN_AUTO_PCT, false)
         );
         profile_dataset("tabular_json_3MB", &json_tbl, 2);
 

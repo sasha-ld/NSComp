@@ -1813,51 +1813,59 @@ fn sais_u8(data: &[u8]) -> Vec<u32> {
     }
     induce(&mut sa, &is_s_bits);
 
-    let mut lms_names = vec![u32::MAX; n];
-    let mut cur_name = 0u32;
-    let mut prev_lms = usize::MAX;
     let mut lms_count = 0usize;
-
     for i in 0..n {
         let p = sa[i] as usize;
         if is_lms(&is_s_bits, p) {
+            sa[lms_count] = p as u32;
             lms_count += 1;
-            if prev_lms != usize::MAX {
-                let mut same = true;
-                let mut d = 0usize;
-                loop {
-                    let a = prev_lms + d;
-                    let b = p + d;
-                    if sym(data, a) != sym(data, b) || get_s(&is_s_bits, a) != get_s(&is_s_bits, b) {
-                        same = false;
-                        break;
-                    }
-                    if d > 0 && (is_lms(&is_s_bits, a) || is_lms(&is_s_bits, b)) {
-                        if is_lms(&is_s_bits, a) != is_lms(&is_s_bits, b) {
-                            same = false;
-                        }
-                        break;
-                    }
-                    d += 1;
-                }
-                if !same {
-                    cur_name += 1;
-                }
-            }
-            lms_names[p] = cur_name;
-            prev_lms = p;
         }
+    }
+    sa[lms_count..n].fill(u32::MAX);
+
+    let mut cur_name = 0u32;
+    let mut prev_lms = usize::MAX;
+    for i in 0..lms_count {
+        let p = sa[i] as usize;
+        if prev_lms != usize::MAX {
+            let mut same = true;
+            let mut d = 0usize;
+            loop {
+                let a = prev_lms + d;
+                let b = p + d;
+                if sym(data, a) != sym(data, b) || get_s(&is_s_bits, a) != get_s(&is_s_bits, b) {
+                    same = false;
+                    break;
+                }
+                if d > 0 && (is_lms(&is_s_bits, a) || is_lms(&is_s_bits, b)) {
+                    if is_lms(&is_s_bits, a) != is_lms(&is_s_bits, b) {
+                        same = false;
+                    }
+                    break;
+                }
+                d += 1;
+            }
+            if !same {
+                cur_name += 1;
+            }
+        }
+        sa[lms_count + (p >> 1)] = cur_name;
+        prev_lms = p;
     }
 
-    let mut lms_pos = Vec::with_capacity(lms_count);
     let mut reduced = Vec::with_capacity(lms_count);
-    for i in 0..n {
-        if lms_names[i] != u32::MAX {
-            lms_pos.push(i as u32);
-            reduced.push(lms_names[i]);
+    for i in lms_count..n {
+        let name = sa[i];
+        if name != u32::MAX {
+            reduced.push(name);
         }
     }
-    drop(lms_names);
+    let mut lms_pos = Vec::with_capacity(lms_count);
+    for i in 1..n {
+        if is_lms(&is_s_bits, i) {
+            lms_pos.push(i as u32);
+        }
+    }
 
     let lms_sa = if (cur_name as usize) + 1 < lms_count {
         sais(&reduced, (cur_name as usize) + 1)
@@ -3870,6 +3878,21 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             } else {
                 None
             };
+            let mut smask = [0u64; 4];
+            if pos > 0 {
+                smask[(la[0] >> 6) as usize] |= 1u64 << (la[0] & 63);
+                smask[(la[1] >> 6) as usize] |= 1u64 << (la[1] & 63);
+                if pos > 1 {
+                    smask[(la2[0] >> 6) as usize] |= 1u64 << (la2[0] & 63);
+                    smask[(la2[1] >> 6) as usize] |= 1u64 << (la2[1] & 63);
+                }
+                if V32 {
+                    if let Some(lb) = lb_opt {
+                        smask[(lb[0] >> 6) as usize] |= 1u64 << (lb[0] & 63);
+                        smask[(lb[1] >> 6) as usize] |= 1u64 << (lb[1] & 63);
+                    }
+                }
+            }
             let mut el_len = 0usize;
             let mut target_sym_idx = 0usize;
             let mut target_key = 0u64;
@@ -3885,7 +3908,7 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                         ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
                     };
                     let mut src = 0u64;
-                    if bar >= 0 && pos > 0 {
+                    if bar >= 0 && (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
                         if pos > 1 && c == la2[0] {
                             sc >>= 3;
                             src = if c == la[0] { 3 } else { 2 };
@@ -3927,9 +3950,11 @@ fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
 
             if el_len > 1 {
                 let mut rank = 0usize;
-                for j in 0..el_len {
-                    if keys[j] < target_key {
-                        rank += 1;
+                if target_key != min_key {
+                    for j in 0..el_len {
+                        if keys[j] < target_key {
+                            rank += 1;
+                        }
                     }
                 }
                 let el_b = sym_len_context(el_len) as usize;
@@ -4632,8 +4657,24 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
             } else {
                 None
             };
+            let mut smask = [0u64; 4];
+            if cur_pos > 0 {
+                smask[(la[0] >> 6) as usize] |= 1u64 << (la[0] & 63);
+                smask[(la[1] >> 6) as usize] |= 1u64 << (la[1] & 63);
+                if cur_pos > 1 {
+                    smask[(la2[0] >> 6) as usize] |= 1u64 << (la2[0] & 63);
+                    smask[(la2[1] >> 6) as usize] |= 1u64 << (la2[1] & 63);
+                }
+                if V32 {
+                    if let Some(lb) = lb_opt {
+                        smask[(lb[0] >> 6) as usize] |= 1u64 << (lb[0] & 63);
+                        smask[(lb[1] >> 6) as usize] |= 1u64 << (lb[1] & 63);
+                    }
+                }
+            }
             let mut el_len = 0usize;
             let mut min_item = u64::MAX;
+            let mut min_item1 = u64::MAX;
 
             for i in (0..symbols.len()).rev() {
                 let (c, bar) = symbols[i];
@@ -4644,7 +4685,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                         ((pos_i32 - bar) as u64) + (ewma_gap[c as usize] as u64)
                     };
                     let mut src = 0u64;
-                    if bar >= 0 && cur_pos > 0 {
+                    if bar >= 0 && (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
                         if cur_pos > 1 && c == la2[0] {
                             sc >>= 3;
                             src = if c == la[0] { 3 } else { 2 };
@@ -4673,7 +4714,10 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
                     let it = (sc << 18) | ((3 - src) << 16) | ((el_len as u64) << 8) | (i as u64);
                     items[el_len] = it;
                     if it < min_item {
+                        min_item1 = min_item;
                         min_item = it;
+                    } else if it < min_item1 {
+                        min_item1 = it;
                     }
                     el_len += 1;
                 }
@@ -4820,16 +4864,7 @@ fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, const V32: boo
 
                 let chosen_item = match rank {
                     0 => min_item,
-                    1 => {
-                        let mut m0 = u64::MAX;
-                        let mut m1 = u64::MAX;
-                        for j in 0..el_len {
-                            let v = items[j];
-                            if v < m0 { m1 = m0; m0 = v; }
-                            else if v < m1 { m1 = v; }
-                        }
-                        m1
-                    }
+                    1 => min_item1,
                     2 => {
                         let mut m0 = u64::MAX;
                         let mut m1 = u64::MAX;
@@ -7690,10 +7725,40 @@ fn bcj_planar_candidate_promising(data: &[u8], is_arm64: bool, lz_level: u8) -> 
 /// поэтому сначала сравниваем оба кодека на выборке (2 × 256 КиБ из середины блока) и запускаем
 /// полный проход, только если LZ на выборке не хуже `BWT-NS` более чем на `LZ_SAMPLE_MARGIN_PCT`%.
 /// Выбор режима хранится в блоке, поэтому формат и декодер не меняются.
+/// Быстрая проверка на выборке 2×256 КиБ, выигрывает ли чистый BWT-NS v3.2 без Pre-LZP
+/// на крупных блоках (> 20 МиБ, напр. Silesia `nci` 33.5 МБ), где Pre-LZP может ухудшать BWT на 20%+.
+fn no_pre_lzp_promising(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < LZ_SAMPLE_MIN_BLOCK || is_cancelled() {
+        return true;
+    }
+    let mut sample = Vec::with_capacity(2 * LZ_SAMPLE_PART);
+    for k in [1usize, 2] {
+        let start = (n / 3) * k - LZ_SAMPLE_PART / 2;
+        sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
+    }
+    let (filtered, flags, _) = apply_bwt_prefilters(&sample);
+    if (flags & 2) == 0 || (flags & 0x38) != 0 || is_cancelled() {
+        return true;
+    }
+    let (bwt_lzp, prim_lzp) = bwt_encode(&filtered);
+    if is_cancelled() {
+        return false;
+    }
+    let lzp_len = encode_bwt_ns_v32_payload(&bwt_lzp, prim_lzp, &[], 0).len();
+    let (bwt_raw, prim_raw) = bwt_encode(&sample);
+    if is_cancelled() {
+        return false;
+    }
+    let raw_len = encode_bwt_ns_v32_payload(&bwt_raw, prim_raw, &[], 2).len();
+    raw_len.saturating_mul(100) <= lzp_len.saturating_mul(102)
+}
+
 const LZ_SAMPLE_MIN_BLOCK: usize = 2 * 1024 * 1024;
 const LZ_SAMPLE_PART: usize = 256 * 1024;
 const LZ_SAMPLE_MARGIN_AUTO_PCT: usize = 107;
-const LZ_SAMPLE_MARGIN_ULTRA_PCT: usize = 110;
+const LZ_SAMPLE_MARGIN_ULTRA_PCT: usize = 122;
+const LZ_SAMPLE_MARGIN_ULTRA_NSTEXT_PCT: usize = 108;
 
 fn lz_dp_candidate_promising(data: &[u8], lz_level: u8, margin_pct: usize, check_ns_text: bool) -> bool {
     let n = data.len();
@@ -7759,7 +7824,7 @@ fn lz_dp_candidate_promising(data: &[u8], lz_level: u8, margin_pct: usize, check
 /// Результат быстрой оценки NS-Text на выборке 2 × 256 КиБ:
 /// - `Skip`: не запускать NS-Text
 /// - `TryBoth`: запустить и NS-Text, и обычный BWT-NS, взять минимум
-/// - `PreferOnly`: NS-Text уверенно выигрывает на выборке — в `Auto` запускаем только его (быстрее и плотнее!)
+/// - `PreferOnly`: NS-Text уверенно выигрывает на выборке — запускаем только его (в 2–3× быстрее!)
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum NsTextDecision {
     Skip,
@@ -7767,16 +7832,24 @@ enum NsTextDecision {
     PreferOnly,
 }
 
-fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextDecision {
+#[derive(Copy, Clone)]
+struct NsTextPlan {
+    decision: NsTextDecision,
+    try_pre_lzp: bool,
+    try_no_pre_lzp: bool,
+}
+
+fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
+    let skip = NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true };
     if !crate::ns_text::is_text_dict_candidate(data) {
-        return NsTextDecision::Skip;
+        return skip;
     }
     let n = data.len();
     if n < LZ_SAMPLE_MIN_BLOCK {
-        return NsTextDecision::TryBoth;
+        return NsTextPlan { decision: NsTextDecision::TryBoth, try_pre_lzp: true, try_no_pre_lzp: true };
     }
     if is_cancelled() {
-        return NsTextDecision::Skip;
+        return skip;
     }
     let mut sample = Vec::with_capacity(2 * LZ_SAMPLE_PART);
     for k in [1usize, 2] {
@@ -7785,20 +7858,37 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextDecision {
     }
     let enc = match crate::ns_text::encode_ns_text(&sample) {
         Some(e) => e,
-        None => return NsTextDecision::Skip,
+        None => return skip,
     };
     if is_cancelled() {
-        return NsTextDecision::Skip;
+        return skip;
     }
-    // Сравниваем NS-Text + BWT-NS v3.2 против обычного (Pre-LZP +) BWT-NS v3.2 на выборке.
-    // На 512 КиБ словарь (~10 КиБ) весит ~2%, тогда как на 32 МиБ — всего ~0.05%, поэтому учитываем только 25% его размера.
+    // Сравниваем NS-Text (+ Pre-LZP и без Pre-LZP) против обычного BWT-NS v3.2 на выборке.
+    // На 512 КиБ сжатый словарь (~6 КиБ) весит ~1.2%, а на 32 МиБ — ~0.02%, поэтому учитываем 15% его сырого размера.
+    let dict_est = enc.dict_bytes.len() / 6;
     let (filt_t, flags_t, _) = apply_bwt_prefilters(&enc.data);
     let (bwt_t, prim_t) = bwt_encode(&filt_t);
     let cap_t = if (flags_t & 0x38) == 0 { if (flags_t & 2) != 0 { 0 } else { 2 } } else { 3 };
-    let text_len = encode_bwt_ns_v32_payload(&bwt_t, prim_t, &[], cap_t).len() + enc.dict_bytes.len() / 4;
+    let text_lzp_len = encode_bwt_ns_v32_payload(&bwt_t, prim_t, &[], cap_t).len() + dict_est;
     if is_cancelled() {
-        return NsTextDecision::Skip;
+        return skip;
     }
+    let (text_best, try_pre_lzp, try_no_pre_lzp) = if (flags_t & 2) != 0 && (flags_t & 0x38) == 0 {
+        let (bwt_t0, prim_t0) = bwt_encode(&enc.data);
+        let text_raw_len = encode_bwt_ns_v32_payload(&bwt_t0, prim_t0, &[], 2).len() + dict_est;
+        if is_ultra {
+            let best = text_lzp_len.min(text_raw_len);
+            let close = text_lzp_len.abs_diff(text_raw_len).saturating_mul(100) <= best.saturating_mul(2);
+            (best, close || text_lzp_len <= text_raw_len, close || text_raw_len < text_lzp_len)
+        } else if text_raw_len <= text_lzp_len {
+            (text_raw_len, false, true)
+        } else {
+            (text_lzp_len, true, false)
+        }
+    } else {
+        (text_lzp_len, true, false)
+    };
+
     let (filt_r, flags_r, _) = apply_bwt_prefilters(&sample);
     let (bwt_r, prim_r) = bwt_encode(&filt_r);
     let cap_r = if (flags_r & 0x38) == 0 { if (flags_r & 2) != 0 { 0 } else { 2 } } else { 3 };
@@ -7810,32 +7900,48 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextDecision {
             raw_len = r0;
         }
     }
-    if text_len.saturating_mul(100) <= raw_len.saturating_mul(98) {
-        if is_ultra { NsTextDecision::TryBoth } else { NsTextDecision::PreferOnly }
-    } else if text_len.saturating_mul(100) <= raw_len.saturating_mul(102) {
+    let decision = if is_ultra {
+        if text_best.saturating_mul(100) <= raw_len.saturating_mul(99) {
+            NsTextDecision::PreferOnly
+        } else if text_best.saturating_mul(100) <= raw_len.saturating_mul(102) {
+            NsTextDecision::TryBoth
+        } else {
+            NsTextDecision::Skip
+        }
+    } else if text_best <= raw_len {
+        NsTextDecision::PreferOnly
+    } else if text_best.saturating_mul(100) <= raw_len.saturating_mul(102) {
         NsTextDecision::TryBoth
     } else {
         NsTextDecision::Skip
-    }
+    };
+    NsTextPlan { decision, try_pre_lzp, try_no_pre_lzp }
 }
 
-fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize) -> Option<Vec<u8>> {
+fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) -> Option<Vec<u8>> {
     let enc = crate::ns_text::encode_ns_text(data)?;
     if is_cancelled() {
         return None;
     }
-    let (filtered, flags, esc) = apply_bwt_prefilters(&enc.data);
-    let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
-    let (mut inner_mode, mut inner_p) =
-        encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
-    if (flags & 2) != 0 && (flags & 0x38) == 0 && filtered.len() * 100 >= enc.data.len() * 20 {
-        let (bwt0, prim0, anc0) = bwt_encode_anchors(&enc.data);
-        let (m0, p0) = encode_bwt_ns_v3_wrapped(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays);
-        if p0.len() < inner_p.len() {
-            inner_mode = m0;
-            inner_p = p0;
+    let (mut inner_mode, mut inner_p) = if plan.try_pre_lzp {
+        let (filtered, flags, esc) = apply_bwt_prefilters(&enc.data);
+        let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
+        let (mut m, mut p) =
+            encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
+        if plan.try_no_pre_lzp && (flags & 2) != 0 && (flags & 0x38) == 0 && filtered.len() * 100 >= enc.data.len() * 20 {
+            let (bwt0, prim0, anc0) = bwt_encode_anchors(&enc.data);
+            let (m0, p0) = encode_bwt_ns_v3_wrapped(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays);
+            if p0.len() < p.len() {
+                m = m0;
+                p = p0;
+            }
         }
-    }
+        (m, p)
+    } else {
+        let (bwt0, prim0, anc0) = bwt_encode_anchors(&enc.data);
+        encode_bwt_ns_v3_wrapped(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays)
+    };
+    let _ = (&mut inner_mode, &mut inner_p);
     let inner_block = wrap_block(enc.data.len(), inner_mode, &inner_p);
     // Сжимаем сам словарь (15–20 КБ -> ~6–7 КБ, экономит ~35–40 КБ на enwik8 за <3 мс)
     let dict_block = {
@@ -8083,13 +8189,13 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 }
 
                 // NS-Text (mode = 12): обратимый словарный префильтр для натурального текста/XML перед BWT
-                let ns_text_dec = if !is_bin {
+                let ns_text_plan = if !is_bin {
                     ns_text_sample_decision(data, mode == CompressMode::Ultra)
                 } else {
-                    NsTextDecision::Skip
+                    NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true }
                 };
-                if ns_text_dec != NsTextDecision::Skip {
-                    if let Some(p_txt) = encode_ns_text_bwt_payload(data, num_rays) {
+                if ns_text_plan.decision != NsTextDecision::Skip {
+                    if let Some(p_txt) = encode_ns_text_bwt_payload(data, num_rays, ns_text_plan) {
                         if p_txt.len() < best_len {
                             best_mode = 12;
                             best_len = p_txt.len();
@@ -8099,18 +8205,22 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 }
 
                 // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3.2 (AdapProb + Anchors)
-                if ns_text_dec != NsTextDecision::PreferOnly || best_mode != 12 {
+                if ns_text_plan.decision != NsTextDecision::PreferOnly || best_mode != 12 {
                     let (filtered, flags, esc) = apply_bwt_prefilters(data);
                     let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
                     let (mut ns_mode, mut p_ns) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
 
                     // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP
-                    // (в Ultra проверяем на любом размере блока, чтобы 64-МиБ блок не проигрывал 32-МиБ Auto).
+                    // (в Ultra — всегда, в Auto для блоков > 20 МиБ — после быстрой проверки по выборке 2×256 КиБ,
+                    // чтобы файлы вроде `nci` 33.5 МБ не теряли 25% сжатия из-за неудачного Pre-LZP).
                     if (flags & 2) != 0
                         && (flags & 0x38) == 0
                         && (n <= 262_144
                             || ((mode == CompressMode::Ultra || n <= 20 * 1024 * 1024)
-                                && filtered.len() * 100 >= n * 15))
+                                && filtered.len() * 100 >= n * 15)
+                            || (n > 20 * 1024 * 1024
+                                && filtered.len() * 100 >= n * 15
+                                && no_pre_lzp_promising(data)))
                     {
                         let raw_flags = flags & 5;
                         let base_buf = if (raw_flags & 4) != 0 {
@@ -8142,7 +8252,11 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 // На числовых/табличных текстах (где BWT-NS >= 7% размера, напр. 12.json, ruleset_3.json)
                 // проверяем LZ-DualProb GetOptimum после быстрого отсева по выборке 2×256 КиБ.
                 let lz_margin = if mode == CompressMode::Ultra {
-                    LZ_SAMPLE_MARGIN_ULTRA_PCT
+                    if best_mode == 12 {
+                        LZ_SAMPLE_MARGIN_ULTRA_NSTEXT_PCT
+                    } else {
+                        LZ_SAMPLE_MARGIN_ULTRA_PCT
+                    }
                 } else {
                     LZ_SAMPLE_MARGIN_AUTO_PCT
                 };
@@ -12229,5 +12343,55 @@ mod bwt_ns_v3_tests {
                 p_bcj.len(), p_bcj.len() as f64 / exe.len() as f64 * 100.0, dt_bcj,
             );
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_enwik8_breakdown() {
+        use std::time::Instant;
+        let path = r"C:\Users\Alexander\.gemini\antigravity\brain\5881673d-0559-4400-83a0-1577d6f329c8\scratch\bench_tools\enwik8";
+        let full = std::fs::read(path).expect("enwik8 not found");
+        let blk = &full[..32 * 1024 * 1024];
+
+        let t = Instant::now();
+        let _ = precomp_encode(blk);
+        println!("precomp_encode(32M): {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let dec_nst = ns_text_sample_decision(blk, false);
+        println!("ns_text_sample_decision: {:.1}ms (prefer_only={}, try_both={}, pre_lzp={}, no_pre_lzp={})",
+            t.elapsed().as_secs_f64() * 1000.0,
+            dec_nst.decision == NsTextDecision::PreferOnly,
+            dec_nst.decision == NsTextDecision::TryBoth,
+            dec_nst.try_pre_lzp,
+            dec_nst.try_no_pre_lzp);
+
+        let t = Instant::now();
+        let enc = crate::ns_text::encode_ns_text(blk).unwrap();
+        println!("encode_ns_text(32M -> {} B): {:.1}ms", enc.data.len(), t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let (filt, flags, _) = apply_bwt_prefilters(&enc.data);
+        println!("apply_bwt_prefilters(ns_text -> {} B, flags={:#x}): {:.1}ms", filt.len(), flags, t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let (bwt, prim, anc) = bwt_encode_anchors(&filt);
+        println!("bwt_encode_anchors({} B): {:.1}ms", filt.len(), t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let p2 = encode_bwt_ns_v32_multiray_payload(&bwt, prim, &anc, 2, 2).unwrap();
+        println!("encode_bwt_ns_v32_multiray(2R, {} B -> {} B): {:.1}ms", bwt.len(), p2.len(), t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let _ = bwt_decode(&bwt, prim);
+        println!("bwt_decode(1T): {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let _ = bwt_decode_anchors(&bwt, prim, &anc);
+        println!("bwt_decode_anchors(16seg): {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let (bwt_r, _, _) = bwt_encode_anchors(blk);
+        println!("bwt_encode_anchors(raw 32M -> {} B): {:.1}ms", bwt_r.len(), t.elapsed().as_secs_f64() * 1000.0);
     }
 }

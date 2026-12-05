@@ -5844,6 +5844,7 @@ fn lz_find_matches(
     prev: &[u32],
     chain_limit: usize,
     max_dist3: usize,
+    nice_len: usize,
     out: &mut Vec<(usize, usize)>,
 ) {
     out.clear();
@@ -5852,6 +5853,7 @@ fn lz_find_matches(
     if max_len < 3 {
         return;
     }
+    let stop_len = nice_len.min(max_len);
     let mut best_len = 2usize;
 
     if max_dist3 > 0 {
@@ -5868,7 +5870,7 @@ fn lz_find_matches(
                     let l = 3 + lz_match_len(data, p + 3, pos + 3, max_len - 3);
                     out.push((l, dist));
                     best_len = l;
-                    if best_len == max_len {
+                    if best_len >= stop_len {
                         return;
                     }
                 }
@@ -5879,26 +5881,29 @@ fn lz_find_matches(
     if max_len >= 4 {
         let mut cur = head4[lz_hash4(data, pos)];
         let mut steps = 0usize;
-        let b0 = data[pos];
-        let b1 = data[pos + 1];
-        let b2 = data[pos + 2];
-        let b3 = data[pos + 3];
-        while cur != u32::MAX && steps < chain_limit {
+        let mut eff_limit = chain_limit;
+        let target4 = u32::from_ne_bytes(data[pos..pos + 4].try_into().unwrap());
+        let mut target_end = data[pos + best_len];
+        while cur != u32::MAX && steps < eff_limit {
             let p = cur as usize;
             if p >= pos || pos - p >= LZ_PREV_WIN {
                 break;
             }
             cur = prev[p & LZ_PREV_MASK];
-            let dist = pos - p;
-            if data[p] == b0 && data[p + 1] == b1 && data[p + 2] == b2 && data[p + 3] == b3 {
-                if best_len < 4 || data[p + best_len - 1] == data[pos + best_len - 1] {
-                    let l = 4 + lz_match_len(data, p + 4, pos + 4, max_len - 4);
-                    if l > best_len {
-                        out.push((l, dist));
-                        best_len = l;
-                        if best_len == max_len {
-                            return;
-                        }
+            // Сначала проверяем байт на границе best_len (нужна длина >= best_len + 1), затем 4 байта за 1 загрузку u32
+            if (best_len < 4 || data[p + best_len] == target_end)
+                && u32::from_ne_bytes(data[p..p + 4].try_into().unwrap()) == target4
+            {
+                let l = 4 + lz_match_len(data, p + 4, pos + 4, max_len - 4);
+                if l > best_len {
+                    out.push((l, pos - p));
+                    best_len = l;
+                    if best_len >= stop_len {
+                        return;
+                    }
+                    target_end = data[pos + best_len];
+                    if best_len >= 24 && eff_limit > 16 {
+                        eff_limit = (eff_limit >> 1).max(16);
                     }
                 }
             }
@@ -5907,9 +5912,10 @@ fn lz_find_matches(
     }
 
     // 4-слотовый 8-байтный хэш head8: мгновенно достаёт далёкие 8..273-байтные совпадения (CUDA SASS / x64 / JSON)
-    if !head8.is_empty() && max_len >= 8 && best_len < max_len {
+    if !head8.is_empty() && max_len >= 8 && best_len < stop_len {
         let slots = head8[lz_hash8(data, pos)];
-        let target8 = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        let target8 = u64::from_ne_bytes(data[pos..pos + 8].try_into().unwrap());
+        let mut target_end = data[pos + best_len];
         for &sp in &slots {
             if sp == u32::MAX {
                 break;
@@ -5918,16 +5924,17 @@ fn lz_find_matches(
             if p >= pos {
                 continue;
             }
-            if u64::from_le_bytes(data[p..p + 8].try_into().unwrap()) == target8 {
-                if best_len < 8 || data[p + best_len - 1] == data[pos + best_len - 1] {
-                    let l = 8 + lz_match_len(data, p + 8, pos + 8, max_len - 8);
-                    if l > best_len {
-                        out.push((l, pos - p));
-                        best_len = l;
-                        if best_len == max_len {
-                            break;
-                        }
+            if (best_len < 8 || data[p + best_len] == target_end)
+                && u64::from_ne_bytes(data[p..p + 8].try_into().unwrap()) == target8
+            {
+                let l = 8 + lz_match_len(data, p + 8, pos + 8, max_len - 8);
+                if l > best_len {
+                    out.push((l, pos - p));
+                    best_len = l;
+                    if best_len >= stop_len {
+                        break;
                     }
+                    target_end = data[pos + best_len];
                 }
             }
         }
@@ -6275,7 +6282,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             }
         }
 
-        lz_find_matches(data, pos, &head3, &head4, &head8, &prev, chain_limit, max_dist3, &mut matches);
+        lz_find_matches(data, pos, &head3, &head4, &head8, &prev, chain_limit, max_dist3, nice_len, &mut matches);
         if pos >= indexed_up_to {
             insert_idx(pos, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
             indexed_up_to = pos + 1;
@@ -6610,7 +6617,7 @@ fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> {
             let ps = p_abs & pos_mask;
 
             let h8_inner: &[[u32; 4]] = if ultra { &head8 } else { &[] };
-            lz_find_matches(data, p_abs, &head3, &head4, h8_inner, &prev, chain_limit, max_dist3, &mut matches);
+            lz_find_matches(data, p_abs, &head3, &head4, h8_inner, &prev, chain_limit, max_dist3, nice_len, &mut matches);
             if p_abs >= indexed_up_to {
                 insert_idx(p_abs, noisy_auto, &mut head3, &mut head4, &mut head8, &mut prev);
                 indexed_up_to = p_abs + 1;
@@ -7690,9 +7697,10 @@ fn encode_bwt_ns_v3_wrapped(
 /// Дешёвый отсев кандидата `BCJ-Planar` на бинарных x86-64 / ARM64 блоках в режиме `Auto`.
 /// На смешанных PE/ELF бинарниках (например `mozilla`, `nscomp.exe`) `BCJ-Planar` часто проигрывает
 /// `LZ-DualProb` на 15%+, тратя заметное время. Сначала сравниваем оба кодека на выборке 2 × 256 КиБ.
-const BCJ_SAMPLE_MARGIN_PCT: usize = 112;
+const BCJ_SAMPLE_MARGIN_AUTO_PCT: usize = 112;
+const BCJ_SAMPLE_MARGIN_ULTRA_PCT: usize = 118;
 
-fn bcj_planar_candidate_promising(data: &[u8], is_arm64: bool, lz_level: u8) -> bool {
+fn bcj_planar_candidate_promising(data: &[u8], is_arm64: bool, lz_level: u8, margin_pct: usize) -> bool {
     let n = data.len();
     if n < LZ_SAMPLE_MIN_BLOCK {
         return true;
@@ -7717,7 +7725,7 @@ fn bcj_planar_candidate_promising(data: &[u8], is_arm64: bool, lz_level: u8) -> 
     if is_cancelled() {
         return false;
     }
-    bcj_len.saturating_mul(100) <= lz_len.saturating_mul(BCJ_SAMPLE_MARGIN_PCT)
+    bcj_len.saturating_mul(100) <= lz_len.saturating_mul(margin_pct)
 }
 
 /// Дешёвый отсев кандидата `LZ-DualProb GetOptimum` на текстовых блоках.
@@ -8128,14 +8136,15 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 None
             };
 
-            // На x86-64 / ARM64 коде дополнительно запускаем BCJ-Planar (в Auto — после дешёвого отсева по выборке)
-            let p_bcj_ns = if is_x64
-                && (mode == CompressMode::Ultra || bcj_planar_candidate_promising(data, false, lz_level))
-            {
+            // На x86-64 / ARM64 коде дополнительно запускаем BCJ-Planar после дешёвого отсева по выборке
+            let bcj_margin = if mode == CompressMode::Ultra {
+                BCJ_SAMPLE_MARGIN_ULTRA_PCT
+            } else {
+                BCJ_SAMPLE_MARGIN_AUTO_PCT
+            };
+            let p_bcj_ns = if is_x64 && bcj_planar_candidate_promising(data, false, lz_level, bcj_margin) {
                 Some((5u8, encode_bcj_planar_bwt_ns_payload(data)))
-            } else if is_arm64
-                && (mode == CompressMode::Ultra || bcj_planar_candidate_promising(data, true, lz_level))
-            {
+            } else if is_arm64 && bcj_planar_candidate_promising(data, true, lz_level, bcj_margin) {
                 Some((6u8, encode_arm64_bcj_planar_payload(data)))
             } else {
                 None
@@ -12349,7 +12358,7 @@ mod bwt_ns_v3_tests {
             println!(
                 "\n=== PE x86-64 target/release/nscomp.exe ({} B) | bcj_promising={} ===\n  LZ-DP(lvl1): {} B ({:.2}%) in {:.0}ms\n  BCJ-Planar:  {} B ({:.2}%) in {:.0}ms",
                 exe.len(),
-                bcj_planar_candidate_promising(&exe, false, 1),
+                bcj_planar_candidate_promising(&exe, false, 1, BCJ_SAMPLE_MARGIN_AUTO_PCT),
                 p_lz.len(), p_lz.len() as f64 / exe.len() as f64 * 100.0, dt_lz,
                 p_bcj.len(), p_bcj.len() as f64 / exe.len() as f64 * 100.0, dt_bcj,
             );

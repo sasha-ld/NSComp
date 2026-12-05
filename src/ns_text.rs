@@ -286,7 +286,10 @@ pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
     let mut tier2: Vec<Vec<u8>> = tier2_cands.into_iter().map(|(_, w)| w).collect();
 
     tier1.sort_unstable();
-    tier2.sort_unstable();
+    // Сортировка Tier-2 по суффиксу (с конца слова): слова с одинаковыми окончаниями
+    // (-ing, -ed, -tion, -ly, -ment, -ов, -ая, -ие) получают общий lead-байт и выстраиваются
+    // в BWT по синтаксическому контексту (существенно улучшает предсказание предыдущего слова!).
+    tier2.sort_unstable_by(|a, b| a.iter().rev().cmp(b.iter().rev()));
 
     let total_words = tier1.len() + tier2.len();
     if total_words == 0 {

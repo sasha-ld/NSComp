@@ -5,10 +5,10 @@
 A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** post-BWT scheme with barrier pruning (**A. Ksenofontov, 2026**), the **`LZ-DualProb`** binary engine, **`Precomp → BCJ(x64) → LRM`** (with XOR-bridged near-duplicate matching), and reversible container **`Precomp`**.
 
 ## Key Features
-- **Hybrid `NS12` Compression Engine (`v0.33.0`, 100% backward-compatible with `v0.18–v0.32` and `NS11`):**
-  - **`BWT-NS v4 + AdapProb` (`mode = 13` 1-Way, `mode = 14` Multi-Ray, `v0.33.0`):** Order-3 + expanded Order-2 + `(prev, top)` `LogMix6 + 64-ctx SSE` on `rank0`, contextual `rank1_top` / `rank_oct_prev` / `rank_bits_cls`, `prev_run_b` + per-char run-length contexts, Order-2 `is_num`, stack SOA `SymTable` with `O(1)` unseen skip, and branchless 2-shift `AdapProb`/`SseRow`/`RangeCoder` — cuts another **−35 KB** on Silesia and **−16 KB** on `enwik8` at equal-or-faster speed than `v3.2`!
+- **Hybrid `NS12` Compression Engine (`v0.34.0`, 100% backward-compatible with `v0.18–v0.33` and `NS11`):**
+  - **`NS-Text v2` Dynamic Word Prefilter (`mode = 12`, `MODE_ASCII_V2`, `v0.34.0`):** expands large natural-text dictionaries to `64 Tier-1 + 7 560 Tier-2 + up to 31 752 Tier-3` tokens (strictly isolated from ASCII `0x00..=0x7F`, gated by `extra_gain > 4 * t1_loss` + `num_cap = 5`) — cuts **−120 KB** on `enwik8` (beating **`bsc -b64 -e2`** by **−115 KB** and **`zpaq -m3`** by **−119 KB**), and speeds up Silesia by **−8.5% (`normal`) / −15.5% (`ultra`)**!
+  - **`BWT-NS v4 + AdapProb` (`mode = 13` 1-Way, `mode = 14` Multi-Ray, `v0.33.0`):** Order-3 + expanded Order-2 + `(prev, top)` `LogMix6 + 64-ctx SSE` on `rank0`, contextual `rank1_top` / `rank_oct_prev` / `rank_bits_cls`, `prev_run_b` + per-char run-length contexts, Order-2 `is_num`, stack SOA `SymTable` with `O(1)` unseen skip, and branchless 2-shift `AdapProb`/`SseRow`/`RangeCoder` — cuts another **−35 KB** on Silesia at equal-or-faster speed than `v3.2`!
   - **`BT4` Binary-Tree Matchfinder + Self-Verified `LZ-DualProb` (`v0.32.0`):** O(log N) binary-tree matchfinder (like LZMA2) with post-encode roundtrip verification — **1.6× faster** on tabular JSON (`ruleset_3.json`), **−37% faster** on `mozilla`!
-  - **`NS-Text` Dynamic Word Prefilter (`mode = 12`, `v0.31–v0.32`):** bijective ASCII + UTF-8 Cyrillic + European UTF-8/Windows-1250 word dictionary transform (with sample-gated suffix/alpha Tier-2 ordering and compressed front-coded dictionary) before BWT — pushes `NSComp` past **`zpaq -m4`** and **`bsc -e2`** on Silesia and Russian UTF-8 JSON/XML!
   - **16-segment Parallel Inverse BWT & Parallel `SA-IS` (`v0.31–v0.32`):** **8.7×** faster inverse BWT on 32 MiB blocks via `bwt_decode_anchors`, `Delta16-ZigZag-Planar` (`shuf_code = 7`) for 16-bit medical/scientific imagery (`mr`/`x-ray`), and parallel 2-byte-bucketed `SA-IS`!
   - **Quantized LLM Weights (`GGUF`) → `NS-GGUF` (`mode = 9`, `v0.30.0`):**
     - Self-detecting multi-threaded block codec for **`Q4_K`** (144 B superblocks, deterministic `q_zero` nibble context) and **`Q6_K`** (210 B superblocks, signed `FP16` scale + ZigZag `i8` + reconstructed 6-bit weights) — works across **all chunks** of multi-GB `.gguf` models without requiring a `"GGUF"` header (`16.5–18.3 MiB/s/core`, **2×+ more bytes saved than `7-Zip`** on quantized `Q4_K_M` models!)
@@ -35,7 +35,7 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
   - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
   - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
 - **Speed/Ratio Presets (`v0.27–v0.29`, CLI `-m fast|normal|ultra` & Desktop GUI dropdown):** `Fast` (`4 MB` greedy `LZ-DualProb`, no precomp), `Normal` (`32 MB` balanced `Auto` + `BWT-NS v3.1` + `GetOptimum + head8`), `Ultra` (`64 MB` full `GetOptimum + head8 + Rep0 bridges` for maximum ratio).
-- **Minimalist Granite Desktop GUI (Tauri v2, Virtual Scroll for 100k+ files, Lucide icons, dark/light theme)** + **native Windows 11 top-level Explorer Context Menu (`IExplorerCommand` COM DLL + Sparse MSIX, supporting `.nsc/.zip/.7z/.tar/.tar.gz/.tgz`)** + **selective 1-file/folder extraction with `< 1 ms` chunk seek** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.33.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
+- **Minimalist Granite Desktop GUI (Tauri v2, Virtual Scroll for 100k+ files, Lucide icons, dark/light theme)** + **native Windows 11 top-level Explorer Context Menu (`IExplorerCommand` COM DLL + Sparse MSIX, supporting `.nsc/.zip/.7z/.tar/.tar.gz/.tgz`)** + **selective 1-file/folder extraction with `< 1 ms` chunk seek** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.34.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
 ## Prior Art & How `BWT-NS` Differs
 `BWT-NS` (*Numbers–Symbols Dual-Queue Transform*) belongs to the family of forward-looking post-BWT transforms:
@@ -44,14 +44,14 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
 
 **How `BWT-NS` differs:** a close repeat claims an exact free slot in the short `numbers` window, while a distant repeat derives a free exact lower bound (**`barrier`**) from the upper edge of `numbers` and stores it alongside the symbol in the `symbols` waiting queue. At every intermediate step, symbols with `barrier >= pos` are pruned at zero bit cost (yielding 0-bit resolutions when `eligible.len() == 1`), and open candidates are ranked by `(pos - barrier) + ewma_gap[ch]` + Order-2/Order-1 Markov `last_after2[prev2, prev]` / `last_after[prev]`.
 
-## Benchmarks (`v0.33.0` vs `zpaq`, `bsc`, `7-Zip`, `WinRAR`, and `ZIP`)
+## Benchmarks (`v0.34.0` vs `zpaq`, `bsc`, `7-Zip`, `WinRAR`, and `ZIP`)
 
 ### Standard Corpora (`Silesia 212 MB` & `enwik8 100 MB`)
 
-| Corpus | `7-Zip -mx=9` | `bsc -b32 -e2` | `zpaq -m4` | **`NSComp v0.33 normal` (32 MB)** | **`NSComp v0.33 ultra` (64 MB)** |
+| Corpus | `7-Zip -mx=9` | `bsc -b32 -e2` | `zpaq -m4` | **`NSComp v0.34 normal` (32 MB)** | **`NSComp v0.34 ultra` (64 MB)** |
 |---|---:|---:|---:|---:|---:|
-| **Silesia** (212 MB, 12 files) | — | 46 536 916 B | 42 627 841 B | **42 136 359 B** (**−1.15%** vs `zpaq -m4`, **−9.46%** vs `bsc -e2`) | **41 636 558 B** (**−2.33%** vs `zpaq -m4`, **−10.53%** vs `bsc -e2`) |
-| **`enwik8`** (100 MB XML) | 24 799 463 B | 21 983 674 B (`-b32`) / 21 480 530 B (`-b64`) | 20 740 609 B | **21 981 509 B** (1.759 bpb, beats `bsc -b32 -e2`, 26.5s / 7.9s) | **21 484 066 B** (1.719 bpb, 90.1s / 17.1s) |
+| **Silesia** (212 MB, 12 files) | — | 46 536 916 B | 42 627 841 B | **42 116 976 B** (**−1.20%** vs `zpaq -m4`, **−9.50%** vs `bsc -e2`) | **41 612 988 B** (**−2.38%** vs `zpaq -m4`, **−10.58%** vs `bsc -e2`) |
+| **`enwik8`** (100 MB XML) | 24 799 463 B | 21 983 674 B (`-b32`) / 21 480 530 B (`-b64`) | 20 740 609 B | **21 861 564 B** (1.749 bpb, beats `bsc -b32 -e2` & `zpaq -m3`, 24.5s / 7.7s) | **21 365 924 B** (1.709 bpb, **−115 KB vs `bsc -b64 -e2`**, 83.6s / 17.0s) |
 
 ### 26-File Mixed Real-World Corpus (`23.51 GiB`, default `Normal` preset)
 Sizes reported in KiB (matching Windows Explorer) across 26 anonymized real-world files (`PDF`, `DOCX`, `XLSX`, `JSON`, `EXE`, `DLL`, `JPG`, `ISO`, `PST`):

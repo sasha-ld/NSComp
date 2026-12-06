@@ -484,7 +484,10 @@ fn no_pre_lzp_promising(data: &[u8]) -> bool {
 const CM_SAMPLE_LEN: usize = 256 * 1024;
 
 /// Быстрая проверка на выборке 256 КиБ, перспективен ли `NS-CM` (`mode = 15`) для данного блока в `Ultra`.
-fn cm_candidate_promising(data: &[u8], best_len: usize) -> bool {
+fn cm_candidate_promising(data: &[u8], best_len: usize, best_mode: u8) -> bool {
+    if best_mode == 16 {
+        return false;
+    }
     let n = data.len();
     if n <= 512 * 1024 {
         return !is_cancelled();
@@ -511,9 +514,16 @@ fn cm_candidate_promising(data: &[u8], best_len: usize) -> bool {
         3usize
     };
     let bwt_len = encode_bwt_ns_v32_payload(&bwt, primary, &[], num_cap).len();
-    let expected_best = ((best_len as u128) * (sample.len() as u128) / (n as u128)) as usize;
-    let ref_len = bwt_len.min(expected_best.saturating_mul(110) / 100);
-    cm_len.saturating_mul(100) <= ref_len.saturating_mul(104)
+    // Для BWT-победителей (12/13/14) сравниваем честно 256 КиБ CM против 256 КиБ BWT-NS,
+    // чтобы холодный 256 КиБ CM не отсеивался из-за разогретого 40 МБ NS-Text на прозе (dickens/webster).
+    // Для не-BWT победителей (LZ-DualProb / BCJ-Planar) дополнительно сверяемся с expected_best.
+    if matches!(best_mode, 4 | 5 | 6) {
+        let expected_best = ((best_len as u128) * (sample.len() as u128) / (n as u128)) as usize;
+        let ref_len = bwt_len.min(expected_best.saturating_mul(110) / 100);
+        cm_len.saturating_mul(100) <= ref_len.saturating_mul(104)
+    } else {
+        cm_len.saturating_mul(100) <= bwt_len.saturating_mul(106)
+    }
 }
 
 const LZ_SAMPLE_MIN_BLOCK: usize = 2 * 1024 * 1024;
@@ -780,35 +790,55 @@ fn decompress_block_ns_text(data: &[u8], pos: &mut usize, orig_n: usize) -> Resu
     crate::ns_text::decode_ns_text(&dict, &transformed, orig_n)
 }
 
-/// Выбор лучшего 2D-предиктора (`MED` / `AVG` / `W`) и ширины `width` для 16-битного изображения на выборке 128 КиБ.
-fn choose_img16_2d_plan(data: &[u8]) -> Option<Img16Candidate> {
+/// Выбор лучшего 2D-предиктора (`MED` / `AVG` / `W`) и ширины `width` для 16-битного изображения
+/// по 3 равномерным срезам кадра (`1/4`, `1/2`, `3/4`). Если второй кандидат близок (< 4%) на блоке <= 16 МБ,
+/// возвращает пару `(best, Some(runner_up))` для точного сравнения на полном блоке.
+fn choose_img16_2d_plan(data: &[u8]) -> Option<(Img16Candidate, Option<Img16Candidate>)> {
     let cands = detect_img16_2d_candidates(data);
     if cands.is_empty() || is_cancelled() {
         return None;
     }
     let n = data.len();
-    let sl = n.min(131_072) & !1;
-    let off = ((n - sl) / 2) & !1;
-    let sample = &data[off..off + sl];
-
-    let mut best_cand: Option<Img16Candidate> = None;
-    let mut best_sz = usize::MAX;
-    for cand in cands {
-        if is_cancelled() {
-            return None;
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(3);
+    if n >= 262_144 {
+        let sl = 65_536usize;
+        for frac in [1usize, 2, 3] {
+            let off = ((n * frac / 4).saturating_sub(sl / 2).min(n - sl)) & !1;
+            slices.push(&data[off..off + sl]);
         }
-        let enc = img16_2d_planar_encode(sample, cand.is_be, cand.predictor, cand.width);
-        let (bwt, primary) = bwt_encode(&enc);
-        if is_cancelled() {
-            return None;
-        }
-        let sz = encode_bwt_ns_v32_payload(&bwt, primary, &[], 2).len();
-        if sz < best_sz {
-            best_sz = sz;
-            best_cand = Some(cand);
-        }
+    } else {
+        let sl = n.min(131_072) & !1;
+        let off = ((n - sl) / 2) & !1;
+        slices.push(&data[off..off + sl]);
     }
-    best_cand
+
+    let mut scored: Vec<(usize, Img16Candidate)> = Vec::with_capacity(cands.len());
+    for cand in cands {
+        let mut total_sz = 0usize;
+        for &sample in &slices {
+            if is_cancelled() {
+                return None;
+            }
+            let enc = img16_2d_planar_encode(sample, cand.is_be, cand.predictor, cand.width);
+            let (bwt, primary) = bwt_encode(&enc);
+            if is_cancelled() {
+                return None;
+            }
+            total_sz += encode_bwt_ns_v32_payload(&bwt, primary, &[], 2).len();
+        }
+        scored.push((total_sz, cand));
+    }
+    scored.sort_by_key(|&(sz, _)| sz);
+    let (best_sz, best_cand) = scored[0];
+    let runner_up = if scored.len() >= 2
+        && n <= 16 * 1024 * 1024
+        && scored[1].0.saturating_mul(100) <= best_sz.saturating_mul(104)
+    {
+        Some(scored[1].1)
+    } else {
+        None
+    };
+    Some((best_cand, runner_up))
 }
 
 /// Кодирует блок 16-битного изображения (`mode = 16`, `NS-Img2D`):
@@ -1099,14 +1129,16 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
 
                 // NS-Img2D (mode = 16): 2D-префильтр для 16-битных изображений (LE/BE + MED/AVG/W + ZigZag + Planar)
                 let mut skip_regular_bwt = false;
-                if let Some(img_plan) = img16_plan {
-                    if let Some(p_img) = encode_img16_2d_payload(data, img_plan, num_rays) {
-                        if p_img.len() < best_len {
-                            best_mode = 16;
-                            best_len = p_img.len();
-                            best_owned = Some(p_img);
-                            if img_plan.predictor != IMG16_PRED_W {
-                                skip_regular_bwt = true;
+                if let Some((img_primary, img_alt)) = img16_plan {
+                    for img_cand in [Some(img_primary), img_alt].into_iter().flatten() {
+                        if let Some(p_img) = encode_img16_2d_payload(data, img_cand, num_rays) {
+                            if p_img.len() < best_len {
+                                best_mode = 16;
+                                best_len = p_img.len();
+                                best_owned = Some(p_img);
+                                if img_cand.predictor != IMG16_PRED_W {
+                                    skip_regular_bwt = true;
+                                }
                             }
                         }
                     }
@@ -1187,7 +1219,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 && n >= 4096
                 && best_len * 100 >= n * 5
                 && best_len * 100 <= n * 92
-                && cm_candidate_promising(data, best_len)
+                && cm_candidate_promising(data, best_len, best_mode)
             {
                 if let Some(p_cm) = crate::cm::encode_cm_payload(data) {
                     if p_cm.len() < best_len {
@@ -3054,7 +3086,7 @@ mod bwt_ns_v3_tests {
                 mr_sim.extend_from_slice(&val.to_be_bytes());
             }
         }
-        let plan = choose_img16_2d_plan(&mr_sim).expect("should detect 16-bit 2D BE image");
+        let (plan, _) = choose_img16_2d_plan(&mr_sim).expect("should detect 16-bit 2D BE image");
         assert!(plan.is_be, "expected BE detection");
         assert_eq!(plan.width as usize, w_mr, "expected width=512, got {}", plan.width);
         assert_ne!(plan.predictor, IMG16_PRED_W, "expected 2D predictor (MED/AVG)");

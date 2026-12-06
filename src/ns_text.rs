@@ -286,10 +286,10 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
 
     cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    // Переключаемся в MODE_ASCII_V2 (64 Tier-1 + 7560 Tier-2 + до 31752 Tier-3) на крупных блоках
-    // натурального текста (suffix_sort == true), только если экономия Tier-2/Tier-3 уверенно
-    // перекрывает потерю 32 слотов Tier-1 (структурированные JSON/XML/код остаются в v1 без регрессий).
-    let use_v2 = if mode_is_ascii && suffix_sort && n >= ASCII_V2_MIN_BLOCK && cands.len() > ASCII_T1_MAX + ASCII_T2_MAX + 512 {
+    // Переключаемся в MODE_ASCII_V2 (64 Tier-1 + 7560 Tier-2 + до 31752 Tier-3) на крупных блоках,
+    // когда чистая экономия от расширенных Tier-2/Tier-3 не менее чем в 4× перекрывает потерю 32 слотов Tier-1
+    // (натуральный текст/словари вроде enwik8/webster/dickens: ratio ~12–15; JSON/код вроде samba: ratio ~2.5–3).
+    let use_v2 = if mode_is_ascii && n >= ASCII_V2_MIN_BLOCK && cands.len() > ASCII_T1_MAX + ASCII_T2_MAX + 512 {
         let t1_loss: usize = cands[ASCII_V2_T1_MAX..ASCII_T1_MAX]
             .iter()
             .map(|c| (c.2 as usize).saturating_add(c.3 as usize))
@@ -315,7 +315,7 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
                 }
             }
         }
-        extra_gain > t1_loss.saturating_mul(2)
+        extra_gain > t1_loss.saturating_mul(4)
     } else {
         false
     };

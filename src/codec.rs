@@ -379,10 +379,26 @@ fn encode_bwt_ns_v3_wrapped(
     anchors: &[u32],
     num_rays: usize,
 ) -> (u8, Vec<u8>) {
+    encode_bwt_ns_v3_wrapped_cap(flags, esc, filtered_len, bwt, primary, anchors, num_rays, false)
+}
+
+#[inline]
+fn encode_bwt_ns_v3_wrapped_cap(
+    flags: u8,
+    esc: u8,
+    filtered_len: usize,
+    bwt: &[u8],
+    primary: u32,
+    anchors: &[u32],
+    num_rays: usize,
+    prefer_cap5: bool,
+) -> (u8, Vec<u8>) {
     // BWT-NS v4 + AdapProb: mode = 13 (1-Way) или mode = 14 (Multi-Ray 2T/4T)
     let (full_flags, num_cap) = if (flags & 0x38) == 0 {
         if (flags & 2) != 0 {
             ((flags & 0x07) | (6 << 3) | 0xC0, 0usize)
+        } else if prefer_cap5 {
+            ((flags & 0x07) | 0x40, 5usize)
         } else {
             ((flags & 0x07) | (6 << 3) | 0x40, 2usize)
         }
@@ -661,14 +677,15 @@ fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) ->
     if is_cancelled() {
         return None;
     }
+    let is_v2_dict = enc.dict_bytes.first().copied() == Some(2);
     let (mut inner_mode, mut inner_p) = if plan.try_pre_lzp {
         let (filtered, flags, esc) = apply_bwt_prefilters(&enc.data);
         let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
         let (mut m, mut p) =
-            encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
+            encode_bwt_ns_v3_wrapped_cap(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays, is_v2_dict);
         if plan.try_no_pre_lzp && (flags & 2) != 0 && (flags & 0x38) == 0 && filtered.len() * 100 >= enc.data.len() * 20 {
             let (bwt0, prim0, anc0) = bwt_encode_anchors(&enc.data);
-            let (m0, p0) = encode_bwt_ns_v3_wrapped(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays);
+            let (m0, p0) = encode_bwt_ns_v3_wrapped_cap(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays, is_v2_dict);
             if p0.len() < p.len() {
                 m = m0;
                 p = p0;
@@ -677,7 +694,7 @@ fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) ->
         (m, p)
     } else {
         let (bwt0, prim0, anc0) = bwt_encode_anchors(&enc.data);
-        encode_bwt_ns_v3_wrapped(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays)
+        encode_bwt_ns_v3_wrapped_cap(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays, is_v2_dict)
     };
     let _ = (&mut inner_mode, &mut inner_p);
     let inner_block = wrap_block(enc.data.len(), inner_mode, &inner_p);

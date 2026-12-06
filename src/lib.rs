@@ -1,5 +1,6 @@
 pub mod archive;
 pub(crate) mod bwt;
+pub(crate) mod bwt_ns;
 pub mod codec;
 pub(crate) mod entropy;
 pub(crate) mod lrm;

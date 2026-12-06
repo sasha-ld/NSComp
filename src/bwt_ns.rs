@@ -1196,12 +1196,12 @@ impl LogLut {
     }
 
     #[inline(always)]
-    fn stretch(&self, p: u16) -> i32 {
+    pub(crate) fn stretch(&self, p: u16) -> i32 {
         self.stretch[(p as usize) & 4095] as i32
     }
 
     #[inline(always)]
-    fn squash(&self, x: i32) -> u16 {
+    pub(crate) fn squash(&self, x: i32) -> u16 {
         self.squash[(x + 2048).clamp(0, 4095) as usize]
     }
 }

@@ -481,6 +481,41 @@ fn no_pre_lzp_promising(data: &[u8]) -> bool {
     raw_len.saturating_mul(100) <= lzp_len.saturating_mul(102)
 }
 
+const CM_SAMPLE_LEN: usize = 256 * 1024;
+
+/// Быстрая проверка на выборке 256 КиБ, перспективен ли `NS-CM` (`mode = 15`) для данного блока в `Ultra`.
+fn cm_candidate_promising(data: &[u8], best_len: usize) -> bool {
+    let n = data.len();
+    if n <= 512 * 1024 {
+        return !is_cancelled();
+    }
+    if is_cancelled() {
+        return false;
+    }
+    let start = (n - CM_SAMPLE_LEN) / 2;
+    let sample = &data[start..start + CM_SAMPLE_LEN];
+    let Some(cm_len) = crate::cm::cm_sample_size(sample) else {
+        return false;
+    };
+    if is_cancelled() {
+        return false;
+    }
+    let (filtered, flags, _) = apply_bwt_prefilters(sample);
+    let (bwt, primary) = bwt_encode(&filtered);
+    if is_cancelled() {
+        return false;
+    }
+    let num_cap = if (flags & 0x38) == 0 {
+        if (flags & 2) != 0 { 0usize } else { 2usize }
+    } else {
+        3usize
+    };
+    let bwt_len = encode_bwt_ns_v32_payload(&bwt, primary, &[], num_cap).len();
+    let expected_best = ((best_len as u128) * (sample.len() as u128) / (n as u128)) as usize;
+    let ref_len = bwt_len.min(expected_best.saturating_mul(110) / 100);
+    cm_len.saturating_mul(100) <= ref_len.saturating_mul(104)
+}
+
 const LZ_SAMPLE_MIN_BLOCK: usize = 2 * 1024 * 1024;
 const LZ_SAMPLE_PART: usize = 256 * 1024;
 const LZ_SAMPLE_MARGIN_AUTO_PCT: usize = 107;
@@ -1029,7 +1064,23 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                     let p_lz = encode_lz_dp_payload_level(data, lz_level);
                     if p_lz.len() < best_len {
                         best_mode = 4;
+                        best_len = p_lz.len();
                         best_owned = Some(p_lz);
+                    }
+                }
+            }
+
+            // NS-CM (mode = 15): битовый Context-Mixing кодек (только в Ultra, после быстрой пробы 256 КиБ).
+            if mode == CompressMode::Ultra
+                && n >= 4096
+                && best_len * 100 >= n * 5
+                && best_len * 100 <= n * 92
+                && cm_candidate_promising(data, best_len)
+            {
+                if let Some(p_cm) = crate::cm::encode_cm_payload(data) {
+                    if p_cm.len() < best_len {
+                        best_mode = 15;
+                        best_owned = Some(p_cm);
                     }
                 }
             }
@@ -1109,6 +1160,7 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
         12 => decompress_block_ns_text(payload, &mut inner_pos, n)?,
         13 => decompress_block_bwt_ns_v4(payload, &mut inner_pos, n)?,
         14 => decompress_block_bwt_ns_v4_multiray(payload, &mut inner_pos, n)?,
+        15 => crate::cm::decode_cm_payload(payload, &mut inner_pos, n)?,
         1 => decompress_block_bwt_ns_v1(payload, &mut inner_pos, n)?,
         _ => return Err(format!("Неизвестный режим блока: {}", mode)),
     };
@@ -1592,7 +1644,7 @@ where
             }
             match block[8] {
                 0 => stats.raw += 1,
-                1 | 3 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 => stats.bwt_ns += 1,
+                1 | 3 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 => stats.bwt_ns += 1,
                 2 => stats.lzp += 1,
                 4 => stats.lz += 1,
                 9 => stats.precomp += 1,

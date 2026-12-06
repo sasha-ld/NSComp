@@ -565,6 +565,7 @@ struct NsTextPlan {
     try_pre_lzp: bool,
     try_no_pre_lzp: bool,
     suffix_sort: bool,
+    prefer_cap5: bool,
 }
 
 fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
@@ -573,6 +574,7 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
         try_pre_lzp: true,
         try_no_pre_lzp: true,
         suffix_sort: false,
+        prefer_cap5: false,
     };
     if !crate::ns_text::is_text_dict_candidate(data) {
         return skip;
@@ -584,6 +586,7 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
             try_pre_lzp: true,
             try_no_pre_lzp: true,
             suffix_sort: false,
+            prefer_cap5: false,
         };
     }
     if is_cancelled() {
@@ -604,7 +607,7 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
     // Выбираем порядок Tier-2 (префиксный vs суффиксный) на выборке 512 КиБ:
     // суффиксный выигрывает на прозе (enwik8/dickens/webster), префиксный — на XML/БД/коде (osdb/xml/samba).
     // Для сравнения двух порядков смотрим на чистый BWT-NS поток без dict_est (словарь фиксирован и не масштабируется с размером блока).
-    let eval_enc = |enc: &crate::ns_text::NsTextEncoded| -> (usize, usize, bool, bool) {
+    let eval_enc = |enc: &crate::ns_text::NsTextEncoded| -> (usize, usize, bool, bool, bool) {
         let dict_est = enc.dict_bytes.len() / 6;
         let (filt_t, flags_t, _) = apply_bwt_prefilters(&enc.data);
         let (bwt_t, prim_t) = bwt_encode(&filt_t);
@@ -613,34 +616,36 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
         if (flags_t & 2) != 0 && (flags_t & 0x38) == 0 {
             let (bwt_t0, prim_t0) = bwt_encode(&enc.data);
             let bwt_raw = encode_bwt_ns_v32_payload(&bwt_t0, prim_t0, &[], 2).len();
+            let cap5_ok = encode_bwt_ns_v32_payload(&bwt_t0, prim_t0, &[], 5).len() < bwt_raw;
             if is_ultra {
                 let best_bwt = bwt_lzp.min(bwt_raw);
                 let close = bwt_lzp.abs_diff(bwt_raw).saturating_mul(100) <= best_bwt.saturating_mul(2);
-                (best_bwt + dict_est, best_bwt, close || bwt_lzp <= bwt_raw, close || bwt_raw < bwt_lzp)
+                (best_bwt + dict_est, best_bwt, close || bwt_lzp <= bwt_raw, close || bwt_raw < bwt_lzp, cap5_ok)
             } else if bwt_raw <= bwt_lzp {
-                (bwt_raw + dict_est, bwt_raw, false, true)
+                (bwt_raw + dict_est, bwt_raw, false, true, cap5_ok)
             } else {
-                (bwt_lzp + dict_est, bwt_lzp, true, false)
+                (bwt_lzp + dict_est, bwt_lzp, true, false, cap5_ok)
             }
         } else {
-            (bwt_lzp + dict_est, bwt_lzp, true, false)
+            let cap5_ok = cap_t == 2 && encode_bwt_ns_v32_payload(&bwt_t, prim_t, &[], 5).len() < bwt_lzp;
+            (bwt_lzp + dict_est, bwt_lzp, true, false, cap5_ok)
         }
     };
 
-    let (alpha_total, alpha_bwt, alpha_lzp, alpha_nolzp) = eval_enc(&enc_alpha);
+    let (alpha_total, alpha_bwt, alpha_lzp, alpha_nolzp, alpha_cap5) = eval_enc(&enc_alpha);
     if is_cancelled() {
         return skip;
     }
-    let (text_best, try_pre_lzp, try_no_pre_lzp, suffix_sort) =
+    let (text_best, try_pre_lzp, try_no_pre_lzp, suffix_sort, prefer_cap5) =
         if let Some(enc_suf) = crate::ns_text::encode_ns_text_with_order(&sample, true) {
-            let (suf_total, suf_bwt, suf_lzp, suf_nolzp) = eval_enc(&enc_suf);
+            let (suf_total, suf_bwt, suf_lzp, suf_nolzp, suf_cap5) = eval_enc(&enc_suf);
             if suf_bwt < alpha_bwt {
-                (suf_total, suf_lzp, suf_nolzp, true)
+                (suf_total, suf_lzp, suf_nolzp, true, suf_cap5)
             } else {
-                (alpha_total, alpha_lzp, alpha_nolzp, false)
+                (alpha_total, alpha_lzp, alpha_nolzp, false, alpha_cap5)
             }
         } else {
-            (alpha_total, alpha_lzp, alpha_nolzp, false)
+            (alpha_total, alpha_lzp, alpha_nolzp, false, alpha_cap5)
         };
 
     let (filt_r, flags_r, _) = apply_bwt_prefilters(&sample);
@@ -669,7 +674,7 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
     } else {
         NsTextDecision::Skip
     };
-    NsTextPlan { decision, try_pre_lzp, try_no_pre_lzp, suffix_sort }
+    NsTextPlan { decision, try_pre_lzp, try_no_pre_lzp, suffix_sort, prefer_cap5 }
 }
 
 fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) -> Option<Vec<u8>> {
@@ -677,15 +682,15 @@ fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) ->
     if is_cancelled() {
         return None;
     }
-    let is_v2_dict = enc.dict_bytes.first().copied() == Some(2);
+    let use_cap5 = enc.dict_bytes.first().copied() == Some(2) && plan.prefer_cap5;
     let (mut inner_mode, mut inner_p) = if plan.try_pre_lzp {
         let (filtered, flags, esc) = apply_bwt_prefilters(&enc.data);
         let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
         let (mut m, mut p) =
-            encode_bwt_ns_v3_wrapped_cap(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays, is_v2_dict);
+            encode_bwt_ns_v3_wrapped_cap(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays, use_cap5);
         if plan.try_no_pre_lzp && (flags & 2) != 0 && (flags & 0x38) == 0 && filtered.len() * 100 >= enc.data.len() * 20 {
             let (bwt0, prim0, anc0) = bwt_encode_anchors(&enc.data);
-            let (m0, p0) = encode_bwt_ns_v3_wrapped_cap(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays, is_v2_dict);
+            let (m0, p0) = encode_bwt_ns_v3_wrapped_cap(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays, use_cap5);
             if p0.len() < p.len() {
                 m = m0;
                 p = p0;
@@ -694,7 +699,7 @@ fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) ->
         (m, p)
     } else {
         let (bwt0, prim0, anc0) = bwt_encode_anchors(&enc.data);
-        encode_bwt_ns_v3_wrapped_cap(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays, is_v2_dict)
+        encode_bwt_ns_v3_wrapped_cap(0, 0, enc.data.len(), &bwt0, prim0, &anc0, num_rays, use_cap5)
     };
     let _ = (&mut inner_mode, &mut inner_p);
     let inner_block = wrap_block(enc.data.len(), inner_mode, &inner_p);
@@ -948,7 +953,7 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 let ns_text_plan = if !is_bin {
                     ns_text_sample_decision(data, mode == CompressMode::Ultra)
                 } else {
-                    NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true, suffix_sort: false }
+                    NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true, suffix_sort: false, prefer_cap5: false }
                 };
                 if ns_text_plan.decision != NsTextDecision::Skip {
                     if let Some(p_txt) = encode_ns_text_bwt_payload(data, num_rays, ns_text_plan) {

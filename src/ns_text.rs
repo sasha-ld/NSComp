@@ -15,11 +15,12 @@ use crate::entropy::{read_varint, write_varint};
 
 const MODE_ASCII: u8 = 0;
 const MODE_CYRILLIC: u8 = 1;
+const MODE_ASCII_V2: u8 = 2;
 
 const ESC_BYTE: u8 = 0xFF;
 const CAP_BYTE: u8 = 0xFE;
 
-// ASCII-режим: 96 Tier-1 (0x80..=0xDF) + 30*126 = 3780 Tier-2 (0xE0..=0xFD × 0x80..=0xFD)
+// ASCII-режим v1: 96 Tier-1 (0x80..=0xDF) + 30*126 = 3780 Tier-2 (0xE0..=0xFD × 0x80..=0xFD)
 const ASCII_T1_BASE: u8 = 0x80;
 const ASCII_T1_MAX: usize = 96;
 const ASCII_T2_LEAD_BASE: u8 = 0xE0;
@@ -27,6 +28,18 @@ const ASCII_T2_LEADS: usize = 30;
 const TAIL_BASE: u8 = 0x80;
 const TAIL_COUNT: usize = 126; // 0x80..=0xFD
 const ASCII_T2_MAX: usize = ASCII_T2_LEADS * TAIL_COUNT; // 3780
+
+// ASCII-режим v2 (для крупных блоков >= 4 МБ с богатым словарём):
+// 64 Tier-1 (0x80..=0xBF) + 60*126 = 7560 Tier-2 (0xC0..=0xFB × 0x80..=0xFD)
+// + 2*126*126 = 31752 Tier-3 (0xFC..=0xFD × 0x80..=0xFD × 0x80..=0xFD)
+const ASCII_V2_T1_MAX: usize = 64;
+const ASCII_V2_T2_LEAD_BASE: u8 = 0xC0;
+const ASCII_V2_T2_LEADS: usize = 60;
+const ASCII_V2_T2_MAX: usize = ASCII_V2_T2_LEADS * TAIL_COUNT; // 7560
+const ASCII_V2_T3_LEAD_BASE: u8 = 0xFC;
+const ASCII_V2_T3_LEADS: usize = 2;
+const ASCII_V2_T3_MAX: usize = ASCII_V2_T3_LEADS * TAIL_COUNT * TAIL_COUNT; // 31752
+const ASCII_V2_MIN_BLOCK: usize = 4 * 1024 * 1024;
 
 // Кириллический UTF-8 режим: 40 Tier-1 (0xC0..=0xCF, 0xD2..=0xE9) + 20*126 = 2520 Tier-2 (0xEA..=0xFD × 0x80..=0xFD)
 const CYR_T1_MAX: usize = 40;
@@ -181,14 +194,10 @@ pub(crate) fn encode_ns_text(input: &[u8]) -> Option<NsTextEncoded> {
 }
 
 pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Option<NsTextEncoded> {
-    let mode = detect_text_mode(input)?;
+    let mode_base = detect_text_mode(input)?;
     let n = input.len();
-    let single_byte_euro = mode == MODE_ASCII && is_single_byte_euro_text(input);
-    let (t1_max, t2_max) = if mode == MODE_ASCII {
-        (ASCII_T1_MAX, ASCII_T2_MAX)
-    } else {
-        (CYR_T1_MAX, CYR_T2_MAX)
-    };
+    let single_byte_euro = mode_base == MODE_ASCII && is_single_byte_euro_text(input);
+    let mode_is_ascii = mode_base == MODE_ASCII;
 
     // 1. Подсчёт частот слов (без склейки пробелов — сохраняем выравнивание границ слов для BWT!).
     let mut counts: HashMap<Vec<u8>, (u32, u32)> = HashMap::with_capacity(24_576); // (exact_cnt, title_cnt)
@@ -197,12 +206,12 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
     while i < n {
         let b = input[i];
         if is_ascii_alpha(b)
-            || (mode == MODE_ASCII
+            || (mode_is_ascii
                 && ((single_byte_euro && is_single_byte_euro_letter(b))
                     || (!single_byte_euro && is_latin_utf8_at(input, i))))
         {
             let start = i;
-            if is_ascii_alpha(b) || (mode == MODE_ASCII && single_byte_euro) {
+            if is_ascii_alpha(b) || (mode_is_ascii && single_byte_euro) {
                 i += 1;
             } else {
                 i += 2;
@@ -211,9 +220,9 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
                 let c = input[i];
                 if is_ascii_alpha(c) {
                     i += 1;
-                } else if mode == MODE_ASCII && single_byte_euro && is_single_byte_euro_letter(c) {
+                } else if mode_is_ascii && single_byte_euro && is_single_byte_euro_letter(c) {
                     i += 1;
-                } else if mode == MODE_ASCII && !single_byte_euro && is_latin_utf8_at(input, i) {
+                } else if mode_is_ascii && !single_byte_euro && is_latin_utf8_at(input, i) {
                     i += 2;
                 } else {
                     break;
@@ -237,7 +246,7 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
                     counts.insert(w.to_vec(), (1, 0));
                 }
             }
-        } else if mode == MODE_CYRILLIC && is_cyrillic_utf8_at(input, i) {
+        } else if !mode_is_ascii && is_cyrillic_utf8_at(input, i) {
             let start = i;
             i += 2;
             while is_cyrillic_utf8_at(input, i) {
@@ -276,10 +285,51 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
     }
 
     cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    // Переключаемся в MODE_ASCII_V2 (64 Tier-1 + 7560 Tier-2 + до 31752 Tier-3) на крупных блоках
+    // натурального текста (suffix_sort == true), только если экономия Tier-2/Tier-3 уверенно
+    // перекрывает потерю 32 слотов Tier-1 (структурированные JSON/XML/код остаются в v1 без регрессий).
+    let use_v2 = if mode_is_ascii && suffix_sort && n >= ASCII_V2_MIN_BLOCK && cands.len() > ASCII_T1_MAX + ASCII_T2_MAX + 512 {
+        let t1_loss: usize = cands[ASCII_V2_T1_MAX..ASCII_T1_MAX]
+            .iter()
+            .map(|c| (c.2 as usize).saturating_add(c.3 as usize))
+            .sum();
+        let mut extra_gain = 0usize;
+        let mut t2_extra_seen = 0usize;
+        for (_, w, ex, ti) in cands.iter().skip(ASCII_T1_MAX + ASCII_T2_MAX) {
+            let len = w.len();
+            if t2_extra_seen < ASCII_V2_T2_MAX - ASCII_T2_MAX {
+                if len >= 3 {
+                    let g2 = (*ex as usize).saturating_mul(len.saturating_sub(2))
+                        + (*ti as usize).saturating_mul(len.saturating_sub(3));
+                    if g2 >= len.saturating_add(48) {
+                        extra_gain = extra_gain.saturating_add(g2 - len);
+                        t2_extra_seen += 1;
+                    }
+                }
+            } else if len >= 5 {
+                let g3 = (*ex as usize).saturating_mul(len.saturating_sub(3))
+                    + (*ti as usize).saturating_mul(len.saturating_sub(4));
+                if g3 >= len.saturating_add(64) {
+                    extra_gain = extra_gain.saturating_add(g3 - len);
+                }
+            }
+        }
+        extra_gain > t1_loss.saturating_mul(2)
+    } else {
+        false
+    };
+    let mode = if use_v2 { MODE_ASCII_V2 } else { mode_base };
+    let (t1_max, t2_max) = match mode {
+        MODE_ASCII_V2 => (ASCII_V2_T1_MAX, ASCII_V2_T2_MAX),
+        MODE_ASCII => (ASCII_T1_MAX, ASCII_T2_MAX),
+        _ => (CYR_T1_MAX, CYR_T2_MAX),
+    };
+
     let t1_count = cands.len().min(t1_max);
     let mut tier1: Vec<Vec<u8>> = cands[..t1_count].iter().map(|c| c.1.clone()).collect();
 
-    let mut tier2_cands: Vec<(usize, Vec<u8>)> = Vec::with_capacity(cands.len().saturating_sub(t1_count));
+    let mut tier2_cands: Vec<(usize, Vec<u8>, u32, u32)> = Vec::with_capacity(cands.len().saturating_sub(t1_count));
     for (_, w, ex, ti) in cands.into_iter().skip(t1_count) {
         let len = w.len();
         if len < 3 {
@@ -288,31 +338,56 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
         let gain2 = (ex as usize).saturating_mul(len.saturating_sub(2))
             + (ti as usize).saturating_mul(len.saturating_sub(3));
         if gain2 >= len.saturating_add(48) {
-            tier2_cands.push((gain2, w));
+            tier2_cands.push((gain2, w, ex, ti));
         }
     }
     tier2_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    tier2_cands.truncate(t2_max);
-    let mut tier2: Vec<Vec<u8>> = tier2_cands.into_iter().map(|(_, w)| w).collect();
+
+    let mut tier3: Vec<Vec<u8>> = Vec::new();
+    if use_v2 && tier2_cands.len() > t2_max {
+        let mut tier3_cands: Vec<(usize, Vec<u8>)> = Vec::with_capacity(tier2_cands.len() - t2_max);
+        for (_, w, ex, ti) in tier2_cands.drain(t2_max..) {
+            let len = w.len();
+            if len < 5 {
+                continue;
+            }
+            let gain3 = (ex as usize).saturating_mul(len.saturating_sub(3))
+                + (ti as usize).saturating_mul(len.saturating_sub(4));
+            if gain3 >= len.saturating_add(64) {
+                tier3_cands.push((gain3, w));
+            }
+        }
+        tier3_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        tier3_cands.truncate(ASCII_V2_T3_MAX);
+        tier3 = tier3_cands.into_iter().map(|(_, w)| w).collect();
+    } else {
+        tier2_cands.truncate(t2_max);
+    }
+    let mut tier2: Vec<Vec<u8>> = tier2_cands.into_iter().map(|(_, w, _, _)| w).collect();
 
     tier1.sort_unstable();
     if suffix_sort {
         tier2.sort_unstable_by(|a, b| a.iter().rev().cmp(b.iter().rev()));
+        tier3.sort_unstable_by(|a, b| a.iter().rev().cmp(b.iter().rev()));
     } else {
         tier2.sort_unstable();
+        tier3.sort_unstable();
     }
 
-    let total_words = tier1.len() + tier2.len();
+    let total_words = tier1.len() + tier2.len() + tier3.len();
     if total_words == 0 {
         return None;
     }
 
-    let mut word_to_id: HashMap<&[u8], u16> = HashMap::with_capacity(total_words * 2);
+    let mut word_to_id: HashMap<&[u8], u32> = HashMap::with_capacity(total_words * 2);
     for (idx, w) in tier1.iter().enumerate() {
-        word_to_id.insert(w.as_slice(), idx as u16);
+        word_to_id.insert(w.as_slice(), idx as u32);
     }
     for (idx, w) in tier2.iter().enumerate() {
-        word_to_id.insert(w.as_slice(), (t1_max + idx) as u16);
+        word_to_id.insert(w.as_slice(), (t1_max + idx) as u32);
+    }
+    for (idx, w) in tier3.iter().enumerate() {
+        word_to_id.insert(w.as_slice(), (t1_max + t2_max + idx) as u32);
     }
 
     // 3. Кодируем поток
@@ -321,12 +396,12 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
     while i < n {
         let b = input[i];
         if is_ascii_alpha(b)
-            || (mode == MODE_ASCII
+            || (mode_is_ascii
                 && ((single_byte_euro && is_single_byte_euro_letter(b))
                     || (!single_byte_euro && is_latin_utf8_at(input, i))))
         {
             let start = i;
-            if is_ascii_alpha(b) || (mode == MODE_ASCII && single_byte_euro) {
+            if is_ascii_alpha(b) || (mode_is_ascii && single_byte_euro) {
                 i += 1;
             } else {
                 i += 2;
@@ -335,9 +410,9 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
                 let c = input[i];
                 if is_ascii_alpha(c) {
                     i += 1;
-                } else if mode == MODE_ASCII && single_byte_euro && is_single_byte_euro_letter(c) {
+                } else if mode_is_ascii && single_byte_euro && is_single_byte_euro_letter(c) {
                     i += 1;
-                } else if mode == MODE_ASCII && !single_byte_euro && is_latin_utf8_at(input, i) {
+                } else if mode_is_ascii && !single_byte_euro && is_latin_utf8_at(input, i) {
                     i += 2;
                 } else {
                     break;
@@ -354,7 +429,14 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
                     tmp[0] = w[0].to_ascii_lowercase();
                     tmp[1..len].copy_from_slice(&w[1..]);
                     if let Some(&id) = word_to_id.get(&tmp[..len]) {
-                        let code_len = if (id as usize) < t1_max { 2 } else { 3 };
+                        let idx = id as usize;
+                        let code_len = if idx < t1_max {
+                            2
+                        } else if idx < t1_max + t2_max {
+                            3
+                        } else {
+                            4
+                        };
                         if code_len < len {
                             out.push(CAP_BYTE);
                             emit_code(&mut out, mode, id);
@@ -364,7 +446,7 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
                 }
             }
             if !matched {
-                if mode == MODE_ASCII {
+                if mode_is_ascii {
                     for &wb in w {
                         if wb >= 0x80 {
                             out.push(ESC_BYTE);
@@ -375,7 +457,7 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
                     out.extend_from_slice(w);
                 }
             }
-        } else if mode == MODE_CYRILLIC && is_cyrillic_utf8_at(input, i) {
+        } else if !mode_is_ascii && is_cyrillic_utf8_at(input, i) {
             let start = i;
             i += 2;
             while is_cyrillic_utf8_at(input, i) {
@@ -392,7 +474,7 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
             // В MODE_CYRILLIC байты 0xD0/0xD1 и 0x80..=0xBF не нуждаются в экранировании!
             out.extend_from_slice(w);
         } else {
-            if (mode == MODE_ASCII && b >= 0x80) || (mode == MODE_CYRILLIC && cyr_needs_escape(b)) {
+            if (mode_is_ascii && b >= 0x80) || (!mode_is_ascii && cyr_needs_escape(b)) {
                 out.push(ESC_BYTE);
             }
             out.push(b);
@@ -400,13 +482,19 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
         }
     }
 
-    // 4. Сериализуем словарь: [mode: u8] [t1_len] [t2_len] [front-coded tier1] [front-coded tier2]
+    // 4. Сериализуем словарь: [mode: u8] [t1_len] [t2_len] ([t3_len] для v2) [front-coded lists]
     let mut dict_bytes = Vec::with_capacity(total_words * 6 + 16);
     dict_bytes.push(mode);
     write_varint(&mut dict_bytes, tier1.len());
     write_varint(&mut dict_bytes, tier2.len());
+    if mode == MODE_ASCII_V2 {
+        write_varint(&mut dict_bytes, tier3.len());
+    }
     write_front_coded_list(&mut dict_bytes, &tier1);
     write_front_coded_list(&mut dict_bytes, &tier2);
+    if mode == MODE_ASCII_V2 {
+        write_front_coded_list(&mut dict_bytes, &tier3);
+    }
 
     if out.len().saturating_add(dict_bytes.len()) >= n.saturating_mul(92) / 100 {
         return None;
@@ -416,9 +504,24 @@ pub(crate) fn encode_ns_text_with_order(input: &[u8], suffix_sort: bool) -> Opti
 }
 
 #[inline]
-fn emit_code(out: &mut Vec<u8>, mode: u8, id: u16) {
+fn emit_code(out: &mut Vec<u8>, mode: u8, id: u32) {
     let idx = id as usize;
-    if mode == MODE_ASCII {
+    if mode == MODE_ASCII_V2 {
+        if idx < ASCII_V2_T1_MAX {
+            out.push(ASCII_T1_BASE + idx as u8);
+        } else if idx < ASCII_V2_T1_MAX + ASCII_V2_T2_MAX {
+            let t2 = idx - ASCII_V2_T1_MAX;
+            out.push(ASCII_V2_T2_LEAD_BASE + (t2 / TAIL_COUNT) as u8);
+            out.push(TAIL_BASE + (t2 % TAIL_COUNT) as u8);
+        } else {
+            let t3 = idx - ASCII_V2_T1_MAX - ASCII_V2_T2_MAX;
+            let plane = TAIL_COUNT * TAIL_COUNT;
+            out.push(ASCII_V2_T3_LEAD_BASE + (t3 / plane) as u8);
+            let rem = t3 % plane;
+            out.push(TAIL_BASE + (rem / TAIL_COUNT) as u8);
+            out.push(TAIL_BASE + (rem % TAIL_COUNT) as u8);
+        }
+    } else if mode == MODE_ASCII {
         if idx < ASCII_T1_MAX {
             out.push(ASCII_T1_BASE + idx as u8);
         } else {
@@ -482,6 +585,7 @@ pub(crate) struct NsTextDict {
     mode: u8,
     tier1: Vec<Vec<u8>>,
     tier2: Vec<Vec<u8>>,
+    tier3: Vec<Vec<u8>>,
 }
 
 pub(crate) fn parse_ns_text_dict(data: &[u8], pos: &mut usize) -> Result<NsTextDict, String> {
@@ -490,19 +594,26 @@ pub(crate) fn parse_ns_text_dict(data: &[u8], pos: &mut usize) -> Result<NsTextD
     }
     let mode = data[*pos];
     *pos += 1;
-    let (t1_max, t2_max) = match mode {
-        MODE_ASCII => (ASCII_T1_MAX, ASCII_T2_MAX),
-        MODE_CYRILLIC => (CYR_T1_MAX, CYR_T2_MAX),
+    let (t1_max, t2_max, t3_max) = match mode {
+        MODE_ASCII => (ASCII_T1_MAX, ASCII_T2_MAX, 0usize),
+        MODE_CYRILLIC => (CYR_T1_MAX, CYR_T2_MAX, 0usize),
+        MODE_ASCII_V2 => (ASCII_V2_T1_MAX, ASCII_V2_T2_MAX, ASCII_V2_T3_MAX),
         _ => return Err(format!("Неизвестный режим NS-Text: {}", mode)),
     };
     let t1_len = read_varint(data, pos)?;
     let t2_len = read_varint(data, pos)?;
-    if t1_len > t1_max || t2_len > t2_max {
+    let t3_len = if mode == MODE_ASCII_V2 { read_varint(data, pos)? } else { 0 };
+    if t1_len > t1_max || t2_len > t2_max || t3_len > t3_max {
         return Err("Повреждённый заголовок словаря NS-Text".into());
     }
     let tier1 = read_front_coded_list(data, pos, t1_len)?;
     let tier2 = read_front_coded_list(data, pos, t2_len)?;
-    Ok(NsTextDict { mode, tier1, tier2 })
+    let tier3 = if t3_len > 0 {
+        read_front_coded_list(data, pos, t3_len)?
+    } else {
+        Vec::new()
+    };
+    Ok(NsTextDict { mode, tier1, tier2, tier3 })
 }
 
 pub(crate) fn decode_ns_text(dict: &NsTextDict, encoded: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
@@ -512,7 +623,7 @@ pub(crate) fn decode_ns_text(dict: &NsTextDict, encoded: &[u8], expected_len: us
 
     let mut i = 0usize;
     let m = encoded.len();
-    let is_ascii = dict.mode == MODE_ASCII;
+    let is_ascii = dict.mode == MODE_ASCII || dict.mode == MODE_ASCII_V2;
     while i < m {
         let b = encoded[i];
         i += 1;
@@ -573,7 +684,48 @@ fn decode_dict_word<'a>(
     encoded: &[u8],
     i: &mut usize,
 ) -> Result<&'a [u8], String> {
-    if dict.mode == MODE_ASCII {
+    if dict.mode == MODE_ASCII_V2 {
+        if first < ASCII_V2_T2_LEAD_BASE {
+            let idx = (first - ASCII_T1_BASE) as usize;
+            dict.tier1
+                .get(idx)
+                .map(|w| w.as_slice())
+                .ok_or_else(|| "Повреждённый поток NS-Text v2: индекс Tier-1 вне диапазона".to_string())
+        } else if first < ASCII_V2_T3_LEAD_BASE {
+            if *i >= encoded.len() {
+                return Err("Повреждённый поток NS-Text v2: обрыв 2-байтного токена".into());
+            }
+            let second = encoded[*i];
+            *i += 1;
+            if second < TAIL_BASE || second >= CAP_BYTE {
+                return Err("Повреждённый поток NS-Text v2: некорректный второй байт токена".into());
+            }
+            let idx = (first - ASCII_V2_T2_LEAD_BASE) as usize * TAIL_COUNT + (second - TAIL_BASE) as usize;
+            dict.tier2
+                .get(idx)
+                .map(|w| w.as_slice())
+                .ok_or_else(|| "Повреждённый поток NS-Text v2: индекс Tier-2 вне диапазона".to_string())
+        } else if first < CAP_BYTE {
+            if *i + 2 > encoded.len() {
+                return Err("Повреждённый поток NS-Text v2: обрыв 3-байтного токена".into());
+            }
+            let second = encoded[*i];
+            let third = encoded[*i + 1];
+            *i += 2;
+            if second < TAIL_BASE || second >= CAP_BYTE || third < TAIL_BASE || third >= CAP_BYTE {
+                return Err("Повреждённый поток NS-Text v2: некорректные байты 3-байтного токена".into());
+            }
+            let idx = (first - ASCII_V2_T3_LEAD_BASE) as usize * (TAIL_COUNT * TAIL_COUNT)
+                + (second - TAIL_BASE) as usize * TAIL_COUNT
+                + (third - TAIL_BASE) as usize;
+            dict.tier3
+                .get(idx)
+                .map(|w| w.as_slice())
+                .ok_or_else(|| "Повреждённый поток NS-Text v2: индекс Tier-3 вне диапазона".to_string())
+        } else {
+            Err("Повреждённый поток NS-Text v2: неожиданный управляющий байт".into())
+        }
+    } else if dict.mode == MODE_ASCII {
         if first < ASCII_T2_LEAD_BASE {
             let idx = (first - ASCII_T1_BASE) as usize;
             dict.tier1
@@ -703,10 +855,53 @@ mod tests {
         let mut pos = 0usize;
         assert!(parse_ns_text_dict(&[0xFF, 0xFF, 0xFF], &mut pos).is_err());
 
-        let dict = NsTextDict { mode: MODE_ASCII, tier1: vec![b"the".to_vec()], tier2: Vec::new() };
+        let dict = NsTextDict { mode: MODE_ASCII, tier1: vec![b"the".to_vec()], tier2: Vec::new(), tier3: Vec::new() };
         assert!(decode_ns_text(&dict, &[ESC_BYTE], 1).is_err());
         assert!(decode_ns_text(&dict, &[CAP_BYTE], 3).is_err());
         assert!(decode_ns_text(&dict, &[ASCII_T1_BASE + 5], 3).is_err());
         assert!(decode_ns_text(&dict, &[ASCII_T2_LEAD_BASE], 3).is_err());
+    }
+
+    #[test]
+    fn test_ns_text_v2_roundtrip_and_malformed() {
+        // Генерируем > 4 МБ текста с > 9000 уникальных частых слов, чтобы гарантированно
+        // задействовать MODE_ASCII_V2 (Tier-1 + Tier-2 + Tier-3 + CAP_BYTE + ESC_BYTE).
+        let mut vocab: Vec<Vec<u8>> = Vec::with_capacity(9500);
+        for i in 0..9500usize {
+            let a = b'a' + ((i / 676) % 26) as u8;
+            let b = b'a' + ((i / 26) % 26) as u8;
+            let c = b'a' + (i % 26) as u8;
+            vocab.push(vec![b'w', b'o', b'r', b'd', a, b, c, b'x']);
+        }
+        let mut src = Vec::with_capacity(4_800_000);
+        // Повторяем словарь ~55 раз (> 4.5 МБ), добавляя TitleCase и граничные байты
+        for rep in 0..55usize {
+            for (idx, w) in vocab.iter().enumerate() {
+                if rep == 0 && idx % 100 == 0 {
+                    src.push(w[0].to_ascii_uppercase());
+                    src.extend_from_slice(&w[1..]);
+                } else {
+                    src.extend_from_slice(w);
+                }
+                src.push(b' ');
+            }
+            src.push(b'\n');
+        }
+        src.extend_from_slice(&[0x80, 0xBF, 0xC0, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF]);
+
+        let enc = encode_ns_text_with_order(&src, true).expect("expected NS-Text v2 to trigger");
+        assert_eq!(enc.dict_bytes[0], MODE_ASCII_V2);
+
+        let mut pos = 0usize;
+        let dict = parse_ns_text_dict(&enc.dict_bytes, &mut pos).unwrap();
+        assert_eq!(pos, enc.dict_bytes.len());
+        assert_eq!(dict.mode, MODE_ASCII_V2);
+        assert!(!dict.tier3.is_empty(), "expected non-empty Tier-3 in MODE_ASCII_V2");
+
+        let dec = decode_ns_text(&dict, &enc.data, src.len()).unwrap();
+        assert_eq!(dec, src);
+
+        // Обрыв 3-байтного токена не должен паниковать
+        assert!(decode_ns_text(&dict, &[ASCII_V2_T3_LEAD_BASE, TAIL_BASE], 8).is_err());
     }
 }

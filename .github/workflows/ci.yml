@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   test:
@@ -20,3 +22,46 @@ jobs:
         run: cargo test
       - name: Check release CLI build
         run: cargo build --release --bin nscomp
+
+  silesia-roundtrip:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI
+        run: cargo build --release --bin nscomp
+      - name: Cache Silesia corpus
+        id: cache-silesia
+        uses: actions/cache@v4
+        with:
+          path: /tmp/silesia
+          key: silesia-corpus-v1
+      - name: Download Silesia corpus
+        if: steps.cache-silesia.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/silesia
+          curl -fSL https://sun.aei.polsl.pl//~sdeor/corpus/silesia.zip -o /tmp/silesia/silesia.zip
+          unzip -o /tmp/silesia/silesia.zip -d /tmp/silesia/files
+          rm -f /tmp/silesia/silesia.zip
+      - name: Run Silesia roundtrip (normal & ultra)
+        run: |
+          set -euo pipefail
+          BIN="./target/release/nscomp"
+          for mode in normal ultra; do
+            total=0
+            for f in /tmp/silesia/files/*; do
+              name=$(basename "$f")
+              arc="/tmp/${name}.${mode}.nsc"
+              dec="/tmp/${name}.${mode}.dec"
+              "$BIN" c -m "$mode" "$f" "$arc"
+              "$BIN" d "$arc" "$dec"
+              cmp -s "$f" "$dec"
+              sz=$(stat -c%s "$arc")
+              total=$((total + sz))
+              echo "$mode $name: $sz B (OK)"
+              rm -f "$arc" "$dec"
+            done
+            echo "=== Silesia $mode total: $total B ==="
+          done

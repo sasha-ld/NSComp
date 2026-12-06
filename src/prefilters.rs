@@ -432,81 +432,119 @@ pub(crate) fn detect_img16_2d_candidates(data: &[u8]) -> Vec<Img16Candidate> {
     for i in 0..num_pix {
         pix.push(read_u16_endian(sample, i, is_be) as i32);
     }
+    // Горизонтальная производная dx[i] = pix[i] - pix[i - 1] убирает плавный 1D-тренд малых w (напр. w=64),
+    // который иначе перебивает истинную большую ширину строки (напр. x-ray w=1900).
+    let mut dx = vec![0i32; num_pix];
+    for i in 1..num_pix {
+        dx[i] = pix[i] - pix[i - 1];
+    }
 
-    // Выбираем до 2048 равномерных опорных позиций >= max_w
-    let usable = num_pix - max_w;
+    // Выбираем до 2048 равномерных опорных позиций >= max_w + 1
+    let start_p = max_w + 1;
+    if num_pix <= start_p + 64 {
+        return vec![Img16Candidate {
+            is_be,
+            predictor: IMG16_PRED_W,
+            width: 1,
+        }];
+    }
+    let usable = num_pix - start_p;
     let n_pts = usable.min(2048);
     let mut pts = Vec::with_capacity(n_pts);
     for k in 0..n_pts {
-        pts.push(max_w + (k * usable) / n_pts);
+        pts.push(start_p + (k * usable) / n_pts);
     }
 
-    let mut sads = vec![0u64; max_w + 1];
-    let mut sum_sad = 0u64;
-    let mut min_sad = u64::MAX;
-    let mut best_w = 0usize;
+    let mut sads_dx = vec![0u64; max_w + 1];
+    let mut sads_pix = vec![0u64; max_w + 1];
+    let mut sum_dx = 0u64;
+    let mut min_dx = u64::MAX;
+    let mut best_w_dx = 0usize;
     for w in 64..=max_w {
-        let mut s = 0u64;
+        let mut s_dx = 0u64;
+        let mut s_pix = 0u64;
         for &p in &pts {
-            s += (pix[p] - pix[p - w]).unsigned_abs() as u64;
+            s_dx += (dx[p] - dx[p - w]).unsigned_abs() as u64;
+            s_pix += (pix[p] - pix[p - w]).unsigned_abs() as u64;
         }
-        sads[w] = s;
-        sum_sad += s;
-        if s < min_sad {
-            min_sad = s;
-            best_w = w;
+        sads_dx[w] = s_dx;
+        sads_pix[w] = s_pix;
+        sum_dx += s_dx;
+        if s_dx < min_dx {
+            min_dx = s_dx;
+            best_w_dx = w;
         }
     }
-    let avg_sad = (sum_sad / ((max_w - 64 + 1) as u64)).max(1);
+    let avg_dx = (sum_dx / ((max_w - 64 + 1) as u64)).max(1);
 
-    let mut cands = Vec::new();
-    if best_w >= 64 && min_sad * 100 < avg_sad * 88 {
-        // Проверяем кратные делители (чтобы не поймать 2*W вместо W, напр. 1024 вместо 512)
-        let mut chosen_w = best_w;
+    // Ищем также самый острый локальный провал в sads_pix относительно соседей (w-6, w+6),
+    // что полностью инвариантно к монотонному 1D-тренду малых w.
+    let mut best_w_dip = 0usize;
+    let mut best_dip_ratio = 1000u64;
+    if max_w >= 80 {
+        for w in 70..=(max_w - 6) {
+            let bg = ((sads_pix[w - 6] + sads_pix[w + 6]) / 2).max(1);
+            let ratio = sads_pix[w].saturating_mul(1000) / bg;
+            if ratio < best_dip_ratio {
+                best_dip_ratio = ratio;
+                best_w_dip = w;
+            }
+        }
+    }
+
+    let refine_div = |bw: usize, table: &[u64]| -> usize {
+        let mut cw = bw;
+        let base = table[bw];
         for div in [4usize, 3, 2] {
-            if best_w % div == 0 {
-                let sub_w = best_w / div;
-                if sub_w >= 64 && sads[sub_w] * 100 <= min_sad * 106 {
-                    chosen_w = sub_w;
+            if bw % div == 0 {
+                let sub = bw / div;
+                if sub >= 64 && table[sub] * 100 <= base * 105 {
+                    cw = sub;
                     break;
                 }
             }
         }
-        // Находим ещё одну альтернативную ширину (локальный минимум вдали от chosen_w и его кратных)
-        let mut alt_w = 0usize;
-        let mut alt_sad = u64::MAX;
-        for w in 64..=max_w {
-            let near_chosen = w.abs_diff(chosen_w) < 8
-                || (chosen_w * 2 <= max_w && w.abs_diff(chosen_w * 2) < 8)
-                || (chosen_w >= 128 && w.abs_diff(chosen_w / 2) < 8);
-            if !near_chosen && sads[w] < alt_sad {
-                alt_sad = sads[w];
-                alt_w = w;
+        cw
+    };
+
+    let mut chosen_widths: Vec<u16> = Vec::with_capacity(2);
+    if best_w_dx >= 64 && min_dx * 100 < avg_dx * 96 {
+        let cw = refine_div(best_w_dx, &sads_dx);
+        chosen_widths.push(cw as u16);
+    }
+    if best_w_dip >= 70 && best_dip_ratio < 950 {
+        // Проверяем делители для dip по локальной глубине провала
+        let mut cw = best_w_dip;
+        for div in [4usize, 3, 2] {
+            if best_w_dip % div == 0 {
+                let sub = best_w_dip / div;
+                if sub >= 70 && sub + 6 <= max_w {
+                    let bg = ((sads_pix[sub - 6] + sads_pix[sub + 6]) / 2).max(1);
+                    let r_sub = sads_pix[sub].saturating_mul(1000) / bg;
+                    if r_sub <= best_dip_ratio + 25 {
+                        cw = sub;
+                        break;
+                    }
+                }
             }
         }
+        if !chosen_widths.contains(&(cw as u16)) {
+            chosen_widths.push(cw as u16);
+        }
+    }
 
+    let mut cands = Vec::new();
+    for w in chosen_widths {
         cands.push(Img16Candidate {
             is_be,
             predictor: IMG16_PRED_MED,
-            width: chosen_w as u16,
+            width: w,
         });
         cands.push(Img16Candidate {
             is_be,
             predictor: IMG16_PRED_AVG,
-            width: chosen_w as u16,
+            width: w,
         });
-        if alt_w >= 64 && alt_sad * 100 <= min_sad * 104 {
-            cands.push(Img16Candidate {
-                is_be,
-                predictor: IMG16_PRED_MED,
-                width: alt_w as u16,
-            });
-            cands.push(Img16Candidate {
-                is_be,
-                predictor: IMG16_PRED_AVG,
-                width: alt_w as u16,
-            });
-        }
     }
 
     // Всегда добавляем 1D W-дельту в выбранном endianness (важно, если BE лучше LE или 2D слабый)

@@ -3109,6 +3109,29 @@ mod bwt_ns_v3_tests {
             p_1d.len()
         );
 
+        // 2b. Широкое плавное 16-битное изображение 1900x120 (LE, имитация x-ray с сильным 1D-трендом + шумом):
+        // детектор ширины не должен промахиваться в малые w (64), а обязан найти ровно width=1900!
+        let w_xr = 1900usize;
+        let h_xr = 120usize;
+        let mut xr_sim = Vec::with_capacity(w_xr * h_xr * 2);
+        for y in 0..h_xr {
+            for x in 0..w_xr {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = ((st >> 24) as i32 % 41) - 20;
+                // Плавный широкий горизонтальный профиль + вертикальные «рёбра»
+                let ridge = if (x / 75) % 2 == 0 { 1200i32 } else { 0 };
+                let base = 10000i32 + (x as i32) * 8 + (y as i32) * 60 + ridge;
+                let val = (base + noise).clamp(0, 65535) as u16;
+                xr_sim.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        let cands_xr = detect_img16_2d_candidates(&xr_sim);
+        assert!(
+            cands_xr.iter().any(|c| !c.is_be && c.width as usize == w_xr && c.predictor == IMG16_PRED_AVG),
+            "expected width=1900 AVG candidate on x-ray-like image, got {:?}",
+            cands_xr
+        );
+
         // 3. Защита декодера от битых заголовков
         let mut p = 0usize;
         assert!(decompress_block_img16_2d(&[], &mut p, 10).is_err());

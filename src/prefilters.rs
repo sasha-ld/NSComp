@@ -232,6 +232,292 @@ pub(crate) fn is_delta16_block(data: &[u8]) -> bool {
     h_d16 + 0.60 < h_raw && h_d16 <= h_s2 + 0.10 && h_hi + 1.0 < h_lo
 }
 
+// --- 2D-префильтр для 16-битных изображений (NS-Img2D, mode = 16): LE/BE + MED/AVG/W + ZigZag + Planar(2) ---
+
+pub(crate) const IMG16_PRED_MED: u8 = 0;
+pub(crate) const IMG16_PRED_AVG: u8 = 1;
+pub(crate) const IMG16_PRED_W: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Img16Candidate {
+    pub is_be: bool,
+    pub predictor: u8,
+    pub width: u16,
+}
+
+#[inline(always)]
+fn read_u16_endian(data: &[u8], i: usize, is_be: bool) -> u16 {
+    let b0 = data[i * 2];
+    let b1 = data[i * 2 + 1];
+    if is_be {
+        u16::from_be_bytes([b0, b1])
+    } else {
+        u16::from_le_bytes([b0, b1])
+    }
+}
+
+#[inline(always)]
+fn med16(w: u16, n: u16, nw: u16) -> u16 {
+    let w = w as i32;
+    let n = n as i32;
+    let nw = nw as i32;
+    let (mn, mx) = if w < n { (w, n) } else { (n, w) };
+    if nw >= mx {
+        mn as u16
+    } else if nw <= mn {
+        mx as u16
+    } else {
+        (w + n - nw).clamp(0, 65535) as u16
+    }
+}
+
+#[inline(always)]
+fn predict_img16(predictor: u8, w: u16, n: u16, nw: u16) -> u16 {
+    match predictor {
+        IMG16_PRED_MED => med16(w, n, nw),
+        IMG16_PRED_AVG => ((w as u32 + n as u32) >> 1) as u16,
+        _ => w,
+    }
+}
+
+/// Биективный 2D-префильтр 16-битного изображения: предиктор (`MED`/`AVG`/`W`) -> ZigZag -> `[hi_plane][lo_plane][tail]`.
+pub(crate) fn img16_2d_planar_encode(data: &[u8], is_be: bool, predictor: u8, width: u16) -> Vec<u8> {
+    let n = data.len();
+    let pairs = n / 2;
+    let tail = n & 1;
+    let mut out = vec![0u8; n];
+    let (hi_plane, lo_rest) = out.split_at_mut(pairs);
+    let w_stride = (width as usize).max(1);
+
+    // Кольцевой буфер предыдущей строки (экономим память, 0 лишних чтений из data)
+    let mut prev_row = vec![0u16; w_stride];
+    let mut col = 0usize;
+    let mut row = 0usize;
+    let mut left = 0u16;
+    let mut up_left = 0u16;
+
+    for i in 0..pairs {
+        let cur = read_u16_endian(data, i, is_be);
+        let up = prev_row[col];
+        let (pw, pn, pnw) = if row == 0 {
+            if col == 0 {
+                (0u16, 0u16, 0u16)
+            } else {
+                (left, left, left)
+            }
+        } else if col == 0 {
+            (up, up, up)
+        } else {
+            (left, up, up_left)
+        };
+        let pred = predict_img16(predictor, pw, pn, pnw);
+        let d = cur.wrapping_sub(pred) as i16;
+        let zz = ((d << 1) ^ (d >> 15)) as u16;
+        hi_plane[i] = (zz >> 8) as u8;
+        lo_rest[i] = zz as u8;
+
+        up_left = up;
+        prev_row[col] = cur;
+        left = cur;
+        col += 1;
+        if col == w_stride {
+            col = 0;
+            row += 1;
+        }
+    }
+    if tail == 1 {
+        lo_rest[pairs] = data[n - 1];
+    }
+    out
+}
+
+/// Обратное преобразование 2D-префильтра `NS-Img2D` (`mode = 16`).
+pub(crate) fn img16_2d_planar_decode(data: &[u8], is_be: bool, predictor: u8, width: u16) -> Vec<u8> {
+    let n = data.len();
+    let pairs = n / 2;
+    let tail = n & 1;
+    let mut out = vec![0u8; n];
+    let hi_plane = &data[..pairs];
+    let lo_rest = &data[pairs..];
+    let w_stride = (width as usize).max(1);
+
+    let mut prev_row = vec![0u16; w_stride];
+    let mut col = 0usize;
+    let mut row = 0usize;
+    let mut left = 0u16;
+    let mut up_left = 0u16;
+
+    for i in 0..pairs {
+        let zz = ((hi_plane[i] as u16) << 8) | (lo_rest[i] as u16);
+        let d = ((zz >> 1) ^ (0u16.wrapping_sub(zz & 1))) as i16;
+        let up = prev_row[col];
+        let (pw, pn, pnw) = if row == 0 {
+            if col == 0 {
+                (0u16, 0u16, 0u16)
+            } else {
+                (left, left, left)
+            }
+        } else if col == 0 {
+            (up, up, up)
+        } else {
+            (left, up, up_left)
+        };
+        let pred = predict_img16(predictor, pw, pn, pnw);
+        let cur = pred.wrapping_add(d as u16);
+        let bytes = if is_be { cur.to_be_bytes() } else { cur.to_le_bytes() };
+        out[i * 2] = bytes[0];
+        out[i * 2 + 1] = bytes[1];
+
+        up_left = up;
+        prev_row[col] = cur;
+        left = cur;
+        col += 1;
+        if col == w_stride {
+            col = 0;
+            row += 1;
+        }
+    }
+    if tail == 1 {
+        out[n - 1] = lo_rest[pairs];
+    }
+    out
+}
+
+/// Детектирует 16-битное изображение (LE или BE) и возвращает короткий список кандидатов `(is_be, predictor, width)`
+/// для окончательного выбора на выборке через `BWT-NS`.
+pub(crate) fn detect_img16_2d_candidates(data: &[u8]) -> Vec<Img16Candidate> {
+    let n = data.len();
+    if n < 32_768 {
+        return Vec::new();
+    }
+    // 1. Быстрая проверка 16-битной плавности для LE и BE на 64 КиБ выборке
+    let sl0 = n.min(65_536) & !1;
+    let off0 = ((n - sl0) / 2) & !1;
+    let s0 = &data[off0..off0 + sl0];
+    let h_raw = byte_order0_entropy(s0);
+    let h_s2 = stride_delta_entropy(s0, 2);
+    let pairs0 = sl0 / 2;
+
+    let mut best_endian: Option<(bool, f64)> = None;
+    for &is_be in &[false, true] {
+        let enc = img16_2d_planar_encode(s0, is_be, IMG16_PRED_W, 1);
+        let h_d16 = byte_order0_entropy(&enc);
+        let h_hi = byte_order0_entropy(&enc[..pairs0]);
+        let h_lo = byte_order0_entropy(&enc[pairs0..]);
+        if h_d16 + 0.55 < h_raw && h_d16 <= h_s2 + 0.15 && h_hi + 0.90 < h_lo {
+            if best_endian.is_none_or(|(_, bh)| h_d16 < bh) {
+                best_endian = Some((is_be, h_d16));
+            }
+        }
+    }
+    let Some((is_be, _)) = best_endian else {
+        return Vec::new();
+    };
+
+    // 2. Поиск ширины строки W (64..=4096) автокорреляцией SAD на непрерывном фрагменте до 256 КиБ
+    let sl = n.min(262_144) & !1;
+    let off = ((n - sl) / 2) & !1;
+    let sample = &data[off..off + sl];
+    let num_pix = sl / 2;
+    let max_w = (num_pix / 8).min(4096);
+    if max_w < 64 {
+        return vec![Img16Candidate {
+            is_be,
+            predictor: IMG16_PRED_W,
+            width: 1,
+        }];
+    }
+
+    let mut pix = Vec::with_capacity(num_pix);
+    for i in 0..num_pix {
+        pix.push(read_u16_endian(sample, i, is_be) as i32);
+    }
+
+    // Выбираем до 2048 равномерных опорных позиций >= max_w
+    let usable = num_pix - max_w;
+    let n_pts = usable.min(2048);
+    let mut pts = Vec::with_capacity(n_pts);
+    for k in 0..n_pts {
+        pts.push(max_w + (k * usable) / n_pts);
+    }
+
+    let mut sads = vec![0u64; max_w + 1];
+    let mut sum_sad = 0u64;
+    let mut min_sad = u64::MAX;
+    let mut best_w = 0usize;
+    for w in 64..=max_w {
+        let mut s = 0u64;
+        for &p in &pts {
+            s += (pix[p] - pix[p - w]).unsigned_abs() as u64;
+        }
+        sads[w] = s;
+        sum_sad += s;
+        if s < min_sad {
+            min_sad = s;
+            best_w = w;
+        }
+    }
+    let avg_sad = (sum_sad / ((max_w - 64 + 1) as u64)).max(1);
+
+    let mut cands = Vec::new();
+    if best_w >= 64 && min_sad * 100 < avg_sad * 88 {
+        // Проверяем кратные делители (чтобы не поймать 2*W вместо W, напр. 1024 вместо 512)
+        let mut chosen_w = best_w;
+        for div in [4usize, 3, 2] {
+            if best_w % div == 0 {
+                let sub_w = best_w / div;
+                if sub_w >= 64 && sads[sub_w] * 100 <= min_sad * 106 {
+                    chosen_w = sub_w;
+                    break;
+                }
+            }
+        }
+        // Находим ещё одну альтернативную ширину (локальный минимум вдали от chosen_w и его кратных)
+        let mut alt_w = 0usize;
+        let mut alt_sad = u64::MAX;
+        for w in 64..=max_w {
+            let near_chosen = w.abs_diff(chosen_w) < 8
+                || (chosen_w * 2 <= max_w && w.abs_diff(chosen_w * 2) < 8)
+                || (chosen_w >= 128 && w.abs_diff(chosen_w / 2) < 8);
+            if !near_chosen && sads[w] < alt_sad {
+                alt_sad = sads[w];
+                alt_w = w;
+            }
+        }
+
+        cands.push(Img16Candidate {
+            is_be,
+            predictor: IMG16_PRED_MED,
+            width: chosen_w as u16,
+        });
+        cands.push(Img16Candidate {
+            is_be,
+            predictor: IMG16_PRED_AVG,
+            width: chosen_w as u16,
+        });
+        if alt_w >= 64 && alt_sad * 100 <= min_sad * 104 {
+            cands.push(Img16Candidate {
+                is_be,
+                predictor: IMG16_PRED_MED,
+                width: alt_w as u16,
+            });
+            cands.push(Img16Candidate {
+                is_be,
+                predictor: IMG16_PRED_AVG,
+                width: alt_w as u16,
+            });
+        }
+    }
+
+    // Всегда добавляем 1D W-дельту в выбранном endianness (важно, если BE лучше LE или 2D слабый)
+    cands.push(Img16Candidate {
+        is_be,
+        predictor: IMG16_PRED_W,
+        width: 1,
+    });
+    cands
+}
+
 // --- Биективный префильтр IEEE-754 Float32: rotate_left(1) совмещает всю 8-битную экспоненту в 1 байт + Planar(4) ---
 pub(crate) fn is_float32_block(data: &[u8]) -> bool {
     let n = data.len();

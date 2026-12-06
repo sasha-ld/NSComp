@@ -780,6 +780,96 @@ fn decompress_block_ns_text(data: &[u8], pos: &mut usize, orig_n: usize) -> Resu
     crate::ns_text::decode_ns_text(&dict, &transformed, orig_n)
 }
 
+/// Выбор лучшего 2D-предиктора (`MED` / `AVG` / `W`) и ширины `width` для 16-битного изображения на выборке 128 КиБ.
+fn choose_img16_2d_plan(data: &[u8]) -> Option<Img16Candidate> {
+    let cands = detect_img16_2d_candidates(data);
+    if cands.is_empty() || is_cancelled() {
+        return None;
+    }
+    let n = data.len();
+    let sl = n.min(131_072) & !1;
+    let off = ((n - sl) / 2) & !1;
+    let sample = &data[off..off + sl];
+
+    let mut best_cand: Option<Img16Candidate> = None;
+    let mut best_sz = usize::MAX;
+    for cand in cands {
+        if is_cancelled() {
+            return None;
+        }
+        let enc = img16_2d_planar_encode(sample, cand.is_be, cand.predictor, cand.width);
+        let (bwt, primary) = bwt_encode(&enc);
+        if is_cancelled() {
+            return None;
+        }
+        let sz = encode_bwt_ns_v32_payload(&bwt, primary, &[], 2).len();
+        if sz < best_sz {
+            best_sz = sz;
+            best_cand = Some(cand);
+        }
+    }
+    best_cand
+}
+
+/// Кодирует блок 16-битного изображения (`mode = 16`, `NS-Img2D`):
+/// `[flags: u8] [width: u16 LE] [вложенный BWT-NS блок]`.
+fn encode_img16_2d_payload(data: &[u8], cand: Img16Candidate, num_rays: usize) -> Option<Vec<u8>> {
+    if is_cancelled() {
+        return None;
+    }
+    let transformed = img16_2d_planar_encode(data, cand.is_be, cand.predictor, cand.width);
+    let (bwt, primary, anchors) = bwt_encode_anchors(&transformed);
+    if is_cancelled() {
+        return None;
+    }
+    let (inner_mode, inner_p) =
+        encode_bwt_ns_v3_wrapped(0, 0, transformed.len(), &bwt, primary, &anchors, num_rays);
+    let inner_block = wrap_block(transformed.len(), inner_mode, &inner_p);
+
+    let flags: u8 = (if cand.is_be { 1 } else { 0 }) | ((cand.predictor & 3) << 1);
+    let mut payload = Vec::with_capacity(3 + inner_block.len());
+    payload.push(flags);
+    payload.extend_from_slice(&cand.width.to_le_bytes());
+    payload.extend_from_slice(&inner_block);
+    Some(payload)
+}
+
+fn decompress_block_img16_2d(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
+    if *pos + 3 > data.len() {
+        return Err("Повреждённый заголовок NS-Img2D".into());
+    }
+    let flags = data[*pos];
+    let width = u16::from_le_bytes([data[*pos + 1], data[*pos + 2]]);
+    *pos += 3;
+    if (flags & !0x07) != 0 {
+        return Err(format!("Неизвестные флаги NS-Img2D: 0x{:02x}", flags));
+    }
+    let is_be = (flags & 1) != 0;
+    let predictor = (flags >> 1) & 3;
+    if predictor > IMG16_PRED_W {
+        return Err(format!("Неизвестный предиктор NS-Img2D: {}", predictor));
+    }
+    if width == 0 || width > 8192 {
+        return Err(format!("Некорректная ширина NS-Img2D: {}", width));
+    }
+    if *pos + 9 > data.len() {
+        return Err("Повреждённый вложенный заголовок NS-Img2D".into());
+    }
+    let inner_mode = data[*pos + 8];
+    if inner_mode == 16 || inner_mode == 12 {
+        return Err("Рекурсивный блок NS-Img2D запрещён".into());
+    }
+    let transformed = decompress_block(data, pos)?;
+    if transformed.len() != orig_n {
+        return Err(format!(
+            "Несовпадение длины NS-Img2D: ожидалось {}, получено {}",
+            orig_n,
+            transformed.len()
+        ));
+    }
+    Ok(img16_2d_planar_decode(&transformed, is_be, predictor, width))
+}
+
 fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_rays: usize) -> Vec<u8> {
     let n = data.len();
     match mode {
@@ -940,12 +1030,19 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             // На обычных бинарных блоках (> 512 КБ) без x64/ARM64/Precomp/PDF/Float32/Byte-Shuffle сразу берём LZ-DualProb без траты времени на BWT!
             let is_arch = is_x64 || is_arm64;
             let is_pdf = n >= 8 && data[..n.min(64)].windows(5).any(|w| w == b"%PDF-");
+            let is_f32 = is_bin && !is_arch && is_float32_block(data);
+            let img16_plan = if is_bin && !is_arch && !is_f32 {
+                choose_img16_2d_plan(data)
+            } else {
+                None
+            };
             let run_bwt = !is_bin
                 || (n <= 524_288 && !is_arch)
                 || (has_precomp && !is_arch)
                 || (is_pdf && !is_arch)
                 || (!is_arch
-                    && (is_float32_block(data)
+                    && (is_f32
+                        || img16_plan.is_some()
                         || is_delta16_block(data)
                         || ((mode == CompressMode::Ultra || n <= 2 * 1024 * 1024)
                             && choose_byte_shuffle_stride(data) > 1)));
@@ -1000,8 +1097,23 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                     }
                 }
 
+                // NS-Img2D (mode = 16): 2D-префильтр для 16-битных изображений (LE/BE + MED/AVG/W + ZigZag + Planar)
+                let mut skip_regular_bwt = false;
+                if let Some(img_plan) = img16_plan {
+                    if let Some(p_img) = encode_img16_2d_payload(data, img_plan, num_rays) {
+                        if p_img.len() < best_len {
+                            best_mode = 16;
+                            best_len = p_img.len();
+                            best_owned = Some(p_img);
+                            if img_plan.predictor != IMG16_PRED_W {
+                                skip_regular_bwt = true;
+                            }
+                        }
+                    }
+                }
+
                 // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3.2 (AdapProb + Anchors)
-                if ns_text_plan.decision != NsTextDecision::PreferOnly || best_mode != 12 {
+                if !skip_regular_bwt && (ns_text_plan.decision != NsTextDecision::PreferOnly || best_mode != 12) {
                     let (filtered, flags, esc) = apply_bwt_prefilters(data);
                     let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
                     let (mut ns_mode, mut p_ns) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
@@ -1161,6 +1273,7 @@ fn decompress_block(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
         13 => decompress_block_bwt_ns_v4(payload, &mut inner_pos, n)?,
         14 => decompress_block_bwt_ns_v4_multiray(payload, &mut inner_pos, n)?,
         15 => crate::cm::decode_cm_payload(payload, &mut inner_pos, n)?,
+        16 => decompress_block_img16_2d(payload, &mut inner_pos, n)?,
         1 => decompress_block_bwt_ns_v1(payload, &mut inner_pos, n)?,
         _ => return Err(format!("Неизвестный режим блока: {}", mode)),
     };
@@ -1644,7 +1757,7 @@ where
             }
             match block[8] {
                 0 => stats.raw += 1,
-                1 | 3 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 => stats.bwt_ns += 1,
+                1 | 3 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 => stats.bwt_ns += 1,
                 2 => stats.lzp += 1,
                 4 => stats.lz += 1,
                 9 => stats.precomp += 1,
@@ -2894,5 +3007,91 @@ mod bwt_ns_v3_tests {
         let t = Instant::now();
         let (bwt_r, _, _) = bwt_encode_anchors(blk);
         println!("bwt_encode_anchors(raw 32M -> {} B): {:.1}ms", bwt_r.len(), t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn test_img16_2d_roundtrip_autodetect_and_guards() {
+        // 1. Точный битовый roundtrip всех комбинаций (LE/BE) x (MED/AVG/W) на нечётной длине с переполнениями
+        let mut edge = Vec::with_capacity(4097);
+        for i in 0..2048usize {
+            let v: u16 = match i % 5 {
+                0 => 0,
+                1 => 65535,
+                2 => 32768,
+                3 => (i as u16).wrapping_mul(257),
+                _ => 65535u16.wrapping_sub(i as u16 * 13),
+            };
+            edge.extend_from_slice(&v.to_le_bytes());
+        }
+        edge.push(0xA7); // нечётный хвост
+        for &is_be in &[false, true] {
+            for &pred in &[IMG16_PRED_MED, IMG16_PRED_AVG, IMG16_PRED_W] {
+                for &w in &[1u16, 64, 127, 512] {
+                    let enc = img16_2d_planar_encode(&edge, is_be, pred, w);
+                    let dec = img16_2d_planar_decode(&enc, is_be, pred, w);
+                    assert_eq!(dec, edge, "roundtrip mismatch is_be={is_be} pred={pred} w={w}");
+                }
+            }
+        }
+
+        // 2. Синтетическое 16-битное 2D-изображение 512x160 (BE, как mr):
+        // автодетект должен найти is_be=true, width=512, и mode=16 должен сжать лучше 1D delta16
+        let w_mr = 512usize;
+        let h_mr = 160usize;
+        let mut mr_sim = Vec::with_capacity(w_mr * h_mr * 2);
+        let mut st = 0x1234_5678u32;
+        for y in 0..h_mr {
+            for x in 0..w_mr {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = ((st >> 24) as i32 % 17) - 8;
+                // Плавный 2D-рельеф с резким вертикальным ребром (MED идеален!)
+                let base = if x > 180 && x < 340 && y > 30 && y < 130 {
+                    18000i32 + (x as i32) * 14 + (y as i32) * 22
+                } else {
+                    2000i32 + (x as i32) * 7 + (y as i32) * 9
+                };
+                let val = (base + noise).clamp(0, 65535) as u16;
+                mr_sim.extend_from_slice(&val.to_be_bytes());
+            }
+        }
+        let plan = choose_img16_2d_plan(&mr_sim).expect("should detect 16-bit 2D BE image");
+        assert!(plan.is_be, "expected BE detection");
+        assert_eq!(plan.width as usize, w_mr, "expected width=512, got {}", plan.width);
+        assert_ne!(plan.predictor, IMG16_PRED_W, "expected 2D predictor (MED/AVG)");
+
+        let (comp_norm, _) = compress_bytes_with_progress(&mr_sim, CompressMode::Auto, 4 * 1024 * 1024, |_, _, _, _| {});
+        let dec_norm = decompress_bytes_with_progress(&comp_norm, |_, _, _, _| {}).expect("normal decompress failed");
+        assert_eq!(dec_norm, mr_sim);
+
+        // Проверяем, что mode=16 реально использован и сильно лучше 1D W-дельты
+        let p_1d = encode_img16_2d_payload(
+            &mr_sim,
+            Img16Candidate { is_be: true, predictor: IMG16_PRED_W, width: 1 },
+            1,
+        )
+        .unwrap();
+        assert!(
+            comp_norm.len() < p_1d.len(),
+            "2D NS-Img2D ({}) should beat 1D W-delta ({})",
+            comp_norm.len(),
+            p_1d.len()
+        );
+
+        // 3. Защита декодера от битых заголовков
+        let mut p = 0usize;
+        assert!(decompress_block_img16_2d(&[], &mut p, 10).is_err());
+        let mut p = 0usize;
+        assert!(decompress_block_img16_2d(&[0x80, 0x00, 0x02], &mut p, 10).is_err()); // неизвестные флаги
+        let mut p = 0usize;
+        assert!(decompress_block_img16_2d(&[0x06, 0x00, 0x02], &mut p, 10).is_err()); // predictor=3
+        let mut p = 0usize;
+        assert!(decompress_block_img16_2d(&[0x00, 0x00, 0x00], &mut p, 10).is_err()); // width=0
+        let mut p = 0usize;
+        assert!(decompress_block_img16_2d(&[0x00, 0x01, 0x20], &mut p, 10).is_err()); // width=8193
+        // Рекурсивный mode=16 внутри mode=16
+        let mut bad_rec = vec![0x00, 0x40, 0x00];
+        bad_rec.extend_from_slice(&wrap_block(4, 16, &[0, 0, 0, 0]));
+        let mut p = 0usize;
+        assert!(decompress_block_img16_2d(&bad_rec, &mut p, 4).is_err());
     }
 }

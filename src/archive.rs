@@ -1267,21 +1267,38 @@ pub fn ensure_distinct_paths(input_path: &Path, output_path: &Path) -> Result<()
 /// Атомарно записывает байты в `output_path`, гарантируя отсутствие совпадения с `input_path`,
 /// отсутствие ссылок/junction в родительской папке и сохранность существующего файла при ошибке.
 pub fn write_atomic_distinct_file(input_path: &Path, output_path: &Path, data: &[u8]) -> Result<(), String> {
-    ensure_distinct_paths(input_path, output_path)?;
+    write_atomic_distinct_with(Some(input_path), output_path, |w| {
+        w.write_all(data)
+            .map_err(|e| format!("Ошибка записи {}: {}", output_path.display(), e))
+    })
+}
+
+pub fn write_atomic_distinct_with<F, T>(
+    input_path: Option<&Path>,
+    output_path: &Path,
+    write_fn: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<T, String>,
+{
+    if let Some(inp) = input_path {
+        ensure_distinct_paths(inp, output_path)?;
+    }
     if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         ensure_dir_chain_no_symlinks(parent)?;
         fs::create_dir_all(win_long_path(parent))
             .map_err(|e| format!("Не удалось создать папку {}: {}", parent.display(), e))?;
     }
-    let (tmp, mut out_f) = TempFileGuard::create(output_path)
+    let (tmp, out_f) = TempFileGuard::create(output_path)
         .map_err(|e| format!("Не удалось создать временный файл для {}: {}", output_path.display(), e))?;
-    out_f
-        .write_all(data)
+    let mut bw = BufWriter::with_capacity(256 * 1024, out_f);
+    let val = write_fn(&mut bw)?;
+    bw.flush()
         .map_err(|e| format!("Ошибка записи {}: {}", output_path.display(), e))?;
-    out_f.flush().map_err(|e| e.to_string())?;
-    drop(out_f);
+    drop(bw);
     tmp.commit(output_path)
-        .map_err(|e| format!("Не удалось сохранить {}: {}", output_path.display(), e))
+        .map_err(|e| format!("Не удалось сохранить {}: {}", output_path.display(), e))?;
+    Ok(val)
 }
 
 fn move_existing_to_backup(target: &Path, backup_anchor: &Path) -> io::Result<Option<PathBuf>> {

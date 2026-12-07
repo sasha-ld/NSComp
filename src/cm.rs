@@ -19,6 +19,8 @@ pub(crate) const CM_PREF_NONE: u8 = 0;
 pub(crate) const CM_PREF_X64: u8 = 1;
 pub(crate) const CM_PREF_ARM64: u8 = 2;
 const CM_V2_FLAG: u8 = 0x80;
+const CM_V2_STRIPED: u8 = 0x20;
+const CM_STRIPE_MIN_LEN: usize = 8 * 1024 * 1024;
 
 /// Компактная таблица переходов 256 состояний битовой истории `(n0, n1)` в стиле PAQ/LPAQ.
 /// Каждое состояние кодирует число наблюдений 0 и 1 с экспоненциальным затуханием при смене бита.
@@ -236,23 +238,26 @@ impl StateMap {
     fn predict(&mut self, state: u8) -> u16 {
         let s = state as usize;
         self.last_state = s;
-        ((self.t[s] >> 14) as u16).clamp(1, 4095)
+        // Инвариант: p16 всегда в 16..=65520, поэтому (t[s] >> 14) строго в 1..=4095.
+        unsafe { (*self.t.get_unchecked(s) >> 14) as u16 }
     }
 
     #[inline(always)]
     fn update(&mut self, bit: bool) {
         let s = self.last_state;
-        let v = self.t[s];
+        let v = unsafe { *self.t.get_unchecked(s) };
         let mut cnt = v & 1023;
         let p = v >> 10; // 16-bit [0..65535]
         let target = if bit { 65535u32 } else { 0u32 };
         let err = target as i32 - p as i32;
-        let rate = STATE_RATE_LUT[(cnt as usize).min(511)];
+        let rate = unsafe { *STATE_RATE_LUT.get_unchecked((cnt as usize) & 511) };
         let new_p = (p as i32 + ((err * rate) >> 10)).clamp(16, 65520) as u32;
         if cnt < 511 {
             cnt += 1;
         }
-        self.t[s] = (new_p << 10) | cnt;
+        unsafe {
+            *self.t.get_unchecked_mut(s) = (new_p << 10) | cnt;
+        }
     }
 }
 
@@ -281,6 +286,29 @@ impl NibbleContextMap {
         }
     }
 
+    /// Программная предвыборка 64-байтной кэш-линии бакета для скрытия задержек L3/RAM.
+    #[inline(always)]
+    fn prefetch(&self, h: u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let base = ((h as usize) & self.bucket_mask) << 6;
+            core::arch::x86_64::_mm_prefetch(
+                self.data.as_ptr().add(base) as *const i8,
+                core::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+        #[cfg(target_arch = "x86")]
+        unsafe {
+            let base = ((h as usize) & self.bucket_mask) << 6;
+            core::arch::x86::_mm_prefetch(
+                self.data.as_ptr().add(base) as *const i8,
+                core::arch::x86::_MM_HINT_T0,
+            );
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let _ = h;
+    }
+
     /// Ищет или выделяет 16-байтный слот для хэша `h` (вызывается на `bpos == 0` и `bpos == 4`).
     #[inline(always)]
     fn select_nibble(&mut self, h: u64) {
@@ -290,58 +318,63 @@ impl NibbleContextMap {
         if tag == 0 {
             tag = 1;
         }
-        let d = &mut self.data;
-        // Проверяем 4 слота в одной 64-байтной кэш-линии
-        if d[base] == tag {
-            self.cur_slot_off = base;
-            return;
-        }
-        if d[base + 16] == tag {
-            self.cur_slot_off = base + 16;
-            return;
-        }
-        if d[base + 32] == tag {
-            self.cur_slot_off = base + 32;
-            return;
-        }
-        if d[base + 48] == tag {
-            self.cur_slot_off = base + 48;
-            return;
-        }
-        // Вытесняем пустой или наименее «зрелый» слот (по состоянию корневого бита slot[1])
-        let mut victim = base;
-        let mut min_prio = u32::MAX;
-        for k in 0..4usize {
-            let off = base + (k << 4);
-            if d[off] == 0 {
-                victim = off;
-                break;
+        // Инвариант: data.len() == (bucket_mask + 1) * 64, поэтому base + 63 < data.len().
+        unsafe {
+            let ptr = self.data.as_mut_ptr().add(base);
+            if *ptr == tag {
+                self.cur_slot_off = base;
+                return;
             }
-            let pr = d[off + 1] as u32;
-            if pr < min_prio {
-                min_prio = pr;
-                victim = off;
+            if *ptr.add(16) == tag {
+                self.cur_slot_off = base + 16;
+                return;
             }
+            if *ptr.add(32) == tag {
+                self.cur_slot_off = base + 32;
+                return;
+            }
+            if *ptr.add(48) == tag {
+                self.cur_slot_off = base + 48;
+                return;
+            }
+            // Вытесняем пустой или наименее «зрелый» слот (по состоянию корневого бита slot[1])
+            let mut victim_rel = 0usize;
+            let mut min_prio = u32::MAX;
+            for k in 0..4usize {
+                let rel = k << 4;
+                if *ptr.add(rel) == 0 {
+                    victim_rel = rel;
+                    break;
+                }
+                let pr = *ptr.add(rel + 1) as u32;
+                if pr < min_prio {
+                    min_prio = pr;
+                    victim_rel = rel;
+                }
+            }
+            let vp = ptr.add(victim_rel);
+            core::ptr::write_unaligned(vp as *mut u64, 0);
+            core::ptr::write_unaligned(vp.add(8) as *mut u64, 0);
+            *vp = tag;
+            self.cur_slot_off = base + victim_rel;
         }
-        d[victim] = tag;
-        // Обнуляем 15 состояний нового слота
-        d[victim + 1..victim + 16].fill(0);
-        self.cur_slot_off = victim;
     }
 
     /// Предсказывает текущий бит по индексу в полубайтовом дереве (`nibble_idx` в `1..=15`).
     #[inline(always)]
     fn predict(&mut self, nibble_idx: usize) -> u16 {
         self.cur_nibble_idx = nibble_idx;
-        let st = self.data[self.cur_slot_off + nibble_idx];
+        let st = unsafe { *self.data.get_unchecked(self.cur_slot_off + (nibble_idx & 15)) };
         self.sm.predict(st)
     }
 
     #[inline(always)]
     fn update(&mut self, bit: bool) {
-        let pos = self.cur_slot_off + self.cur_nibble_idx;
-        let st = self.data[pos] as usize;
-        self.data[pos] = STATE_TABLE[st][bit as usize];
+        let pos = self.cur_slot_off + (self.cur_nibble_idx & 15);
+        unsafe {
+            let cell = self.data.get_unchecked_mut(pos);
+            *cell = *STATE_TABLE.get_unchecked(*cell as usize).get_unchecked(bit as usize);
+        }
         self.sm.update(bit);
     }
 }
@@ -364,14 +397,18 @@ impl DirectContextMap {
 
     #[inline(always)]
     fn predict(&mut self, idx: usize) -> u16 {
+        debug_assert!(idx < self.states.len());
         self.last_idx = idx;
-        self.sm.predict(self.states[idx])
+        let st = unsafe { *self.states.get_unchecked(idx) };
+        self.sm.predict(st)
     }
 
     #[inline(always)]
     fn update(&mut self, bit: bool) {
-        let st = self.states[self.last_idx] as usize;
-        self.states[self.last_idx] = STATE_TABLE[st][bit as usize];
+        unsafe {
+            let cell = self.states.get_unchecked_mut(self.last_idx);
+            *cell = *STATE_TABLE.get_unchecked(*cell as usize).get_unchecked(bit as usize);
+        }
         self.sm.update(bit);
     }
 }
@@ -1250,6 +1287,33 @@ impl MatchModelV2 {
     }
 
     #[inline(always)]
+    fn prefetch(&self, buf: &[u8], pos: usize) {
+        if pos < 8 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let h4 = hash4_at(buf, pos) & self.mask4;
+            let h6 = hash6_at(buf, pos) & self.mask6;
+            let h8 = hash8_at(buf, pos) & self.mask8;
+            core::arch::x86_64::_mm_prefetch(
+                self.head4.as_ptr().add(h4) as *const i8,
+                core::arch::x86_64::_MM_HINT_T0,
+            );
+            core::arch::x86_64::_mm_prefetch(
+                self.head6.as_ptr().add(h6) as *const i8,
+                core::arch::x86_64::_MM_HINT_T0,
+            );
+            core::arch::x86_64::_mm_prefetch(
+                self.head8.as_ptr().add(h8) as *const i8,
+                core::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (buf, pos);
+    }
+
+    #[inline(always)]
     fn on_byte(&mut self, buf: &[u8], pos: usize) {
         if pos < 8 {
             self.match_len = 0;
@@ -1384,6 +1448,7 @@ impl MatchModelV2 {
 
 const N_MODELS_V2: usize = 16;
 
+#[repr(C, align(32))]
 #[derive(Clone, Copy)]
 struct LogMix16 {
     w: [i32; N_MODELS_V2],
@@ -1428,6 +1493,59 @@ impl LogMix16 {
         for i in 0..N_MODELS_V2 {
             self.w[i] = (self.w[i] + ((err * xs[i]) >> 9)).clamp(-512 << 10, 2048 << 10);
         }
+    }
+
+    /// Бит-точная AVX2-версия `LogMix16::predict` (100% идентична скалярной арифметике).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn predict_avx2(&self, lut: &LogLut, xs: &[i32; N_MODELS_V2]) -> u16 {
+        use core::arch::x86_64::*;
+        let wp = self.w.as_ptr() as *const __m256i;
+        let xp = xs.as_ptr() as *const __m256i;
+        let w0 = _mm256_load_si256(wp);
+        let w1 = _mm256_load_si256(wp.add(1));
+        let x0 = _mm256_loadu_si256(xp);
+        let x1 = _mm256_loadu_si256(xp.add(1));
+
+        let p0_ev = _mm256_mul_epi32(w0, x0);
+        let p0_od = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w0), _mm256_srli_epi64::<32>(x0));
+        let p1_ev = _mm256_mul_epi32(w1, x1);
+        let p1_od = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w1), _mm256_srli_epi64::<32>(x1));
+
+        let s = _mm256_add_epi64(_mm256_add_epi64(p0_ev, p0_od), _mm256_add_epi64(p1_ev, p1_od));
+        let lo = _mm256_castsi256_si128(s);
+        let hi = _mm256_extracti128_si256::<1>(s);
+        let s2 = _mm_add_epi64(lo, hi);
+        let acc = _mm_cvtsi128_si64(s2) + _mm_cvtsi128_si64(_mm_unpackhi_epi64(s2, s2));
+        lut.squash((acc >> 20) as i32)
+    }
+
+    /// Бит-точная AVX2-версия `LogMix16::update` (8 весов за итерацию).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn update_avx2(&mut self, bit: bool, p_mix: u16, xs: &[i32; N_MODELS_V2]) {
+        use core::arch::x86_64::*;
+        let err = ((bit as i32) << 12) - (p_mix as i32);
+        let err_v = _mm256_set1_epi32(err);
+        let min_v = _mm256_set1_epi32(-512 << 10);
+        let max_v = _mm256_set1_epi32(2048 << 10);
+
+        let wp = self.w.as_mut_ptr() as *mut __m256i;
+        let xp = xs.as_ptr() as *const __m256i;
+
+        let w0 = _mm256_load_si256(wp);
+        let x0 = _mm256_loadu_si256(xp);
+        let d0 = _mm256_srai_epi32::<9>(_mm256_mullo_epi32(err_v, x0));
+        let n0 = _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(w0, d0)));
+        _mm256_store_si256(wp, n0);
+
+        let w1 = _mm256_load_si256(wp.add(1));
+        let x1 = _mm256_loadu_si256(xp.add(1));
+        let d1 = _mm256_srai_epi32::<9>(_mm256_mullo_epi32(err_v, x1));
+        let n1 = _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(w1, d1)));
+        _mm256_store_si256(wp.add(1), n1);
     }
 }
 
@@ -1591,7 +1709,7 @@ impl CmEngineV2 {
 
     #[inline(always)]
     fn on_byte_start(&mut self, buf: &[u8], pos: usize) {
-        self.matcher.on_byte(buf, pos);
+        self.matcher.prefetch(buf, pos);
 
         let p1 = self.prev1 as u64;
         let p2 = self.prev2 as u64;
@@ -1647,8 +1765,24 @@ impl CmEngineV2 {
             };
         }
 
+        // Пакетная предвыборка всех 12 бакетов (MLP): кэш-промахи перекрываются с matcher.on_byte!
+        self.o2.prefetch(self.h2);
+        self.o3.prefetch(self.h3);
+        self.o4.prefetch(self.h4);
+        self.o5.prefetch(self.h5);
+        self.o6.prefetch(self.h6);
+        self.o8_rec_d.prefetch(self.h_o8d);
+        self.sp13.prefetch(self.h_sp13);
+        self.sp24.prefetch(self.h_sp24);
+        self.word1.prefetch(self.h_w1);
+        self.word2.prefetch(self.h_w2);
+        self.wskip_rec2d.prefetch(self.h_wsk);
+        self.col_tag.prefetch(self.h_col);
+
+        self.matcher.on_byte(buf, pos);
+
         let o2_idx = ((self.prev2 as usize) << 8) | (self.prev1 as usize);
-        self.icm_byte = self.icm2_last[o2_idx] as usize;
+        self.icm_byte = unsafe { *self.icm2_last.get_unchecked(o2_idx) as usize };
 
         self.o2.select_nibble(self.h2);
         self.o3.select_nibble(self.h3);
@@ -1667,18 +1801,44 @@ impl CmEngineV2 {
     #[inline(always)]
     fn on_nibble_mid(&mut self, hi_nibble: u8) {
         let salt = ((hi_nibble as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.o2.select_nibble(self.h2 ^ salt);
-        self.o3.select_nibble(self.h3 ^ salt);
-        self.o4.select_nibble(self.h4 ^ salt);
-        self.o5.select_nibble(self.h5 ^ salt);
-        self.o6.select_nibble(self.h6 ^ salt);
-        self.o8_rec_d.select_nibble(self.h_o8d ^ salt);
-        self.sp13.select_nibble(self.h_sp13 ^ salt);
-        self.sp24.select_nibble(self.h_sp24 ^ salt);
-        self.word1.select_nibble(self.h_w1 ^ salt);
-        self.word2.select_nibble(self.h_w2 ^ salt);
-        self.wskip_rec2d.select_nibble(self.h_wsk ^ salt);
-        self.col_tag.select_nibble(self.h_col ^ salt);
+        let h2 = self.h2 ^ salt;
+        let h3 = self.h3 ^ salt;
+        let h4 = self.h4 ^ salt;
+        let h5 = self.h5 ^ salt;
+        let h6 = self.h6 ^ salt;
+        let h_o8d = self.h_o8d ^ salt;
+        let h_sp13 = self.h_sp13 ^ salt;
+        let h_sp24 = self.h_sp24 ^ salt;
+        let h_w1 = self.h_w1 ^ salt;
+        let h_w2 = self.h_w2 ^ salt;
+        let h_wsk = self.h_wsk ^ salt;
+        let h_col = self.h_col ^ salt;
+
+        self.o2.prefetch(h2);
+        self.o3.prefetch(h3);
+        self.o4.prefetch(h4);
+        self.o5.prefetch(h5);
+        self.o6.prefetch(h6);
+        self.o8_rec_d.prefetch(h_o8d);
+        self.sp13.prefetch(h_sp13);
+        self.sp24.prefetch(h_sp24);
+        self.word1.prefetch(h_w1);
+        self.word2.prefetch(h_w2);
+        self.wskip_rec2d.prefetch(h_wsk);
+        self.col_tag.prefetch(h_col);
+
+        self.o2.select_nibble(h2);
+        self.o3.select_nibble(h3);
+        self.o4.select_nibble(h4);
+        self.o5.select_nibble(h5);
+        self.o6.select_nibble(h6);
+        self.o8_rec_d.select_nibble(h_o8d);
+        self.sp13.select_nibble(h_sp13);
+        self.sp24.select_nibble(h_sp24);
+        self.word1.select_nibble(h_w1);
+        self.word2.select_nibble(h_w2);
+        self.wskip_rec2d.select_nibble(h_wsk);
+        self.col_tag.select_nibble(h_col);
     }
 
     #[inline(always)]
@@ -1734,7 +1894,7 @@ impl CmEngineV2 {
     }
 
     #[inline(always)]
-    fn predict_bit(
+    fn predict_bit_scalar(
         &mut self,
         lut: &LogLut,
         bpos: usize,
@@ -1771,20 +1931,24 @@ impl CmEngineV2 {
         let mb_ctx = c0 & 255;
         let mc_ctx = ((((self.prev1 >> 3) as usize) << 3) | bpos) & 255;
 
-        let pa = self.mix_a[ma_ctx].predict(lut, &xs);
-        let pb = self.mix_b[mb_ctx].predict(lut, &xs);
-        let pc = self.mix_c[mc_ctx].predict(lut, &xs);
+        let (pa, pb, pc, p_meta, mxs, s1_ctx, s2_ctx, p_final, i1, f1, i2, f2) = unsafe {
+            let pa = self.mix_a.get_unchecked(ma_ctx).predict(lut, &xs);
+            let pb = self.mix_b.get_unchecked(mb_ctx).predict(lut, &xs);
+            let pc = self.mix_c.get_unchecked(mc_ctx).predict(lut, &xs);
 
+            let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
+            let (p_meta, mxs) = self.mix_meta.get_unchecked(meta_ctx).predict(lut, [pa, pb, pc]);
+
+            let s1_ctx = ((pcls << 8) | (c0 & 255)) & 1023;
+            let (p_s1, i1, f1) = self.sse1.get_unchecked(s1_ctx).refine(lut, p_meta);
+            let p1 = (((p_meta as u32) + (p_s1 as u32) * 3) >> 2).clamp(1, 4095) as u16;
+
+            let s2_ctx = (((self.prev1 as usize) << 4) | (nibble_idx & 15)) & 4095;
+            let (p_s2, i2, f2) = self.sse2.get_unchecked(s2_ctx).refine(lut, p1);
+            let p_final = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
+            (pa, pb, pc, p_meta, mxs, s1_ctx, s2_ctx, p_final, i1, f1, i2, f2)
+        };
         let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
-        let (p_meta, mxs) = self.mix_meta[meta_ctx].predict(lut, [pa, pb, pc]);
-
-        let s1_ctx = ((pcls << 8) | (c0 & 255)) & 1023;
-        let (p_s1, i1, f1) = self.sse1[s1_ctx].refine(lut, p_meta);
-        let p1 = (((p_meta as u32) + (p_s1 as u32) * 3) >> 2).clamp(1, 4095) as u16;
-
-        let s2_ctx = (((self.prev1 as usize) << 4) | (nibble_idx & 15)) & 4095;
-        let (p_s2, i2, f2) = self.sse2[s2_ctx].refine(lut, p1);
-        let p_final = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
 
         BitPredStateV2 {
             p_final,
@@ -1808,7 +1972,7 @@ impl CmEngineV2 {
     }
 
     #[inline(always)]
-    fn update_bit(&mut self, bpos: usize, bit: bool, st: &BitPredStateV2) {
+    fn update_bit_scalar(&mut self, bpos: usize, bit: bool, st: &BitPredStateV2) {
         self.o0.update(bit);
         self.o1.update(bit);
         self.o2.update(bit);
@@ -1826,13 +1990,121 @@ impl CmEngineV2 {
         self.col_tag.update(bit);
         self.matcher.update(bpos, bit);
 
-        self.mix_a[st.ma_ctx].update(bit, st.pa, &st.xs);
-        self.mix_b[st.mb_ctx].update(bit, st.pb, &st.xs);
-        self.mix_c[st.mc_ctx].update(bit, st.pc, &st.xs);
-        self.mix_meta[st.meta_ctx].update(bit, st.p_meta, st.mxs);
+        unsafe {
+            self.mix_a.get_unchecked_mut(st.ma_ctx).update(bit, st.pa, &st.xs);
+            self.mix_b.get_unchecked_mut(st.mb_ctx).update(bit, st.pb, &st.xs);
+            self.mix_c.get_unchecked_mut(st.mc_ctx).update(bit, st.pc, &st.xs);
+            self.mix_meta.get_unchecked_mut(st.meta_ctx).update(bit, st.p_meta, st.mxs);
 
-        self.sse1[st.s1_ctx].update(bit, st.i1, st.f1);
-        self.sse2[st.s2_ctx].update(bit, st.i2, st.f2);
+            self.sse1.get_unchecked_mut(st.s1_ctx).update(bit, st.i1, st.f1);
+            self.sse2.get_unchecked_mut(st.s2_ctx).update(bit, st.i2, st.f2);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn predict_bit_avx2(
+        &mut self,
+        lut: &LogLut,
+        bpos: usize,
+        c0: usize,
+        nibble_idx: usize,
+    ) -> BitPredStateV2 {
+        let ps = [
+            self.o0.predict(c0),
+            self.o1.predict(((self.prev1 as usize) << 8) | c0),
+            self.o2.predict(nibble_idx),
+            self.o3.predict(nibble_idx),
+            self.o4.predict(nibble_idx),
+            self.o5.predict(nibble_idx),
+            self.o6.predict(nibble_idx),
+            self.o8_rec_d.predict(nibble_idx),
+            self.sp13.predict(nibble_idx),
+            self.sp24.predict(nibble_idx),
+            self.word1.predict(nibble_idx),
+            self.word2.predict(nibble_idx),
+            self.wskip_rec2d.predict(nibble_idx),
+            self.icm2.predict((self.icm_byte << 8) | c0),
+            self.col_tag.predict(nibble_idx),
+            self.matcher.predict(bpos),
+        ];
+
+        let mut xs = [0i32; N_MODELS_V2];
+        for i in 0..N_MODELS_V2 {
+            xs[i] = lut.stretch(ps[i]);
+        }
+
+        let pcls = cm_ch_class(self.prev1);
+        let mlb = self.matcher.len_bucket();
+        let ma_ctx = ((mlb << 5) | (pcls << 3) | bpos) & 255;
+        let mb_ctx = c0 & 255;
+        let mc_ctx = ((((self.prev1 >> 3) as usize) << 3) | bpos) & 255;
+
+        let pa = self.mix_a.get_unchecked(ma_ctx).predict_avx2(lut, &xs);
+        let pb = self.mix_b.get_unchecked(mb_ctx).predict_avx2(lut, &xs);
+        let pc = self.mix_c.get_unchecked(mc_ctx).predict_avx2(lut, &xs);
+
+        let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
+        let (p_meta, mxs) = self.mix_meta.get_unchecked(meta_ctx).predict(lut, [pa, pb, pc]);
+
+        let s1_ctx = ((pcls << 8) | (c0 & 255)) & 1023;
+        let (p_s1, i1, f1) = self.sse1.get_unchecked(s1_ctx).refine(lut, p_meta);
+        let p1 = (((p_meta as u32) + (p_s1 as u32) * 3) >> 2).clamp(1, 4095) as u16;
+
+        let s2_ctx = (((self.prev1 as usize) << 4) | (nibble_idx & 15)) & 4095;
+        let (p_s2, i2, f2) = self.sse2.get_unchecked(s2_ctx).refine(lut, p1);
+        let p_final = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
+
+        BitPredStateV2 {
+            p_final,
+            ma_ctx,
+            mb_ctx,
+            mc_ctx,
+            meta_ctx,
+            pa,
+            pb,
+            pc,
+            p_meta,
+            xs,
+            mxs,
+            s1_ctx,
+            s2_ctx,
+            i1,
+            f1,
+            i2,
+            f2,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn update_bit_avx2(&mut self, bpos: usize, bit: bool, st: &BitPredStateV2) {
+        self.o0.update(bit);
+        self.o1.update(bit);
+        self.o2.update(bit);
+        self.o3.update(bit);
+        self.o4.update(bit);
+        self.o5.update(bit);
+        self.o6.update(bit);
+        self.o8_rec_d.update(bit);
+        self.sp13.update(bit);
+        self.sp24.update(bit);
+        self.word1.update(bit);
+        self.word2.update(bit);
+        self.wskip_rec2d.update(bit);
+        self.icm2.update(bit);
+        self.col_tag.update(bit);
+        self.matcher.update(bpos, bit);
+
+        self.mix_a.get_unchecked_mut(st.ma_ctx).update_avx2(bit, st.pa, &st.xs);
+        self.mix_b.get_unchecked_mut(st.mb_ctx).update_avx2(bit, st.pb, &st.xs);
+        self.mix_c.get_unchecked_mut(st.mc_ctx).update_avx2(bit, st.pc, &st.xs);
+        self.mix_meta.get_unchecked_mut(st.meta_ctx).update(bit, st.p_meta, st.mxs);
+
+        self.sse1.get_unchecked_mut(st.s1_ctx).update(bit, st.i1, st.f1);
+        self.sse2.get_unchecked_mut(st.s2_ctx).update(bit, st.i2, st.f2);
     }
 }
 
@@ -1855,26 +2127,109 @@ pub(crate) fn cm_sample_size(sample: &[u8]) -> Option<usize> {
     cm_sample_size_pref(sample, CM_PREF_NONE, true)
 }
 
+/// Детерминированно вычисляет границы полос (stripes) длиной `orig_n`, выровненные по `record_len`.
+fn compute_cm_stripes(orig_n: usize, num_stripes: usize, record_len: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(num_stripes);
+    let align = if record_len > 0 { record_len } else { 1 };
+    let mut start = 0usize;
+    for s in 0..num_stripes {
+        let end = if s + 1 == num_stripes {
+            orig_n
+        } else {
+            let raw = (orig_n * (s + 1)) / num_stripes;
+            let aligned = (raw / align) * align;
+            aligned.clamp(start, orig_n)
+        };
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+fn encode_cm_payload_v2_striped(
+    data: &[u8],
+    mem_level: u8,
+    pref: u8,
+    rec_code: u8,
+    num_stripes: usize,
+    parallel: bool,
+) -> Option<Vec<u8>> {
+    let record_len = decode_record_len_v2(rec_code);
+    let ranges = compute_cm_stripes(data.len(), num_stripes, record_len);
+    let stripes: Vec<Option<Vec<u8>>> = if parallel && num_stripes > 1 {
+        std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(num_stripes);
+            for &(a, b) in &ranges {
+                let slice = &data[a..b];
+                handles.push(sc.spawn(move || encode_cm_v2_raw_stream(slice, mem_level, record_len)));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        })
+    } else {
+        ranges
+            .iter()
+            .map(|&(a, b)| encode_cm_v2_raw_stream(&data[a..b], mem_level, record_len))
+            .collect()
+    };
+
+    let mut total_rc = 0usize;
+    for s in &stripes {
+        let bytes = s.as_ref()?;
+        total_rc += 4 + bytes.len();
+    }
+    let mut payload = Vec::with_capacity(3 + total_rc);
+    payload.push(CM_V2_FLAG | CM_V2_STRIPED | ((pref & 7) << 2) | (mem_level & 3));
+    payload.push(rec_code);
+    payload.push(num_stripes as u8);
+    for s in stripes {
+        let bytes = s?;
+        payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&bytes);
+    }
+    Some(payload)
+}
+
 /// Сжимает блок данных с помощью `NS-CM v2` и заданного префильтра.
-/// Формат payload v2: `[0x80 | (pref << 2) | mem_level] [record_len_code: u8] [rc_bytes...]`.
-pub(crate) fn encode_cm_payload_pref(data: &[u8], pref: u8, allow_record: bool) -> Option<Vec<u8>> {
+/// На блоках >= 8 МиБ детерминированно делит на 2 полосы (идентичный байтовый вывод на 1/2/4/8+ ядрах),
+/// распараллеливая кодирование и декодирование при `parallel = true`.
+pub(crate) fn encode_cm_payload_pref_par(
+    data: &[u8],
+    pref: u8,
+    allow_record: bool,
+    parallel: bool,
+) -> Option<Vec<u8>> {
     let n = data.len();
-    let mem_level: u8 = if n < 1024 * 1024 {
+    let num_stripes = if n >= CM_STRIPE_MIN_LEN { 2usize } else { 1usize };
+    let stripe_len = n / num_stripes;
+    let mem_level: u8 = if stripe_len < 1024 * 1024 {
         0
-    } else if n < 16 * 1024 * 1024 {
+    } else if stripe_len < 16 * 1024 * 1024 {
         1
     } else {
         2
     };
+    let encode_buf = |buf: &[u8]| -> Option<Vec<u8>> {
+        let rec_code = if allow_record { detect_record_len_v2(buf) } else { 0 };
+        if num_stripes > 1 {
+            encode_cm_payload_v2_striped(buf, mem_level, pref, rec_code, num_stripes, parallel)
+        } else {
+            encode_cm_payload_v2_with(buf, mem_level, pref, rec_code)
+        }
+    };
     if pref == CM_PREF_NONE {
-        let rec_code = if allow_record { detect_record_len_v2(data) } else { 0 };
-        encode_cm_payload_v2_with(data, mem_level, pref, rec_code)
+        encode_buf(data)
     } else {
         let mut filtered = data.to_vec();
         apply_cm_prefilter(&mut filtered, pref, true);
-        let rec_code = if allow_record { detect_record_len_v2(&filtered) } else { 0 };
-        encode_cm_payload_v2_with(&filtered, mem_level, pref, rec_code)
+        encode_buf(&filtered)
     }
+}
+
+pub(crate) fn encode_cm_payload_pref(data: &[u8], pref: u8, allow_record: bool) -> Option<Vec<u8>> {
+    encode_cm_payload_pref_par(data, pref, allow_record, true)
 }
 
 #[allow(dead_code)]
@@ -1882,37 +2237,217 @@ pub(crate) fn encode_cm_payload(data: &[u8]) -> Option<Vec<u8>> {
     encode_cm_payload_pref(data, CM_PREF_NONE, true)
 }
 
-fn encode_cm_payload_v2_with(data: &[u8], mem_level: u8, pref: u8, rec_code: u8) -> Option<Vec<u8>> {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_cm_v2_avx2(
+    data: &[u8],
+    eng: &mut CmEngineV2,
+    rc: &mut RangeEncoder,
+    lut: &LogLut,
+) -> bool {
     let n = data.len();
-    let lut = log_lut();
-    let record_len = decode_record_len_v2(rec_code);
-    let mut eng = CmEngineV2::new(mem_level, record_len);
-    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
-
     for pos in 0..n {
         if (pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
-            return None;
+            return false;
         }
         eng.on_byte_start(data, pos);
-        let b = data[pos];
+        let b = *data.get_unchecked(pos);
         let mut c0 = 1usize;
         let mut nib = 1usize;
-        for bpos in 0..8usize {
-            if bpos == 4 {
-                eng.on_nibble_mid((c0 & 15) as u8);
-                nib = 1;
-            }
+        for bpos in 0..4usize {
             let bit = ((b >> (7 - bpos)) & 1) != 0;
-            let st = eng.predict_bit(lut, bpos, c0, nib);
+            let st = eng.predict_bit_avx2(lut, bpos, c0, nib);
             rc.encode_bit(bit, st.p_final);
-            eng.update_bit(bpos, bit, &st);
+            eng.update_bit_avx2(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        eng.on_nibble_mid((c0 & 15) as u8);
+        nib = 1;
+        for bpos in 4..8usize {
+            let bit = ((b >> (7 - bpos)) & 1) != 0;
+            let st = eng.predict_bit_avx2(lut, bpos, c0, nib);
+            rc.encode_bit(bit, st.p_final);
+            eng.update_bit_avx2(bpos, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }
         eng.on_byte_end(b);
     }
+    true
+}
 
-    let rc_bytes = rc.finish();
+fn encode_cm_v2_scalar(
+    data: &[u8],
+    eng: &mut CmEngineV2,
+    rc: &mut RangeEncoder,
+    lut: &LogLut,
+) -> bool {
+    let n = data.len();
+    for pos in 0..n {
+        if (pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+            return false;
+        }
+        eng.on_byte_start(data, pos);
+        let b = data[pos];
+        let mut c0 = 1usize;
+        let mut nib = 1usize;
+        for bpos in 0..4usize {
+            let bit = ((b >> (7 - bpos)) & 1) != 0;
+            let st = eng.predict_bit_scalar(lut, bpos, c0, nib);
+            rc.encode_bit(bit, st.p_final);
+            eng.update_bit_scalar(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        eng.on_nibble_mid((c0 & 15) as u8);
+        nib = 1;
+        for bpos in 4..8usize {
+            let bit = ((b >> (7 - bpos)) & 1) != 0;
+            let st = eng.predict_bit_scalar(lut, bpos, c0, nib);
+            rc.encode_bit(bit, st.p_final);
+            eng.update_bit_scalar(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        eng.on_byte_end(b);
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_cm_v2_avx2(
+    orig_n: usize,
+    eng: &mut CmEngineV2,
+    rc: &mut RangeDecoder,
+    lut: &LogLut,
+    out: &mut Vec<u8>,
+) -> bool {
+    for cur_pos in 0..orig_n {
+        if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+            return false;
+        }
+        eng.on_byte_start(out, cur_pos);
+        let mut c0 = 1usize;
+        let mut nib = 1usize;
+        for bpos in 0..4usize {
+            let st = eng.predict_bit_avx2(lut, bpos, c0, nib);
+            let bit = rc.decode_bit(st.p_final);
+            eng.update_bit_avx2(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        eng.on_nibble_mid((c0 & 15) as u8);
+        nib = 1;
+        for bpos in 4..8usize {
+            let st = eng.predict_bit_avx2(lut, bpos, c0, nib);
+            let bit = rc.decode_bit(st.p_final);
+            eng.update_bit_avx2(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        let b = (c0 & 0xFF) as u8;
+        out.push(b);
+        eng.on_byte_end(b);
+    }
+    true
+}
+
+fn decode_cm_v2_scalar(
+    orig_n: usize,
+    eng: &mut CmEngineV2,
+    rc: &mut RangeDecoder,
+    lut: &LogLut,
+    out: &mut Vec<u8>,
+) -> bool {
+    for cur_pos in 0..orig_n {
+        if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+            return false;
+        }
+        eng.on_byte_start(out, cur_pos);
+        let mut c0 = 1usize;
+        let mut nib = 1usize;
+        for bpos in 0..4usize {
+            let st = eng.predict_bit_scalar(lut, bpos, c0, nib);
+            let bit = rc.decode_bit(st.p_final);
+            eng.update_bit_scalar(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        eng.on_nibble_mid((c0 & 15) as u8);
+        nib = 1;
+        for bpos in 4..8usize {
+            let st = eng.predict_bit_scalar(lut, bpos, c0, nib);
+            let bit = rc.decode_bit(st.p_final);
+            eng.update_bit_scalar(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        let b = (c0 & 0xFF) as u8;
+        out.push(b);
+        eng.on_byte_end(b);
+    }
+    true
+}
+
+fn encode_cm_v2_raw_stream(data: &[u8], mem_level: u8, record_len: usize) -> Option<Vec<u8>> {
+    let n = data.len();
+    let lut = log_lut();
+    let mut eng = CmEngineV2::new(mem_level, record_len);
+    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
+
+    let ok = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                unsafe { encode_cm_v2_avx2(data, &mut eng, &mut rc, lut) }
+            } else {
+                encode_cm_v2_scalar(data, &mut eng, &mut rc, lut)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            encode_cm_v2_scalar(data, &mut eng, &mut rc, lut)
+        }
+    };
+    if !ok {
+        return None;
+    }
+    Some(rc.finish())
+}
+
+fn decode_cm_v2_raw_stream(rc_bytes: &[u8], orig_n: usize, mem_level: u8, record_len: usize) -> Result<Vec<u8>, String> {
+    let mut rc = RangeDecoder::new(rc_bytes)?;
+    let lut = log_lut();
+    let mut eng = CmEngineV2::new(mem_level, record_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_n)
+        .map_err(|_| "Недостаточно памяти для распаковки NS-CM".to_string())?;
+
+    let ok = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                unsafe { decode_cm_v2_avx2(orig_n, &mut eng, &mut rc, lut, &mut out) }
+            } else {
+                decode_cm_v2_scalar(orig_n, &mut eng, &mut rc, lut, &mut out)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            decode_cm_v2_scalar(orig_n, &mut eng, &mut rc, lut, &mut out)
+        }
+    };
+    if !ok {
+        return Err("Операция отменена пользователем".into());
+    }
+    Ok(out)
+}
+
+fn encode_cm_payload_v2_with(data: &[u8], mem_level: u8, pref: u8, rec_code: u8) -> Option<Vec<u8>> {
+    let record_len = decode_record_len_v2(rec_code);
+    let rc_bytes = encode_cm_v2_raw_stream(data, mem_level, record_len)?;
     let mut payload = Vec::with_capacity(2 + rc_bytes.len());
     payload.push(CM_V2_FLAG | ((pref & 7) << 2) | (mem_level & 3));
     payload.push(rec_code);
@@ -2027,9 +2562,10 @@ pub(crate) fn decode_cm_payload(data: &[u8], pos: &mut usize, orig_n: usize) -> 
     *pos += 2;
 
     if (b0 & CM_V2_FLAG) != 0 {
-        if (b0 & 0x60) != 0 {
+        if (b0 & 0x40) != 0 {
             return Err(format!("Неизвестные флаги заголовка NS-CM v2: 0x{:02X}", b0));
         }
+        let is_striped = (b0 & CM_V2_STRIPED) != 0;
         let mem_level = b0 & 0x03;
         let pref = (b0 >> 2) & 0x07;
         if mem_level > 2 {
@@ -2039,38 +2575,60 @@ pub(crate) fn decode_cm_payload(data: &[u8], pos: &mut usize, orig_n: usize) -> 
             return Err(format!("Неизвестный префильтр NS-CM v2: {}", pref));
         }
         let record_len = decode_record_len_v2(b1);
-        let mut rc = RangeDecoder::new(&data[*pos..])?;
-        *pos = data.len();
-
-        let lut = log_lut();
-        let mut eng = CmEngineV2::new(mem_level, record_len);
-        let mut out = Vec::new();
-        out.try_reserve_exact(orig_n)
-            .map_err(|_| "Недостаточно памяти для распаковки NS-CM".to_string())?;
-
-        for cur_pos in 0..orig_n {
-            if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
-                return Err("Операция отменена пользователем".into());
+        let mut out = if is_striped {
+            if *pos >= data.len() {
+                return Err("Неожиданный конец заголовка полос NS-CM v2".into());
             }
-            eng.on_byte_start(&out, cur_pos);
-            let mut c0 = 1usize;
-            let mut nib = 1usize;
-            for bpos in 0..8usize {
-                if bpos == 4 {
-                    eng.on_nibble_mid((c0 & 15) as u8);
-                    nib = 1;
+            let num_stripes = data[*pos] as usize;
+            *pos += 1;
+            if !(2..=8).contains(&num_stripes) {
+                return Err(format!("Некорректное число полос NS-CM v2: {}", num_stripes));
+            }
+            let ranges = compute_cm_stripes(orig_n, num_stripes, record_len);
+            let mut stripe_slices: Vec<(&[u8], usize)> = Vec::with_capacity(num_stripes);
+            for &(a, b) in &ranges {
+                if *pos + 4 > data.len() {
+                    return Err("Повреждённая таблица длин полос NS-CM v2".into());
                 }
-                let st = eng.predict_bit(lut, bpos, c0, nib);
-                let bit = rc.decode_bit(st.p_final);
-                eng.update_bit(bpos, bit, &st);
-                c0 = (c0 << 1) | (bit as usize);
-                nib = (nib << 1) | (bit as usize);
+                let clen = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]) as usize;
+                *pos += 4;
+                if clen > data.len().saturating_sub(*pos) {
+                    return Err("Неожиданный конец полосы NS-CM v2".into());
+                }
+                stripe_slices.push((&data[*pos..*pos + clen], b - a));
+                *pos += clen;
             }
-            let b = (c0 & 0xFF) as u8;
-            out.push(b);
-            eng.on_byte_end(b);
-        }
-
+            let num_cpus = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
+            let decoded_parts: Vec<Result<Vec<u8>, String>> = if num_cpus >= 2 {
+                std::thread::scope(|sc| {
+                    let mut handles = Vec::with_capacity(num_stripes);
+                    for &(rc_part, slen) in &stripe_slices {
+                        handles.push(sc.spawn(move || decode_cm_v2_raw_stream(rc_part, slen, mem_level, record_len)));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| Err("Ошибка потока декодирования NS-CM".into())))
+                        .collect()
+                })
+            } else {
+                stripe_slices
+                    .iter()
+                    .map(|&(rc_part, slen)| decode_cm_v2_raw_stream(rc_part, slen, mem_level, record_len))
+                    .collect()
+            };
+            let mut joined = Vec::new();
+            joined
+                .try_reserve_exact(orig_n)
+                .map_err(|_| "Недостаточно памяти для распаковки NS-CM".to_string())?;
+            for part in decoded_parts {
+                joined.extend_from_slice(&part?);
+            }
+            joined
+        } else {
+            let rc_bytes = &data[*pos..];
+            *pos = data.len();
+            decode_cm_v2_raw_stream(rc_bytes, orig_n, mem_level, record_len)?
+        };
         apply_cm_prefilter(&mut out, pref, false);
         return Ok(out);
     }
@@ -2232,11 +2790,49 @@ mod tests {
         let mut p2 = 0usize;
         assert!(decode_cm_payload(&[0, 2, 0, 0, 0, 0], &mut p2, 10).is_err());
         let mut p3 = 0usize;
-        assert!(decode_cm_payload(&[0x80 | 0x20, 0, 0, 0, 0, 0], &mut p3, 10).is_err()); // reserved bits
+        assert!(decode_cm_payload(&[0x80 | 0x40, 0, 0, 0, 0, 0], &mut p3, 10).is_err()); // reserved bit 6
+        let mut p3b = 0usize;
+        assert!(decode_cm_payload(&[0x80 | CM_V2_STRIPED, 0, 1, 0, 0, 0, 0], &mut p3b, 10).is_err()); // invalid num_stripes=1
         let mut p4 = 0usize;
         assert!(decode_cm_payload(&[0x80 | (5 << 2), 0, 0, 0, 0, 0], &mut p4, 10).is_err()); // invalid pref
         let mut p5 = 0usize;
         assert!(decode_cm_payload(&[0x80 | 3, 0, 0, 0, 0, 0], &mut p5, 10).is_err()); // invalid mem_level
+    }
+
+    #[test]
+    fn test_cm_avx2_and_striped_determinism() {
+        let mut src = Vec::new();
+        for i in 0..300usize {
+            let line = format!(
+                "<entry id=\"{}\">Context mixing AVX2 vs scalar bit-exactness check: кириллица и код fn_name_{}.</entry>\n",
+                i, i % 19
+            );
+            src.extend_from_slice(line.as_bytes());
+        }
+        // 1. AVX2 и scalar обязаны давать побайтово идентичный сжатый поток!
+        let lut = log_lut();
+        let mut eng_sc = CmEngineV2::new(0, 0);
+        let mut rc_sc = RangeEncoder::with_capacity(src.len() / 2);
+        assert!(encode_cm_v2_scalar(&src, &mut eng_sc, &mut rc_sc, lut));
+        let sc_bytes = rc_sc.finish();
+
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let mut eng_av = CmEngineV2::new(0, 0);
+            let mut rc_av = RangeEncoder::with_capacity(src.len() / 2);
+            assert!(unsafe { encode_cm_v2_avx2(&src, &mut eng_av, &mut rc_av, lut) });
+            let av_bytes = rc_av.finish();
+            assert_eq!(av_bytes, sc_bytes, "AVX2 and scalar NS-CM v2 must be 100% bit-identical!");
+        }
+
+        // 2. 2-полосный режим обязан давать побайтово идентичный поток при parallel=false и parallel=true!
+        let st_seq = encode_cm_payload_v2_striped(&src, 0, CM_PREF_NONE, 0, 2, false).unwrap();
+        let st_par = encode_cm_payload_v2_striped(&src, 0, CM_PREF_NONE, 0, 2, true).unwrap();
+        assert_eq!(st_seq, st_par, "Striped NS-CM must be 100% deterministic across thread counts!");
+        let mut pos = 0usize;
+        let dec = decode_cm_payload(&st_par, &mut pos, src.len()).unwrap();
+        assert_eq!(pos, st_par.len());
+        assert_eq!(dec, src);
     }
 
     #[test]

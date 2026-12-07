@@ -2,9 +2,12 @@
 use nscomp::archive;
 use nscomp::codec::{self, BlockStats, CompressMode};
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+const STREAM_SINGLE_FILE_THRESHOLD: u64 = 256 * 1024 * 1024;
 
 fn format_blocks(st: BlockStats) -> String {
     let mut parts = Vec::new();
@@ -28,11 +31,11 @@ fn print_usage() {
     println!("  nscomp l  <archive> [-p PASS]                                                  Показать содержимое (.nsc/.zip/.7z/.tar.gz)");
     println!("  nscomp x  <archive> <dest_dir> [file_or_dir...] [-p PASS]                      Извлечь архив (или выбранные пути через seek)");
     println!();
-    println!("Одиночный файл (сырой поток NS12, обратная совместимость с NS11):");
-    println!("  nscomp c  <in> <out.nsc> [-m fast|normal|ultra] [-b MB]   Сжать (пресет: fast / normal / ultra)");
-    println!("  nscomp cn <in> <out.nsc> [-b MB]                          Сжать (Максимум: BWT-NS + Ultra)");
-    println!("  nscomp cf <in> <out.nsc> [-b MB]                          Сжать (Быстрый LZP-4)");
-    println!("  nscomp d  <in.nsc> <out>                                  Распаковать одиночный файл");
+    println!("Одиночный файл (NS12 / потоковый NS1F для >256 МБ и stdin/stdout '-'):");
+    println!("  nscomp c  <in|-> <out.nsc|-> [-m fast|normal|ultra] [-b MB]   Сжать (пресет: fast / normal / ultra)");
+    println!("  nscomp cn <in|-> <out.nsc|-> [-b MB]                          Сжать (Максимум: BWT-NS + Ultra)");
+    println!("  nscomp cf <in|-> <out.nsc|-> [-b MB]                          Сжать (Быстрый LZP-4)");
+    println!("  nscomp d  <in.nsc|-> <out|->                                  Распаковать одиночный файл или поток");
     println!("  nscomp t  <in> [-m fast|normal|ultra] [-b MB]             Тест сжатия и 100% проверки");
     println!("  -m MODE                                                   Пресет скорости: fast | normal (по умолч.) | ultra");
     println!("  -b MB                                                     Размер блока 1..64 МБ (по умолч.: fast=4, normal=32, ultra=64)");
@@ -238,77 +241,160 @@ fn main() {
                 print_usage();
                 std::process::exit(1);
             }
-            let in_path = Path::new(positional[1]);
-            let out_path = Path::new(positional[2]);
-            if let Err(e) = archive::ensure_distinct_paths(in_path, out_path) {
-                eprintln!("Ошибка: {}", e);
-                std::process::exit(1);
+            let in_arg = positional[1];
+            let out_arg = positional[2];
+            let in_is_stdin = in_arg == "-";
+            let out_is_stdout = out_arg == "-";
+            let in_path = Path::new(in_arg);
+            let out_path = Path::new(out_arg);
+            if !in_is_stdin && !out_is_stdout {
+                if let Err(e) = archive::ensure_distinct_paths(in_path, out_path) {
+                    eprintln!("Ошибка: {}", e);
+                    std::process::exit(1);
+                }
             }
             let mode = match cmd {
                 "cn" => CompressMode::BwtNs,
                 "cf" => CompressMode::Lzp,
                 _ => preset_mode,
             };
-            let data = match fs::read(in_path) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("Ошибка чтения {}: {}", in_path.display(), e);
-                    std::process::exit(1);
+            let use_framed_stream = if in_is_stdin {
+                true
+            } else {
+                match fs::metadata(in_path) {
+                    Ok(m) => m.len() > STREAM_SINGLE_FILE_THRESHOLD,
+                    Err(e) => {
+                        eprintln!("Ошибка чтения {}: {}", in_path.display(), e);
+                        std::process::exit(1);
+                    }
                 }
             };
             let t0 = Instant::now();
-            let (comp, stats) =
-                codec::compress_bytes_with_progress(&data, mode, block_size, |_, _, _, _| {});
+            let (in_len, out_len, stats) = if use_framed_stream {
+                let chunk_size = (block_size.saturating_mul(4))
+                    .clamp(64 * 1024 * 1024, STREAM_SINGLE_FILE_THRESHOLD as usize);
+                let run_with_reader = |r: &mut dyn io::Read| -> Result<(u64, u64, BlockStats), String> {
+                    if out_is_stdout {
+                        let stdout = io::stdout();
+                        let mut bw = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+                        codec::compress_stream_framed(r, &mut bw, mode, block_size, chunk_size)
+                    } else {
+                        let inp_opt = if in_is_stdin { None } else { Some(in_path) };
+                        archive::write_atomic_distinct_with(inp_opt, out_path, |bw| {
+                            codec::compress_stream_framed(r, bw, mode, block_size, chunk_size)
+                        })
+                    }
+                };
+                let res = if in_is_stdin {
+                    let stdin = io::stdin();
+                    let mut br = BufReader::with_capacity(256 * 1024, stdin.lock());
+                    run_with_reader(&mut br)
+                } else {
+                    match File::open(in_path) {
+                        Ok(f) => {
+                            let mut br = BufReader::with_capacity(256 * 1024, f);
+                            run_with_reader(&mut br)
+                        }
+                        Err(e) => Err(format!("Ошибка чтения {}: {}", in_path.display(), e)),
+                    }
+                };
+                match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Ошибка: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let data = match fs::read(in_path) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("Ошибка чтения {}: {}", in_path.display(), e);
+                        std::process::exit(1);
+                    }
+                };
+                let (comp, stats) =
+                    codec::compress_bytes_with_progress(&data, mode, block_size, |_, _, _, _| {});
+                if out_is_stdout {
+                    let stdout = io::stdout();
+                    let mut lock = stdout.lock();
+                    if let Err(e) = lock.write_all(&comp).and_then(|_| lock.flush()) {
+                        eprintln!("Ошибка записи stdout: {}", e);
+                        std::process::exit(1);
+                    }
+                } else if let Err(e) = archive::write_atomic_distinct_file(in_path, out_path, &comp) {
+                    eprintln!("Ошибка: {}", e);
+                    std::process::exit(1);
+                }
+                (data.len() as u64, comp.len() as u64, stats)
+            };
             let dt = t0.elapsed().as_secs_f64();
-            if let Err(e) = archive::write_atomic_distinct_file(in_path, out_path, &comp) {
-                eprintln!("Ошибка: {}", e);
-                std::process::exit(1);
-            }
-
-            let ratio = if data.is_empty() { 0.0 } else { comp.len() as f64 / data.len() as f64 * 100.0 };
-            let bpb = if data.is_empty() { 0.0 } else { comp.len() as f64 * 8.0 / data.len() as f64 };
-            let speed = (data.len() as f64 / 1_048_576.0) / dt.max(0.0001);
-            println!(
+            let ratio = if in_len == 0 { 0.0 } else { out_len as f64 / in_len as f64 * 100.0 };
+            let bpb = if in_len == 0 { 0.0 } else { out_len as f64 * 8.0 / in_len as f64 };
+            let speed = (in_len as f64 / 1_048_576.0) / dt.max(0.0001);
+            let msg = format!(
                 "Сжато [{}]: {} -> {} байт ({:.2}%, {:.3} бит/байт) за {:.1} мс ({:.1} МБ/с) [блоки: {}]",
-                cmd, data.len(), comp.len(), ratio, bpb, dt * 1000.0, speed, format_blocks(stats)
+                cmd, in_len, out_len, ratio, bpb, dt * 1000.0, speed, format_blocks(stats)
             );
+            if out_is_stdout { eprintln!("{}", msg); } else { println!("{}", msg); }
         }
         "d" => {
             if positional.len() < 3 {
                 print_usage();
                 std::process::exit(1);
             }
-            let in_path = Path::new(positional[1]);
-            let out_path = Path::new(positional[2]);
-            if let Err(e) = archive::ensure_distinct_paths(in_path, out_path) {
-                eprintln!("Ошибка: {}", e);
-                std::process::exit(1);
-            }
-            let data = match fs::read(in_path) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("Ошибка чтения {}: {}", in_path.display(), e);
+            let in_arg = positional[1];
+            let out_arg = positional[2];
+            let in_is_stdin = in_arg == "-";
+            let out_is_stdout = out_arg == "-";
+            let in_path = Path::new(in_arg);
+            let out_path = Path::new(out_arg);
+            if !in_is_stdin && !out_is_stdout {
+                if let Err(e) = archive::ensure_distinct_paths(in_path, out_path) {
+                    eprintln!("Ошибка: {}", e);
                     std::process::exit(1);
                 }
-            };
+            }
             let t0 = Instant::now();
-            let dec = match codec::decompress_bytes_with_progress(&data, |_, _, _, _| {}) {
-                Ok(d) => d,
+            let run_with_reader = |r: &mut dyn io::Read| -> Result<(u64, u64), String> {
+                if out_is_stdout {
+                    let stdout = io::stdout();
+                    let mut bw = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+                    codec::decompress_stream_auto(r, &mut bw)
+                } else {
+                    let inp_opt = if in_is_stdin { None } else { Some(in_path) };
+                    archive::write_atomic_distinct_with(inp_opt, out_path, |bw| {
+                        codec::decompress_stream_auto(r, bw)
+                    })
+                }
+            };
+            let res = if in_is_stdin {
+                let stdin = io::stdin();
+                let mut br = BufReader::with_capacity(256 * 1024, stdin.lock());
+                run_with_reader(&mut br)
+            } else {
+                match File::open(in_path) {
+                    Ok(f) => {
+                        let mut br = BufReader::with_capacity(256 * 1024, f);
+                        run_with_reader(&mut br)
+                    }
+                    Err(e) => Err(format!("Ошибка чтения {}: {}", in_path.display(), e)),
+                }
+            };
+            let (in_len, out_len) = match res {
+                Ok(v) => v,
                 Err(e) => {
                     eprintln!("Ошибка распаковки: {}", e);
                     std::process::exit(1);
                 }
             };
             let dt = t0.elapsed().as_secs_f64();
-            if let Err(e) = archive::write_atomic_distinct_file(in_path, out_path, &dec) {
-                eprintln!("Ошибка: {}", e);
-                std::process::exit(1);
-            }
-            let speed = (dec.len() as f64 / 1_048_576.0) / dt.max(0.0001);
-            println!(
+            let speed = (out_len as f64 / 1_048_576.0) / dt.max(0.0001);
+            let msg = format!(
                 "Распаковано: {} -> {} байт за {:.1} мс ({:.1} МБ/с)",
-                data.len(), dec.len(), dt * 1000.0, speed
+                in_len, out_len, dt * 1000.0, speed
             );
+            if out_is_stdout { eprintln!("{}", msg); } else { println!("{}", msg); }
         }
         "t" | "tn" | "tf" => {
             let mode = match cmd {

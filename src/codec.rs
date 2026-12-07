@@ -71,6 +71,7 @@ pub fn total_system_ram_bytes() -> u64 {
 
 pub const MAGIC_V11: &[u8; 4] = b"NS11";
 pub const MAGIC: &[u8; 4] = b"NS12";
+pub const MAGIC_FRAMED: &[u8; 4] = b"NS1F";
 pub const NUM_CAP: usize = 3;
 pub(crate) const CANCEL_CHECK_INTERVAL: usize = 64 * 1024;
 #[allow(dead_code)]
@@ -492,6 +493,201 @@ enum CmPlan {
     BothRawAndNsText,
 }
 
+struct EarlyCmProbe {
+    chosen_pref: u8,
+    cm_raw_len: usize,
+    cm_txt_len: Option<usize>,
+    ref_len: usize,
+    sample_len: usize,
+}
+
+/// Единая 2-срезовая проба 256 КиБ (`1/3` и `2/3` блока) в `Ultra` для крупных блоков (`>= 2 МиБ`).
+/// Позволяет:
+/// 1) при явном доминировании `NS-CM` (`<= 95%` от лучшего не-CM кандидата) сразу уйти в `NS-CM` без
+///    холостых полных проходов `LZ-DP` / `BCJ-Planar` / `BWT-NS`;
+/// 2) при явном проигрыше (`> 106%`) не тратить время на повторную пробу в конце;
+/// 3) в пограничном случае переиспользовать результат без повторного прогона пробы.
+fn run_ultra_early_cm_probe(
+    data: &[u8],
+    is_bin: bool,
+    is_x64: bool,
+    is_arm64: bool,
+    can_ns_text: bool,
+    lz_level: u8,
+    allow_inner_par: bool,
+) -> Option<EarlyCmProbe> {
+    let n = data.len();
+    if n < 2 * 1024 * 1024 || is_cancelled() {
+        return None;
+    }
+    let part = CM_SAMPLE_LEN / 2; // 128 KiB × 2 = 256 KiB
+    let mut sample = Vec::with_capacity(CM_SAMPLE_LEN);
+    for k in [1usize, 2] {
+        let start = ((n / 3) * k).saturating_sub(part / 2).min(n - part);
+        sample.extend_from_slice(&data[start..start + part]);
+    }
+    let pref = if is_x64 {
+        crate::cm::CM_PREF_X64
+    } else if is_arm64 {
+        crate::cm::CM_PREF_ARM64
+    } else {
+        crate::cm::CM_PREF_NONE
+    };
+
+    let eval_cm = |s: &[u8]| -> Option<(u8, usize, Option<usize>)> {
+        let cm_none = crate::cm::cm_sample_size_pref(s, crate::cm::CM_PREF_NONE, true)?;
+        if is_cancelled() {
+            return None;
+        }
+        let (chosen_pref, cm_raw) = if pref != crate::cm::CM_PREF_NONE {
+            match crate::cm::cm_sample_size_pref(s, pref, true) {
+                Some(pl) if pl < cm_none => (pref, pl),
+                _ => (crate::cm::CM_PREF_NONE, cm_none),
+            }
+        } else {
+            (crate::cm::CM_PREF_NONE, cm_none)
+        };
+        if is_cancelled() {
+            return None;
+        }
+        let cm_txt = if can_ns_text {
+            crate::ns_text::encode_ns_text_with_order(s, false).and_then(|enc_s| {
+                if is_cancelled() {
+                    return None;
+                }
+                let inner = crate::cm::cm_sample_size_pref(&enc_s.data, crate::cm::CM_PREF_NONE, false)?;
+                let dict_est = (enc_s.dict_bytes.len() / 3).saturating_mul(s.len()) / n.max(1);
+                Some(inner.saturating_add(dict_est))
+            })
+        } else {
+            None
+        };
+        Some((chosen_pref, cm_raw, cm_txt))
+    };
+
+    let eval_ref = |s: &[u8]| -> Option<usize> {
+        if is_cancelled() {
+            return None;
+        }
+        if is_bin {
+            let mut best = encode_lz_dp_payload_level(s, lz_level).len();
+            if is_cancelled() {
+                return None;
+            }
+            let (filtered, flags, _) = apply_bwt_prefilters(s);
+            let (bwt, primary) = bwt_encode(&filtered);
+            if is_cancelled() {
+                return None;
+            }
+            let num_cap = if (flags & 0x38) == 0 {
+                if (flags & 2) != 0 { 0usize } else { 2usize }
+            } else {
+                3usize
+            };
+            let bwt_len = encode_bwt_ns_v32_payload(&bwt, primary, &[], num_cap).len();
+            if bwt_len < best {
+                best = bwt_len;
+            }
+            Some(best)
+        } else {
+            let (filtered, flags, _) = apply_bwt_prefilters(s);
+            let (bwt, primary) = bwt_encode(&filtered);
+            if is_cancelled() {
+                return None;
+            }
+            let num_cap = if (flags & 0x38) == 0 {
+                if (flags & 2) != 0 { 0usize } else { 2usize }
+            } else {
+                3usize
+            };
+            let mut best = encode_bwt_ns_v32_payload(&bwt, primary, &[], num_cap).len();
+            if (flags & 2) != 0 && (flags & 0x38) == 0 {
+                let (bwt0, prim0) = bwt_encode(s);
+                if is_cancelled() {
+                    return None;
+                }
+                let r0 = encode_bwt_ns_v32_payload(&bwt0, prim0, &[], 2).len();
+                if r0 < best {
+                    best = r0;
+                }
+            }
+            if can_ns_text {
+                if let Some(enc_s) = crate::ns_text::encode_ns_text_with_order(s, false) {
+                    if is_cancelled() {
+                        return None;
+                    }
+                    let (ft, flt, _) = apply_bwt_prefilters(&enc_s.data);
+                    let (bt, pt) = bwt_encode(&ft);
+                    let ct = if (flt & 0x38) == 0 { if (flt & 2) != 0 { 0 } else { 2 } } else { 3 };
+                    let dict_est = (enc_s.dict_bytes.len() / 3).saturating_mul(s.len()) / n.max(1);
+                    let nst = encode_bwt_ns_v32_payload(&bt, pt, &[], ct).len().saturating_add(dict_est);
+                    if nst < best {
+                        best = nst;
+                    }
+                }
+            }
+            Some(best)
+        }
+    };
+
+    let (cm_res, ref_res) = if allow_inner_par {
+        std::thread::scope(|sc| {
+            let s_ref = sample.as_slice();
+            let h_cm = sc.spawn(move || eval_cm(s_ref));
+            let r = eval_ref(s_ref);
+            let c = h_cm.join().ok().flatten();
+            (c, r)
+        })
+    } else {
+        (eval_cm(&sample), eval_ref(&sample))
+    };
+
+    let (chosen_pref, cm_raw_len, cm_txt_len) = cm_res?;
+    let ref_len = ref_res?;
+    Some(EarlyCmProbe {
+        chosen_pref,
+        cm_raw_len,
+        cm_txt_len,
+        ref_len,
+        sample_len: sample.len(),
+    })
+}
+
+fn decide_cm_plan_from_probe(
+    probe: &EarlyCmProbe,
+    n: usize,
+    best_len: usize,
+    best_mode: u8,
+) -> CmPlan {
+    let best_cm_len = probe.cm_txt_len.map_or(probe.cm_raw_len, |t| probe.cm_raw_len.min(t));
+    let promising = if matches!(best_mode, 4 | 5 | 6) {
+        let expected_best = ((best_len as u128) * (probe.sample_len as u128) / (n as u128)) as usize;
+        let ref_len = probe.ref_len.min(expected_best.saturating_mul(110) / 100);
+        best_cm_len.saturating_mul(100) <= ref_len.saturating_mul(104)
+    } else {
+        best_cm_len.saturating_mul(100) <= probe.ref_len.saturating_mul(106)
+    };
+    if !promising {
+        return CmPlan::Skip;
+    }
+    match probe.cm_txt_len {
+        Some(txt_len) => {
+            if txt_len.saturating_mul(100) < probe.cm_raw_len.saturating_mul(99) {
+                CmPlan::NsText
+            } else if probe.cm_raw_len.saturating_mul(100) < txt_len.saturating_mul(99) {
+                CmPlan::Raw(probe.chosen_pref)
+            } else if n <= 4 * 1024 * 1024 {
+                CmPlan::BothRawAndNsText
+            } else if txt_len <= probe.cm_raw_len {
+                CmPlan::NsText
+            } else {
+                CmPlan::Raw(probe.chosen_pref)
+            }
+        }
+        None => CmPlan::Raw(probe.chosen_pref),
+    }
+}
+
 /// Быстрая проверка на выборке 256 КиБ, перспективен ли `NS-CM v2` (`mode = 15`,
 /// с опциональным BCJ-префильтром или поверх `NS-Text` `mode = 12`) в `Ultra`.
 fn cm_candidate_plan(
@@ -811,12 +1007,12 @@ fn wrap_ns_text_dict(dict_bytes: &[u8]) -> Vec<u8> {
     }
 }
 
-fn encode_ns_text_cm_payload(data: &[u8], suffix_sort: bool) -> Option<Vec<u8>> {
+fn encode_ns_text_cm_payload(data: &[u8], suffix_sort: bool, parallel: bool) -> Option<Vec<u8>> {
     let enc = crate::ns_text::encode_ns_text_with_order(data, suffix_sort)?;
     if is_cancelled() {
         return None;
     }
-    let p_cm = crate::cm::encode_cm_payload_pref(&enc.data, crate::cm::CM_PREF_NONE, false)?;
+    let p_cm = crate::cm::encode_cm_payload_pref_par(&enc.data, crate::cm::CM_PREF_NONE, false, parallel)?;
     let inner_block = wrap_block(enc.data.len(), 15, &p_cm);
     let dict_block = wrap_ns_text_dict(&enc.dict_bytes);
     let mut payload = Vec::with_capacity(dict_block.len() + inner_block.len());
@@ -995,7 +1191,13 @@ fn decompress_block_img16_2d(data: &[u8], pos: &mut usize, orig_n: usize) -> Res
     Ok(img16_2d_planar_decode(&transformed, is_be, predictor, width))
 }
 
-fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_rays: usize) -> Vec<u8> {
+fn compress_block_mode(
+    data: &[u8],
+    mode: CompressMode,
+    has_precomp: bool,
+    num_rays: usize,
+    allow_inner_par: bool,
+) -> Vec<u8> {
     let n = data.len();
     match mode {
         CompressMode::Lzp => {
@@ -1130,29 +1332,6 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             let is_bin = is_binary_block(data);
             let is_x64 = is_bin && e8e9_should_apply(data);
             let is_arm64 = is_bin && !is_x64 && arm64_should_apply(data);
-
-            // На бинарных блоках (exe/dll/pdb/таблицы) запускаем LZ-DualProb (Normal: cl=48; Ultra: cl=96 + head8 + Rep0-мостики)
-            let p_lz_dp = if is_bin {
-                Some(encode_lz_dp_payload_level(data, lz_level))
-            } else {
-                None
-            };
-
-            // На x86-64 / ARM64 коде дополнительно запускаем BCJ-Planar после дешёвого отсева по выборке
-            let bcj_margin = if mode == CompressMode::Ultra {
-                BCJ_SAMPLE_MARGIN_ULTRA_PCT
-            } else {
-                BCJ_SAMPLE_MARGIN_AUTO_PCT
-            };
-            let p_bcj_ns = if is_x64 && bcj_planar_candidate_promising(data, false, lz_level, bcj_margin) {
-                Some((5u8, encode_bcj_planar_bwt_ns_payload(data)))
-            } else if is_arm64 && bcj_planar_candidate_promising(data, true, lz_level, bcj_margin) {
-                Some((6u8, encode_arm64_bcj_planar_payload(data)))
-            } else {
-                None
-            };
-
-            // На обычных бинарных блоках (> 512 КБ) без x64/ARM64/Precomp/PDF/Float32/Byte-Shuffle сразу берём LZ-DualProb без траты времени на BWT!
             let is_arch = is_x64 || is_arm64;
             let is_pdf = n >= 8 && data[..n.min(64)].windows(5).any(|w| w == b"%PDF-");
             let is_f32 = is_bin && !is_arch && is_float32_block(data);
@@ -1161,6 +1340,85 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             } else {
                 None
             };
+            let ns_text_eligible = !is_bin && crate::ns_text::is_text_dict_candidate(data);
+
+            // В Ultra на крупных блоках (>= 2 МиБ) делаем единую быструю 2-срезовую пробу 256 КиБ ДО тяжёлых
+            // полных проходов LZ-DP / BCJ-Planar / BWT-NS: если NS-CM уверенно доминирует (<= 95% от эталона),
+            // сразу кодируем в NS-CM v2 (в 2 полосы параллельно на >= 8 МиБ), экономя десятки секунд!
+            let early_cm_probe = if mode == CompressMode::Ultra
+                && n >= 2 * 1024 * 1024
+                && gguf_cand.is_none()
+                && img16_plan.is_none()
+            {
+                run_ultra_early_cm_probe(data, is_bin, is_x64, is_arm64, ns_text_eligible, lz_level, allow_inner_par)
+            } else {
+                None
+            };
+            if let Some(ref probe) = early_cm_probe {
+                let best_cm_sample = probe.cm_txt_len.map_or(probe.cm_raw_len, |t| probe.cm_raw_len.min(t));
+                if best_cm_sample * 100 >= probe.sample_len * 5
+                    && best_cm_sample * 100 <= probe.sample_len * 92
+                    && best_cm_sample.saturating_mul(100) <= probe.ref_len.saturating_mul(95)
+                {
+                    let use_nstext = probe
+                        .cm_txt_len
+                        .map_or(false, |t| t <= probe.cm_raw_len);
+                    let cm_fast_res = if use_nstext {
+                        encode_ns_text_cm_payload(data, false, allow_inner_par).map(|p| (12u8, p))
+                    } else {
+                        crate::cm::encode_cm_payload_pref_par(data, probe.chosen_pref, true, allow_inner_par)
+                            .map(|p| (15u8, p))
+                    };
+                    if let Some((cm_mode, cm_buf)) = cm_fast_res {
+                        if cm_buf.len() < n {
+                            return wrap_block(n, cm_mode, &cm_buf);
+                        }
+                    }
+                    if is_cancelled() {
+                        return Vec::new();
+                    }
+                }
+            }
+
+            // На бинарных блоках (exe/dll/pdb/таблицы) запускаем LZ-DualProb (Normal: cl=48; Ultra: cl=96 + head8 + Rep0-мостики)
+            // и при необходимости BCJ-Planar — на свободных ядрах выполняем обе ветки параллельно!
+            let bcj_margin = if mode == CompressMode::Ultra {
+                BCJ_SAMPLE_MARGIN_ULTRA_PCT
+            } else {
+                BCJ_SAMPLE_MARGIN_AUTO_PCT
+            };
+            let run_bcj_x64 = is_x64 && bcj_planar_candidate_promising(data, false, lz_level, bcj_margin);
+            let run_bcj_arm = !run_bcj_x64 && is_arm64 && bcj_planar_candidate_promising(data, true, lz_level, bcj_margin);
+            let (p_lz_dp, p_bcj_ns) = if is_bin && (run_bcj_x64 || run_bcj_arm) && allow_inner_par {
+                std::thread::scope(|sc| {
+                    let h_bcj = sc.spawn(move || {
+                        if run_bcj_x64 {
+                            Some((5u8, encode_bcj_planar_bwt_ns_payload(data)))
+                        } else {
+                            Some((6u8, encode_arm64_bcj_planar_payload(data)))
+                        }
+                    });
+                    let p_lz = Some(encode_lz_dp_payload_level(data, lz_level));
+                    let p_bcj = h_bcj.join().ok().flatten();
+                    (p_lz, p_bcj)
+                })
+            } else {
+                let p_lz = if is_bin {
+                    Some(encode_lz_dp_payload_level(data, lz_level))
+                } else {
+                    None
+                };
+                let p_bcj = if run_bcj_x64 {
+                    Some((5u8, encode_bcj_planar_bwt_ns_payload(data)))
+                } else if run_bcj_arm {
+                    Some((6u8, encode_arm64_bcj_planar_payload(data)))
+                } else {
+                    None
+                };
+                (p_lz, p_bcj)
+            };
+
+            // На обычных бинарных блоках (> 512 КБ) без x64/ARM64/Precomp/PDF/Float32/Byte-Shuffle сразу берём LZ-DualProb без траты времени на BWT!
             let run_bwt = !is_bin
                 || (n <= 524_288 && !is_arch)
                 || (has_precomp && !is_arch)
@@ -1199,7 +1457,6 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             }
 
             let mut ns_text_suffix_sort = false;
-            let mut ns_text_eligible = false;
             if run_bwt && best_mode != 9 {
                 let p_lzp = encode_lzp_payload(data);
                 if p_lzp.len() < best_len {
@@ -1215,7 +1472,6 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                     NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true, suffix_sort: false, prefer_cap5: false }
                 };
                 ns_text_suffix_sort = ns_text_plan.suffix_sort;
-                ns_text_eligible = !is_bin && crate::ns_text::is_text_dict_candidate(data);
                 if ns_text_plan.decision != NsTextDecision::Skip {
                     if let Some(p_txt) = encode_ns_text_bwt_payload(data, num_rays, ns_text_plan) {
                         if p_txt.len() < best_len {
@@ -1243,43 +1499,68 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                     }
                 }
 
-                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v3.2 (AdapProb + Anchors)
+                // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v4 (AdapProb + Anchors)
                 if !skip_regular_bwt && (ns_text_plan.decision != NsTextDecision::PreferOnly || best_mode != 12) {
                     let (filtered, flags, esc) = apply_bwt_prefilters(data);
-                    let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
-                    let (mut ns_mode, mut p_ns) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
-
-                    // На текстах/JSON/XML с Pre-LZP также проверяем чистый BWT-NS v3 без Pre-LZP
-                    // (в Ultra — всегда, в Auto для блоков > 20 МиБ — после быстрой проверки по выборке 2×256 КиБ,
-                    // чтобы файлы вроде `nci` 33.5 МБ не теряли 25% сжатия из-за неудачного Pre-LZP).
-                    if (flags & 2) != 0
+                    let also_no_pre_lzp = (flags & 2) != 0
                         && (flags & 0x38) == 0
                         && (n <= 262_144
                             || ((mode == CompressMode::Ultra || n <= 20 * 1024 * 1024)
                                 && filtered.len() * 100 >= n * 15)
                             || (n > 20 * 1024 * 1024
                                 && filtered.len() * 100 >= n * 15
-                                && no_pre_lzp_promising(data)))
-                    {
+                                && no_pre_lzp_promising(data)));
+
+                    let (ns_mode, p_ns) = if also_no_pre_lzp && allow_inner_par {
                         let raw_flags = flags & 5;
-                        let base_buf = if (raw_flags & 4) != 0 {
-                            let mut b = data.to_vec();
-                            x64_filter_pass(&mut b, true);
-                            b
-                        } else if (raw_flags & 1) != 0 {
-                            let mut b = data.to_vec();
-                            e8e9_encode(&mut b);
-                            b
-                        } else {
-                            data.to_vec()
-                        };
-                        let (bwt0, prim0, anc0) = bwt_encode_anchors(&base_buf);
-                        let (m_ns0, p_ns0) = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, &anc0, num_rays);
-                        if p_ns0.len() < p_ns.len() {
-                            ns_mode = m_ns0;
-                            p_ns = p_ns0;
+                        let par_rays = (num_rays / 2).max(1);
+                        std::thread::scope(|sc| {
+                            let filt_ref = filtered.as_slice();
+                            let h_raw = sc.spawn(move || {
+                                let base_buf = if (raw_flags & 4) != 0 {
+                                    let mut b = data.to_vec();
+                                    x64_filter_pass(&mut b, true);
+                                    b
+                                } else if (raw_flags & 1) != 0 {
+                                    let mut b = data.to_vec();
+                                    e8e9_encode(&mut b);
+                                    b
+                                } else {
+                                    data.to_vec()
+                                };
+                                let (bwt0, prim0, anc0) = bwt_encode_anchors(&base_buf);
+                                encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, &anc0, par_rays)
+                            });
+                            let (bwt, primary, anchors) = bwt_encode_anchors(filt_ref);
+                            let (m1, p1) = encode_bwt_ns_v3_wrapped(flags, esc, filt_ref.len(), &bwt, primary, &anchors, par_rays);
+                            let (m0, p0) = h_raw.join().unwrap();
+                            if p0.len() < p1.len() { (m0, p0) } else { (m1, p1) }
+                        })
+                    } else {
+                        let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
+                        let (mut m, mut p) = encode_bwt_ns_v3_wrapped(flags, esc, filtered.len(), &bwt, primary, &anchors, num_rays);
+                        if also_no_pre_lzp {
+                            let raw_flags = flags & 5;
+                            let base_buf = if (raw_flags & 4) != 0 {
+                                let mut b = data.to_vec();
+                                x64_filter_pass(&mut b, true);
+                                b
+                            } else if (raw_flags & 1) != 0 {
+                                let mut b = data.to_vec();
+                                e8e9_encode(&mut b);
+                                b
+                            } else {
+                                data.to_vec()
+                            };
+                            let (bwt0, prim0, anc0) = bwt_encode_anchors(&base_buf);
+                            let (m_ns0, p_ns0) = encode_bwt_ns_v3_wrapped(raw_flags, 0, base_buf.len(), &bwt0, prim0, &anc0, num_rays);
+                            if p_ns0.len() < p.len() {
+                                m = m_ns0;
+                                p = p_ns0;
+                            }
                         }
-                    }
+                        (m, p)
+                    };
 
                     if p_ns.len() < best_len {
                         best_mode = ns_mode;
@@ -1314,25 +1595,29 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
             }
 
             // NS-CM v2 (mode = 15, с опциональным BCJ-префильтром или поверх NS-Text mode = 12):
-            // битовый Context-Mixing кодек (только в Ultra, после быстрой пробы 256 КиБ).
+            // переиспользуем early_cm_probe (без повторного прогона пробы!) или делаем пробу для < 2 МиБ.
             if mode == CompressMode::Ultra
                 && n >= 4096
                 && best_len * 100 >= n * 5
                 && best_len * 100 <= n * 92
             {
-                let cm_plan = cm_candidate_plan(
-                    data,
-                    best_len,
-                    best_mode,
-                    is_x64,
-                    is_arm64,
-                    ns_text_eligible,
-                    ns_text_suffix_sort,
-                );
+                let cm_plan = if let Some(ref probe) = early_cm_probe {
+                    decide_cm_plan_from_probe(probe, n, best_len, best_mode)
+                } else {
+                    cm_candidate_plan(
+                        data,
+                        best_len,
+                        best_mode,
+                        is_x64,
+                        is_arm64,
+                        ns_text_eligible,
+                        ns_text_suffix_sort,
+                    )
+                };
                 match cm_plan {
                     CmPlan::Skip => {}
                     CmPlan::Raw(pref) => {
-                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref(data, pref, true) {
+                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref_par(data, pref, true, allow_inner_par) {
                             if p_cm.len() < best_len {
                                 best_mode = 15;
                                 best_len = p_cm.len();
@@ -1341,23 +1626,30 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                         }
                     }
                     CmPlan::RawAndPref(pref) => {
-                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref(data, pref, true) {
-                            if p_cm.len() < best_len {
+                        let (r_pref, r_none) = if allow_inner_par {
+                            std::thread::scope(|sc| {
+                                let h = sc.spawn(move || {
+                                    crate::cm::encode_cm_payload_pref_par(data, pref, true, false)
+                                });
+                                let none = crate::cm::encode_cm_payload_pref_par(data, crate::cm::CM_PREF_NONE, true, false);
+                                (h.join().ok().flatten(), none)
+                            })
+                        } else {
+                            (
+                                crate::cm::encode_cm_payload_pref_par(data, pref, true, false),
+                                crate::cm::encode_cm_payload_pref_par(data, crate::cm::CM_PREF_NONE, true, false),
+                            )
+                        };
+                        for cand in [r_pref, r_none].into_iter().flatten() {
+                            if cand.len() < best_len {
                                 best_mode = 15;
-                                best_len = p_cm.len();
-                                best_owned = Some(p_cm);
-                            }
-                        }
-                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref(data, crate::cm::CM_PREF_NONE, true) {
-                            if p_cm.len() < best_len {
-                                best_mode = 15;
-                                best_len = p_cm.len();
-                                best_owned = Some(p_cm);
+                                best_len = cand.len();
+                                best_owned = Some(cand);
                             }
                         }
                     }
                     CmPlan::NsText => {
-                        if let Some(p_txt_cm) = encode_ns_text_cm_payload(data, ns_text_suffix_sort) {
+                        if let Some(p_txt_cm) = encode_ns_text_cm_payload(data, ns_text_suffix_sort, allow_inner_par) {
                             if p_txt_cm.len() < best_len {
                                 best_mode = 12;
                                 best_len = p_txt_cm.len();
@@ -1366,14 +1658,26 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                         }
                     }
                     CmPlan::BothRawAndNsText => {
-                        if let Some(p_txt_cm) = encode_ns_text_cm_payload(data, ns_text_suffix_sort) {
+                        let (r_txt, r_raw) = if allow_inner_par {
+                            std::thread::scope(|sc| {
+                                let h = sc.spawn(move || encode_ns_text_cm_payload(data, ns_text_suffix_sort, false));
+                                let raw = crate::cm::encode_cm_payload_pref_par(data, crate::cm::CM_PREF_NONE, true, false);
+                                (h.join().ok().flatten(), raw)
+                            })
+                        } else {
+                            (
+                                encode_ns_text_cm_payload(data, ns_text_suffix_sort, false),
+                                crate::cm::encode_cm_payload_pref_par(data, crate::cm::CM_PREF_NONE, true, false),
+                            )
+                        };
+                        if let Some(p_txt_cm) = r_txt {
                             if p_txt_cm.len() < best_len {
                                 best_mode = 12;
                                 best_len = p_txt_cm.len();
                                 best_owned = Some(p_txt_cm);
                             }
                         }
-                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref(data, crate::cm::CM_PREF_NONE, true) {
+                        if let Some(p_cm) = r_raw {
                             if p_cm.len() < best_len {
                                 best_mode = 15;
                                 best_len = p_cm.len();
@@ -1879,7 +2183,7 @@ where
 
         if total_blocks == 1 {
             let (b_start, c) = chunks[0];
-            let b = compress_block_mode(c, mode, block_has_precomp(b_start, c.len()), rays_per_block);
+            let b = compress_block_mode(c, mode, block_has_precomp(b_start, c.len()), rays_per_block, max_threads >= 2);
             if is_cancelled() {
                 return finish(Vec::new(), stats, false);
             }
@@ -1899,6 +2203,7 @@ where
                 max_threads
             };
             let workers = max_threads.min(ram_worker_cap).min(total_blocks).max(1);
+            let inner_par_per_block = workers < max_threads;
             let next_idx = AtomicUsize::new(0);
             let results: Vec<Mutex<Option<Vec<u8>>>> = (0..total_blocks).map(|_| Mutex::new(None)).collect();
             let chunks_ref = &chunks;
@@ -1921,7 +2226,13 @@ where
                             }
                             let (b_start, c) = chunks_ref[idx];
                             let r = if c.len() >= 1024 * 1024 { rays_per_block } else { 1usize };
-                            let res = compress_block_mode(c, mode, block_has_precomp_ref(b_start, c.len()), r);
+                            let res = compress_block_mode(
+                                c,
+                                mode,
+                                block_has_precomp_ref(b_start, c.len()),
+                                r,
+                                inner_par_per_block,
+                            );
                             *results_ref[idx].lock().unwrap() = Some(res);
                             report_completed_block(completed_ref, c.len(), (total_blocks, total_bytes), progress_cb);
                         }
@@ -2307,9 +2618,201 @@ where
     Ok(restored)
 }
 
+/// Читает ровно до `buf.len()` байт из `reader` (корректно склеивает частичные `read` из pipe/stdin).
+fn read_chunk_full<R: std::io::Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> Result<usize, String> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Ошибка чтения потока: {}", e)),
+        }
+    }
+    Ok(filled)
+}
+
+/// Потоковое фреймированное сжатие (`NS1F`): читает вход кусками по `chunk_size`,
+/// не загружая многогигабайтные одиночные файлы целиком в ОЗУ.
+/// Формат: `"NS1F"` + `[frame_len: u64 LE][NS12 frame]`... + `[0u64 LE]`.
+pub fn compress_stream_framed<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    mode: CompressMode,
+    block_size: usize,
+    chunk_size: usize,
+) -> Result<(u64, u64, BlockStats), String> {
+    let cap = chunk_size.max(64 * 1024);
+    let mut buf = vec![0u8; cap];
+    let mut total_in = 0u64;
+    let mut total_out = 4u64;
+    let mut total_stats = BlockStats::default();
+
+    writer
+        .write_all(MAGIC_FRAMED)
+        .map_err(|e| format!("Ошибка записи заголовка NS1F: {}", e))?;
+
+    loop {
+        if is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
+        let n = read_chunk_full(reader, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_in += n as u64;
+        let (comp, st) = compress_bytes_with_progress(&buf[..n], mode, block_size, |_, _, _, _| {});
+        if is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
+        total_stats.raw += st.raw;
+        total_stats.bwt_ns += st.bwt_ns;
+        total_stats.lzp += st.lzp;
+        total_stats.lz += st.lz;
+        total_stats.precomp += st.precomp;
+
+        let flen = comp.len() as u64;
+        writer
+            .write_all(&flen.to_le_bytes())
+            .and_then(|_| writer.write_all(&comp))
+            .map_err(|e| format!("Ошибка записи фрейма NS1F: {}", e))?;
+        total_out += 8 + flen;
+    }
+
+    writer
+        .write_all(&0u64.to_le_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("Ошибка завершения потока NS1F: {}", e))?;
+    total_out += 8;
+    Ok((total_in, total_out, total_stats))
+}
+
+/// Потоковая распаковка `NS1F` (кусок за куском с ограниченным ОЗУ) и обычных `NS12`/`NS11`.
+pub fn decompress_stream_auto<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(u64, u64), String> {
+    let mut magic = [0u8; 4];
+    let got = read_chunk_full(reader, &mut magic)?;
+    if got < 4 {
+        return Err("Слишком короткий сжатый поток (меньше 4 байт)".into());
+    }
+    if &magic == MAGIC_FRAMED {
+        const MAX_FRAME_LEN: usize = 1024 * 1024 * 1024;
+        let mut total_in = 4u64;
+        let mut total_out = 0u64;
+        let mut len_buf = [0u8; 8];
+        loop {
+            if is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
+            let r = read_chunk_full(reader, &mut len_buf)?;
+            if r < 8 {
+                return Err("Неожиданный конец заголовка фрейма NS1F".into());
+            }
+            total_in += 8;
+            let flen_u64 = u64::from_le_bytes(len_buf);
+            if flen_u64 == 0 {
+                let mut trailing = [0u8; 1];
+                if read_chunk_full(reader, &mut trailing)? != 0 {
+                    return Err("Лишние байты после завершающего маркера NS1F".into());
+                }
+                writer
+                    .flush()
+                    .map_err(|e| format!("Ошибка записи выходного потока: {}", e))?;
+                return Ok((total_in, total_out));
+            }
+            if flen_u64 > MAX_FRAME_LEN as u64 {
+                return Err(format!("Некорректный размер фрейма NS1F: {}", flen_u64));
+            }
+            let flen = flen_u64 as usize;
+            let mut frame = Vec::new();
+            frame
+                .try_reserve_exact(flen)
+                .map_err(|_| "Недостаточно памяти для чтения фрейма NS1F".to_string())?;
+            frame.resize(flen, 0);
+            if read_chunk_full(reader, &mut frame)? != flen {
+                return Err("Неожиданный конец сжатого фрейма NS1F".into());
+            }
+            total_in += flen_u64;
+            let dec = decompress_bytes_with_progress(&frame, |_, _, _, _| {})?;
+            writer
+                .write_all(&dec)
+                .map_err(|e| format!("Ошибка записи распакованных данных: {}", e))?;
+            total_out += dec.len() as u64;
+        }
+    }
+
+    // Обычный однофреймовый поток NS12 / NS11
+    let mut all = Vec::with_capacity(64 * 1024);
+    all.extend_from_slice(&magic);
+    reader
+        .read_to_end(&mut all)
+        .map_err(|e| format!("Ошибка чтения сжатого потока: {}", e))?;
+    let total_in = all.len() as u64;
+    let dec = decompress_bytes_with_progress(&all, |_, _, _, _| {})?;
+    let total_out = dec.len() as u64;
+    writer
+        .write_all(&dec)
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("Ошибка записи распакованных данных: {}", e))?;
+    Ok((total_in, total_out))
+}
+
 #[cfg(test)]
 mod bwt_ns_v3_tests {
     use super::*;
+
+    #[test]
+    fn test_framed_stream_roundtrip_and_guards() {
+        use std::io::Cursor;
+
+        // 1. Многофреймовый поток (chunk_size = 64 КиБ -> 4 фрейма)
+        let mut src = Vec::with_capacity(230_000);
+        for i in 0..4500usize {
+            src.extend_from_slice(format!("NS1F streaming frame test line {:05} — кириллица и JSON!\n", i).as_bytes());
+        }
+        let mut encoded = Vec::new();
+        let (in_b, out_b, _st) = compress_stream_framed(
+            &mut Cursor::new(&src),
+            &mut encoded,
+            CompressMode::Fast,
+            64 * 1024,
+            64 * 1024,
+        )
+        .expect("framed compress failed");
+        assert_eq!(in_b, src.len() as u64);
+        assert_eq!(out_b, encoded.len() as u64);
+        assert_eq!(&encoded[..4], MAGIC_FRAMED);
+        assert!(encoded.len() < src.len() / 2);
+
+        let mut decoded = Vec::new();
+        let (din, dout) = decompress_stream_auto(&mut Cursor::new(&encoded), &mut decoded).expect("framed decompress failed");
+        assert_eq!(din, encoded.len() as u64);
+        assert_eq!(dout, src.len() as u64);
+        assert_eq!(decoded, src);
+
+        // 2. Пустой поток
+        let mut empty_enc = Vec::new();
+        let (ei, _, _) = compress_stream_framed(&mut Cursor::new(&b""[..]), &mut empty_enc, CompressMode::Fast, 64 * 1024, 64 * 1024).unwrap();
+        assert_eq!(ei, 0);
+        let mut empty_dec = Vec::new();
+        let (_, edo) = decompress_stream_auto(&mut Cursor::new(&empty_enc), &mut empty_dec).unwrap();
+        assert_eq!(edo, 0);
+        assert!(empty_dec.is_empty());
+
+        // 3. Обычный NS12 тоже прозрачно распаковывается через decompress_stream_auto
+        let (ns12, _) = compress_bytes_with_progress(&src, CompressMode::Fast, 64 * 1024, |_, _, _, _| {});
+        let mut ns12_dec = Vec::new();
+        decompress_stream_auto(&mut Cursor::new(&ns12), &mut ns12_dec).unwrap();
+        assert_eq!(ns12_dec, src);
+
+        // 4. Защита от лишнего хвоста и обрыва
+        let mut bad_trail = encoded.clone();
+        bad_trail.push(0x99);
+        assert!(decompress_stream_auto(&mut Cursor::new(&bad_trail), &mut Vec::new()).is_err());
+        assert!(decompress_stream_auto(&mut Cursor::new(&encoded[..10]), &mut Vec::new()).is_err());
+    }
 
     #[test]
     fn test_bwt_ns_v2_and_v3_roundtrip() {

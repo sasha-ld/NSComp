@@ -286,47 +286,71 @@ fn try_sort_lms_parallel_2byte(data: &[u8], is_s_bits: &[u64]) -> Option<Vec<u32
         .map(|p| p.get())
         .unwrap_or(1)
         .min(8);
-    // На 1–2 ядрах накладные расходы 65536-корзинной сортировки не окупаются против линейного SA-IS
-    if num_threads < 4 {
+    // На 1 ядре используем линейный SA-IS; на 2–3 ядрах 2-байтная параллельная сортировка
+    // выгодна на крупных блоках (>= 1 МиБ), а на 4+ ядрах — уже от 128 КиБ.
+    if num_threads < 2 || (num_threads < 4 && raw_n < 1_048_576) {
         return None;
     }
-    #[inline(always)]
-    fn is_lms_fast(bits: &[u64], i: usize) -> bool {
-        let s_i = ((bits[i >> 6] >> (i & 63)) & 1) != 0;
-        let s_prev = ((bits[(i - 1) >> 6] >> ((i - 1) & 63)) & 1) != 0;
-        s_i && !s_prev
-    }
 
-    let mut counts = vec![0u32; 65_536];
+    let limit = raw_n.saturating_sub(1); // не-стоп LMS-позиции лежат в 1..limit
+    let num_words = (limit + 63) >> 6;
+    let mut offsets = vec![0u32; 65_537];
     let mut total_lms = 0usize;
-    // Не-стоп LMS-позиции всегда лежат в 1..=raw_n-2 (позиция raw_n-1 всегда L-типа)
-    for i in 1..raw_n.saturating_sub(1) {
-        if is_lms_fast(is_s_bits, i) {
+
+    // Пословный битскан LMS-позиций (`is_s[i] && !is_s[i - 1]`) через trailing_zeros
+    let mut prev_msb = 1u64; // позиция 0 никогда не LMS (маскируем бит 0 в слове 0)
+    for w in 0..num_words {
+        let cur = is_s_bits[w];
+        let mut lms_mask = cur & !((cur << 1) | prev_msb);
+        prev_msb = cur >> 63;
+        let base = w << 6;
+        if w + 1 == num_words {
+            let rem = limit - base;
+            if rem < 64 {
+                lms_mask &= (1u64 << rem) - 1;
+            }
+        }
+        while lms_mask != 0 {
+            let tz = lms_mask.trailing_zeros() as usize;
+            let i = base + tz;
             let key = ((data[i] as usize) << 8) | (data[i + 1] as usize);
-            counts[key] += 1;
+            offsets[key + 1] += 1;
             total_lms += 1;
+            lms_mask &= lms_mask - 1;
         }
     }
     if total_lms == 0 {
         return Some(Vec::new());
     }
 
-    let mut offsets = vec![0u32; 65_537];
     let mut sum = 0u32;
     for k in 0..65_536 {
-        offsets[k] = sum;
-        sum += counts[k];
+        sum += offsets[k + 1];
+        offsets[k + 1] = sum;
     }
-    offsets[65_536] = sum;
 
     let mut lms_buf = vec![0u32; total_lms];
     let mut write_pos = offsets[..65_536].to_vec();
-    for i in 1..raw_n.saturating_sub(1) {
-        if is_lms_fast(is_s_bits, i) {
+    prev_msb = 1u64;
+    for w in 0..num_words {
+        let cur = is_s_bits[w];
+        let mut lms_mask = cur & !((cur << 1) | prev_msb);
+        prev_msb = cur >> 63;
+        let base = w << 6;
+        if w + 1 == num_words {
+            let rem = limit - base;
+            if rem < 64 {
+                lms_mask &= (1u64 << rem) - 1;
+            }
+        }
+        while lms_mask != 0 {
+            let tz = lms_mask.trailing_zeros() as usize;
+            let i = base + tz;
             let key = ((data[i] as usize) << 8) | (data[i + 1] as usize);
             let dst = write_pos[key] as usize;
             lms_buf[dst] = i as u32;
             write_pos[key] += 1;
+            lms_mask &= lms_mask - 1;
         }
     }
     drop(write_pos);
@@ -337,7 +361,7 @@ fn try_sort_lms_parallel_2byte(data: &[u8], is_s_bits: &[u64]) -> Option<Vec<u32
     let mut b_start = 0usize;
     let mut acc = 0usize;
     for b in 0..65_536 {
-        acc += counts[b] as usize;
+        acc += (offsets[b + 1] - offsets[b]) as usize;
         if acc >= target_per_thread && ranges.len() + 1 < num_threads {
             ranges.push((b_start, b + 1));
             b_start = b + 1;
@@ -349,7 +373,6 @@ fn try_sort_lms_parallel_2byte(data: &[u8], is_s_bits: &[u64]) -> Option<Vec<u32
     }
 
     let aborted = AtomicBool::new(false);
-    let counts_ref = counts.as_slice();
     let offsets_ref = offsets.as_slice();
     let aborted_ref = &aborted;
 
@@ -365,9 +388,10 @@ fn try_sort_lms_parallel_2byte(data: &[u8], is_s_bits: &[u64]) -> Option<Vec<u32
                     if aborted_ref.load(Ordering::Relaxed) {
                         return;
                     }
-                    let c = counts_ref[b] as usize;
+                    let lo = offsets_ref[b] as usize;
+                    let c = offsets_ref[b + 1] as usize - lo;
                     if c > 1 {
-                        let s_lo = offsets_ref[b] as usize - elem_lo;
+                        let s_lo = lo - elem_lo;
                         mkqsort_lms_u64(data, &mut chunk[s_lo..s_lo + c], 2, aborted_ref);
                     }
                 }

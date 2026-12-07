@@ -857,6 +857,117 @@ mod tests {
     }
 
     #[test]
+    fn ns_gguf_q5k_q8_0_and_iq4xs_roundtrip() {
+        let mut rng = 0x51A7_9E37u32;
+        let mut next_u32 = || -> u32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            rng
+        };
+
+        // 1. Q5_K (176 Б/суперблок) с head=23, tail=41
+        let mut q5 = Vec::with_capacity(23 + 600 * 176 + 41);
+        q5.extend_from_slice(&[0x33u8; 23]);
+        for b in 0..600usize {
+            q5.push((b & 0xFF) as u8);
+            q5.push(0x28 + (b & 3) as u8);
+            q5.push(((b * 11) & 0xFF) as u8);
+            q5.push(0x24 + (b & 3) as u8);
+            for j in 0..12 {
+                q5.push(((b + j * 7) & 0x3F) as u8);
+            }
+            // qh[32] + qs[128] — гауссовы 5-битные веса 0..31 с пиком около 15..16
+            let mut qh = [0u8; 32];
+            let mut qs = [0u8; 128];
+            for g in 0..4 {
+                for k in 0..32 {
+                    let a = (next_u32() >> 27) & 31;
+                    let b1 = (next_u32() >> 27) & 31;
+                    let q_lo = ((a + b1) >> 1) as u8;
+                    let c = (next_u32() >> 27) & 31;
+                    let d1 = (next_u32() >> 27) & 31;
+                    let q_hi = ((c + d1) >> 1) as u8;
+                    qs[g * 32 + k] = (q_lo & 0xF) | ((q_hi & 0xF) << 4);
+                    qh[k] |= ((q_lo >> 4) << (g * 2)) | ((q_hi >> 4) << (g * 2 + 1));
+                }
+            }
+            q5.extend_from_slice(&qh);
+            q5.extend_from_slice(&qs);
+        }
+        q5.extend_from_slice(&[0x77u8; 41]);
+        assert_eq!(crate::ns_gguf::detect_gguf_block(&q5), Some((crate::ns_gguf::GGUF_KIND_Q5K, 23)));
+        let (comp_q5, st_q5) = compress_bytes_with_progress(&q5, CompressMode::Fast, 1_048_576, |_, _, _, _| {});
+        assert!(st_q5.precomp >= 1, "expected NS-GGUF mode=9 to trigger on Q5_K");
+        assert!(comp_q5.len() < q5.len() * 94 / 100);
+        assert_eq!(decompress_bytes_with_progress(&comp_q5, |_, _, _, _| {}).unwrap(), q5);
+
+        // 2. Q8_0 (34 Б/блок) с head=13, tail=19
+        let mut q8 = Vec::with_capacity(13 + 2800 * 34 + 19);
+        q8.extend_from_slice(&[0x9Au8; 13]);
+        for b in 0..2800usize {
+            q8.push(((b * 37) & 0xFF) as u8); // d_lo (высокая энтропия)
+            q8.push(0x2C + (b & 3) as u8);    // d_hi (низкая энтропия)
+            for k in 0..32 {
+                // Центрированные вокруг 0 гауссовы i8 веса + проверка крайних значений (-128, -1, 0, 1, 127)
+                let v: i8 = if b == 0 && k < 5 {
+                    [i8::MIN, -1, 0, 1, i8::MAX][k]
+                } else {
+                    let u1 = ((next_u32() >> 24) as i32) - 128;
+                    let u2 = ((next_u32() >> 24) as i32) - 128;
+                    let u3 = ((next_u32() >> 24) as i32) - 128;
+                    let u4 = ((next_u32() >> 24) as i32) - 128;
+                    ((u1 + u2 + u3 + u4) / 4).clamp(-128, 127) as i8
+                };
+                q8.push(v as u8);
+            }
+        }
+        q8.extend_from_slice(&[0x4Bu8; 19]);
+        assert_eq!(crate::ns_gguf::detect_gguf_block(&q8), Some((crate::ns_gguf::GGUF_KIND_Q8_0, 13)));
+        let (comp_q8, st_q8) = compress_bytes_with_progress(&q8, CompressMode::Fast, 1_048_576, |_, _, _, _| {});
+        assert!(st_q8.precomp >= 1, "expected NS-GGUF mode=9 to trigger on Q8_0");
+        assert!(comp_q8.len() < q8.len() * 93 / 100);
+        assert_eq!(decompress_bytes_with_progress(&comp_q8, |_, _, _, _| {}).unwrap(), q8);
+
+        // 3. IQ4_XS (136 Б/суперблок) с head=19, tail=27
+        let mut iq4 = Vec::with_capacity(19 + 700 * 136 + 27);
+        iq4.extend_from_slice(&[0x61u8; 19]);
+        for b in 0..700usize {
+            iq4.push(((b * 29) & 0xFF) as u8);
+            iq4.push(0x2A + (b & 3) as u8);
+            // scales_h (2 B) + scales_l (4 B): 8 6-битных шкал около 32
+            let mut sh = 0u16;
+            let mut sl = [0u8; 4];
+            for ib in 0..8usize {
+                let sc = 28 + ((b + ib * 3) & 7);
+                sh |= (((sc >> 4) & 3) as u16) << (2 * ib);
+                sl[ib >> 1] |= ((sc & 0xF) as u8) << ((ib & 1) * 4);
+            }
+            iq4.extend_from_slice(&sh.to_le_bytes());
+            iq4.extend_from_slice(&sl);
+            // qs[128] — 4-битные индексы с пиком около 7..8
+            for _ in 0..128 {
+                let a = (next_u32() >> 28) & 15;
+                let b1 = (next_u32() >> 28) & 15;
+                let lo = ((a + b1) >> 1) as u8;
+                let c = (next_u32() >> 28) & 15;
+                let d1 = (next_u32() >> 28) & 15;
+                let hi = ((c + d1) >> 1) as u8;
+                iq4.push(lo | (hi << 4));
+            }
+        }
+        iq4.extend_from_slice(&[0xE2u8; 27]);
+        assert_eq!(crate::ns_gguf::detect_gguf_block(&iq4), Some((crate::ns_gguf::GGUF_KIND_IQ4XS, 19)));
+        let (comp_iq4, st_iq4) = compress_bytes_with_progress(&iq4, CompressMode::Fast, 1_048_576, |_, _, _, _| {});
+        assert!(st_iq4.precomp >= 1, "expected NS-GGUF mode=9 to trigger on IQ4_XS");
+        assert!(comp_iq4.len() < iq4.len() * 94 / 100);
+        assert_eq!(decompress_bytes_with_progress(&comp_iq4, |_, _, _, _| {}).unwrap(), iq4);
+
+        // 4. Fuzz-защита новых типов NS-GGUF
+        assert!(crate::ns_gguf::decode_gguf_block(&[crate::ns_gguf::GGUF_KIND_Q8_0, 34, 0], 68).is_err());
+        assert!(crate::ns_gguf::decode_gguf_block(&[crate::ns_gguf::GGUF_KIND_Q5K, 176, 0], 352).is_err());
+        assert!(crate::ns_gguf::decode_gguf_block(&[crate::ns_gguf::GGUF_KIND_IQ4XS, 136, 0], 272).is_err());
+    }
+
+    #[test]
     fn ns_wav_lpc_pcm16_pcm24_and_guards() {
         for &(ch, bps) in &[(1u8, 2u8), (2, 2), (1, 3), (2, 3)] {
             let frames = 6000usize;

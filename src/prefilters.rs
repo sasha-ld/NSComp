@@ -776,6 +776,38 @@ pub(crate) fn e8e9_decode(buf: &mut [u8]) {
     }
 }
 
+// --- Биективный in-place ARM64 (AArch64) BCJ-фильтр (BL/B imm26 + ADRP imm21) ---
+pub(crate) fn arm64_filter_pass(buf: &mut [u8], encode: bool) {
+    let k = buf.len() / 4;
+    for idx in 0..k {
+        let off = idx * 4;
+        let mut w = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let top6 = w & 0xFC00_0000;
+        if top6 == 0x9400_0000 || top6 == 0x1400_0000 {
+            let imm26 = w & 0x03FF_FFFF;
+            let new26 = if encode {
+                imm26.wrapping_add(idx as u32)
+            } else {
+                imm26.wrapping_sub(idx as u32)
+            } & 0x03FF_FFFF;
+            w = top6 | new26;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        } else if (w & 0x9F00_0000) == 0x9000_0000 {
+            let immlo = (w >> 29) & 3;
+            let immhi = (w >> 5) & 0x0007_FFFF;
+            let imm21 = (immhi << 2) | immlo;
+            let pc_page = (idx as u32) >> 10;
+            let new21 = if encode {
+                imm21.wrapping_add(pc_page)
+            } else {
+                imm21.wrapping_sub(pc_page)
+            } & 0x001F_FFFF;
+            w = (w & 0x9F00_001F) | ((new21 & 3) << 29) | (((new21 >> 2) & 0x0007_FFFF) << 5);
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
 // --- Префильтр Pre-BWT LZP(min_match = 12) с редчайшим байтом как escape (архитектура libbsc) ---
 pub(crate) fn pre_lzp_encode(data: &[u8]) -> Option<(Vec<u8>, u8)> {
     let n = data.len();

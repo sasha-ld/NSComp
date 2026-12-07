@@ -1,16 +1,24 @@
 //! NS-CM (`mode = 15`): битовый Context-Mixing кодек уровня lpaq/zpaq на чистом Rust.
 //!
-//! Архитектура:
+//! Архитектура v2 (100% обратная совместимость с v1 из v0.35.0):
 //! - 256-состояний битовая история `STATE_TABLE` + индивидуальные адаптивные `StateMap`
 //! - 4-way кэш-выровненный (64 Б) полубайтовый `ContextMap` (2 поиска на байт, 15 состояний на слот)
-//! - 10 ортогональных моделей: Order-0, Order-1, Order-2, Order-3, Order-4, Order-6,
-//!   Sparse `(prev2, prev1^prev3)`, Word-1 (`w_cur`), Word-2 (`w_prev, w_cur`), MatchModel (LZ77)
-//! - Контекстный Q20 логистический миксер `LogMix` + 2-этапный 17-точечный SSE (APM)
+//! - 16 ортогональных моделей: Order-0..6 + Order-8 (или Record-Delta), Sparse `(p1,p3)/(p2,p4)`,
+//!   UTF-8/код/NS-Text `Word-1`, `Word-2`, `Word-Skip` (или 2D Record `W/N/NE`), `ICM-2`,
+//!   `Line-col/XML-tag` (или Record `L = 4..=255, 256, 512, 1024`), 2-way `MatchModel` (4/6/8+ Б)
+//! - Опциональный биективный префильтр (`x86-64 BCJ` / `ARM64 BCJ`) внутри `mode = 15`
+//! - 2-слойный Q20 логистический микшер (`3 × LogMix16 → LogMix3`) + 2-ступенчатый SSE (APM)
 //! - Единый 64-битный бранчлесс `RangeEncoder` / `RangeDecoder`
 
 use crate::bwt_ns::{log_lut, LogLut, SseRow};
 use crate::codec::{is_cancelled, CANCEL_CHECK_INTERVAL};
 use crate::entropy::{RangeDecoder, RangeEncoder};
+use crate::prefilters::{arm64_filter_pass, x64_filter_pass};
+
+pub(crate) const CM_PREF_NONE: u8 = 0;
+pub(crate) const CM_PREF_X64: u8 = 1;
+pub(crate) const CM_PREF_ARM64: u8 = 2;
+const CM_V2_FLAG: u8 = 0x80;
 
 /// Компактная таблица переходов 256 состояний битовой истории `(n0, n1)` в стиле PAQ/LPAQ.
 /// Каждое состояние кодирует число наблюдений 0 и 1 с экспоненциальным затуханием при смене бита.
@@ -1035,9 +1043,931 @@ fn cm_ch_class(b: u8) -> usize {
     }
 }
 
-/// Быстрый автодетект фиксированной длины записи `L` (`4..=128`) для бинарных таблиц (напр. `sao`, `L=28`).
-/// Для текстов (доля печатных ASCII >= 85%) всегда возвращает `0` (активен текстовый `col_tag`).
-fn detect_record_len(data: &[u8]) -> u8 {
+/// Быстрый автодетект фиксированной длины записи `L` (`4..=255` + `256/512/1024`) для бинарных таблиц.
+/// Кодировка: `0` = текст (`col_tag`), `1` = 256, `2` = 512, `3` = 1024, `4..=255` = `L`.
+/// Для текстов (ASCII и UTF-8 >= 80%) всегда возвращает `0`.
+fn detect_record_len_v2(data: &[u8]) -> u8 {
+    let n = data.len().min(49_152);
+    if n < 2048 {
+        return 0;
+    }
+    let mut text_bytes = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let b = data[i];
+        if (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t' {
+            text_bytes += 1;
+            i += 1;
+        } else if (b & 0xE0) == 0xC0 && i + 1 < n && (data[i + 1] & 0xC0) == 0x80 && b >= 0xC2 {
+            text_bytes += 2;
+            i += 2;
+        } else if (b & 0xF0) == 0xE0
+            && i + 2 < n
+            && (data[i + 1] & 0xC0) == 0x80
+            && (data[i + 2] & 0xC0) == 0x80
+        {
+            text_bytes += 3;
+            i += 3;
+        } else if (b & 0xF8) == 0xF0
+            && i + 3 < n
+            && b <= 0xF4
+            && (data[i + 1] & 0xC0) == 0x80
+            && (data[i + 2] & 0xC0) == 0x80
+            && (data[i + 3] & 0xC0) == 0x80
+        {
+            text_bytes += 4;
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    if text_bytes * 100 >= n * 80 {
+        return 0;
+    }
+    const WIDE_LENS: [usize; 3] = [256, 512, 1024];
+    let mut scores = [0u32; 256];
+    let mut wide_scores = [0u32; 3];
+    let mut non_const = 0usize;
+    let mut non_const_wide = 0usize;
+    let start_i = 256usize.min(n);
+    for i in start_i..n {
+        let b = data[i];
+        if b == 0 || b == data[i - 1] {
+            continue;
+        }
+        non_const += 1;
+        for l in 4..=128usize {
+            if data[i - l] == b {
+                scores[l] += 1;
+            }
+        }
+        if (non_const & 1) == 0 {
+            non_const_wide += 1;
+            for l in 129..=255usize {
+                if data[i - l] == b {
+                    scores[l] += 2;
+                }
+            }
+            for (wi, &wl) in WIDE_LENS.iter().enumerate() {
+                if i >= wl && data[i - wl] == b {
+                    wide_scores[wi] += 2;
+                }
+            }
+        }
+    }
+    if non_const < 1024 {
+        return 0;
+    }
+    let mut best_code = 0u8;
+    let mut best_s = 0u32;
+    let mut total_score = 0u64;
+    let mut num_tested = 0u64;
+    for l in 4..=255usize {
+        let s = scores[l];
+        total_score += s as u64;
+        num_tested += 1;
+        if s > best_s {
+            best_s = s;
+            best_code = l as u8;
+        }
+    }
+    if non_const_wide >= 512 {
+        for (wi, &wl) in WIDE_LENS.iter().enumerate() {
+            if n >= wl * 4 {
+                let s = wide_scores[wi];
+                total_score += s as u64;
+                num_tested += 1;
+                if s > best_s {
+                    best_s = s;
+                    best_code = (wi + 1) as u8;
+                }
+            }
+        }
+    }
+    let avg = (total_score / num_tested.max(1)).max(1);
+    if (best_s as u64) * 10 >= avg * 24 && (best_s as usize) * 100 >= non_const * 12 {
+        // Если пик пришёлся на кратную гармонику (напр. 8*28 = 224 или 4*256 = 1024),
+        // сводим к наименьшему фундаментальному делителю >= 4 с близким пиком (>= 80%).
+        let best_len = decode_record_len_v2(best_code);
+        for d in 4..best_len.min(256) {
+            if best_len % d == 0 && (scores[d] as u64) * 100 >= (best_s as u64) * 80 {
+                return d as u8;
+            }
+        }
+        for (wi, &wl) in WIDE_LENS.iter().enumerate() {
+            if wl < best_len && best_len % wl == 0 && (wide_scores[wi] as u64) * 100 >= (best_s as u64) * 80 {
+                return (wi + 1) as u8;
+            }
+        }
+        best_code
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn decode_record_len_v2(code: u8) -> usize {
+    match code {
+        0 => 0,
+        1 => 256,
+        2 => 512,
+        3 => 1024,
+        v => v as usize,
+    }
+}
+
+#[inline(always)]
+fn apply_cm_prefilter(buf: &mut [u8], pref: u8, encode: bool) {
+    match pref {
+        CM_PREF_X64 => x64_filter_pass(buf, encode),
+        CM_PREF_ARM64 => arm64_filter_pass(buf, encode),
+        _ => {}
+    }
+}
+
+/// 2-way ассоциативная LZ77 Match-Model (v2): два слота на хэш + обратное продление начальной длины матча.
+struct MatchModelV2 {
+    head4: Vec<[u32; 2]>,
+    head6: Vec<[u32; 2]>,
+    head8: Vec<[u32; 2]>,
+    mask4: usize,
+    mask6: usize,
+    mask8: usize,
+    match_pos: usize,
+    match_len: usize,
+    expected_byte: u8,
+    prob_map: [u32; 128],
+    last_pm_idx: usize,
+}
+
+impl MatchModelV2 {
+    fn new(bits4: u32, bits6: u32, bits8: u32) -> Self {
+        let s4 = 1usize << bits4;
+        let s6 = 1usize << bits6;
+        let s8 = 1usize << bits8;
+        let mut prob_map = [0u32; 128];
+        for l in 0..16usize {
+            let p12 = if l == 0 {
+                2048u32
+            } else {
+                let d = (l as u32) * 3;
+                (4096 - 4096 / (d * 2 + 4)).clamp(2400, 4084)
+            };
+            let p16 = p12 << 4;
+            for bp in 0..8usize {
+                prob_map[(l << 3) | bp] = (p16 << 10) | 4;
+            }
+        }
+        Self {
+            head4: vec![[u32::MAX; 2]; s4],
+            head6: vec![[u32::MAX; 2]; s6],
+            head8: vec![[u32::MAX; 2]; s8],
+            mask4: s4 - 1,
+            mask6: s6 - 1,
+            mask8: s8 - 1,
+            match_pos: 0,
+            match_len: 0,
+            expected_byte: 0,
+            prob_map,
+            last_pm_idx: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn back_match_len(buf: &[u8], cand: usize, pos: usize, min_len: usize) -> usize {
+        if cand == u32::MAX as usize || cand < min_len || cand >= pos {
+            return 0;
+        }
+        if buf[cand - min_len..cand] != buf[pos - min_len..pos] {
+            return 0;
+        }
+        let max_ext = cand.min(24);
+        let mut len = min_len;
+        while len < max_ext && buf[cand - len - 1] == buf[pos - len - 1] {
+            len += 1;
+        }
+        len
+    }
+
+    #[inline(always)]
+    fn on_byte(&mut self, buf: &[u8], pos: usize) {
+        if pos < 8 {
+            self.match_len = 0;
+            return;
+        }
+        let h4 = hash4_at(buf, pos) & self.mask4;
+        let h6 = hash6_at(buf, pos) & self.mask6;
+        let h8 = hash8_at(buf, pos) & self.mask8;
+
+        if self.match_len > 0 {
+            self.match_pos += 1;
+            if self.match_pos < pos {
+                self.expected_byte = buf[self.match_pos];
+                if self.match_len < 255 {
+                    self.match_len += 1;
+                }
+            } else {
+                self.match_len = 0;
+            }
+        }
+
+        if self.match_len == 0 {
+            let mut best_pos = 0usize;
+            let mut best_len = 0usize;
+            let slots8 = self.head8[h8];
+            for &c in &slots8 {
+                let l = Self::back_match_len(buf, c as usize, pos, 8);
+                if l > best_len {
+                    best_len = l;
+                    best_pos = c as usize;
+                }
+            }
+            if best_len == 0 {
+                let slots6 = self.head6[h6];
+                for &c in &slots6 {
+                    let l = Self::back_match_len(buf, c as usize, pos, 6);
+                    if l > best_len {
+                        best_len = l;
+                        best_pos = c as usize;
+                    }
+                }
+            }
+            if best_len == 0 {
+                let slots4 = self.head4[h4];
+                for &c in &slots4 {
+                    let l = Self::back_match_len(buf, c as usize, pos, 4);
+                    if l > best_len {
+                        best_len = l;
+                        best_pos = c as usize;
+                    }
+                }
+            }
+            if best_len > 0 {
+                self.match_pos = best_pos;
+                self.match_len = best_len;
+                self.expected_byte = buf[best_pos];
+            }
+        }
+
+        let p32 = pos as u32;
+        self.head4[h4] = [p32, self.head4[h4][0]];
+        self.head6[h6] = [p32, self.head6[h6][0]];
+        self.head8[h8] = [p32, self.head8[h8][0]];
+    }
+
+    #[inline(always)]
+    fn predict(&mut self, bpos: usize) -> u16 {
+        if self.match_len == 0 {
+            return 2048;
+        }
+        let exp_bit = ((self.expected_byte >> (7 - bpos)) & 1) != 0;
+        let l_idx = match self.match_len {
+            1..=4 => 1,
+            5..=6 => 2,
+            7..=8 => 3,
+            9..=11 => 4,
+            12..=15 => 5,
+            16..=20 => 6,
+            21..=27 => 7,
+            28..=36 => 8,
+            37..=48 => 9,
+            49..=64 => 10,
+            65..=88 => 11,
+            89..=120 => 12,
+            121..=160 => 13,
+            161..=210 => 14,
+            _ => 15,
+        };
+        let pm_idx = (l_idx << 3) | bpos;
+        self.last_pm_idx = pm_idx;
+        let p = ((self.prob_map[pm_idx] >> 14) as u16).clamp(2048, 4092);
+        if exp_bit { p } else { 4096 - p }
+    }
+
+    #[inline(always)]
+    fn update(&mut self, bpos: usize, bit: bool) {
+        if self.match_len == 0 {
+            return;
+        }
+        let exp_bit = ((self.expected_byte >> (7 - bpos)) & 1) != 0;
+        let matched = bit == exp_bit;
+        let idx = self.last_pm_idx;
+        let v = self.prob_map[idx];
+        let mut cnt = v & 1023;
+        let p = v >> 10;
+        let target = if matched { 65535u32 } else { 0u32 };
+        let err = target as i32 - p as i32;
+        let rate = STATE_RATE_LUT[(cnt as usize).min(511)];
+        let new_p = (p as i32 + ((err * rate) >> 10)).clamp(32768, 65472) as u32;
+        if cnt < 511 {
+            cnt += 1;
+        }
+        self.prob_map[idx] = (new_p << 10) | cnt;
+        if !matched {
+            self.match_len = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn len_bucket(&self) -> usize {
+        if self.match_len == 0 {
+            0
+        } else if self.match_len < 8 {
+            1
+        } else if self.match_len < 24 {
+            2
+        } else {
+            3
+        }
+    }
+}
+
+const N_MODELS_V2: usize = 16;
+
+#[derive(Clone, Copy)]
+struct LogMix16 {
+    w: [i32; N_MODELS_V2],
+}
+
+impl LogMix16 {
+    const fn new() -> Self {
+        Self {
+            w: [
+                72 << 10,  // Order-0
+                136 << 10, // Order-1
+                136 << 10, // Order-2
+                136 << 10, // Order-3
+                120 << 10, // Order-4
+                104 << 10, // Order-5
+                104 << 10, // Order-6
+                96 << 10,  // Order-8 / Record-Delta
+                88 << 10,  // Sparse (p1, p3)
+                72 << 10,  // Sparse (p2, p4)
+                120 << 10, // Word-1 (UTF-8 / code / NS-Text)
+                120 << 10, // Word-2
+                88 << 10,  // Word-Skip / Record-2D (W, N, NE)
+                104 << 10, // ICM-2
+                96 << 10,  // Col + Tag / Record-Col
+                192 << 10, // Match (2-way)
+            ],
+        }
+    }
+
+    #[inline(always)]
+    fn predict(&self, lut: &LogLut, xs: &[i32; N_MODELS_V2]) -> u16 {
+        let mut acc = 0i64;
+        for i in 0..N_MODELS_V2 {
+            acc += (self.w[i] as i64) * (xs[i] as i64);
+        }
+        lut.squash((acc >> 20) as i32)
+    }
+
+    #[inline(always)]
+    fn update(&mut self, bit: bool, p_mix: u16, xs: &[i32; N_MODELS_V2]) {
+        let err = ((bit as i32) << 12) - (p_mix as i32);
+        for i in 0..N_MODELS_V2 {
+            self.w[i] = (self.w[i] + ((err * xs[i]) >> 9)).clamp(-512 << 10, 2048 << 10);
+        }
+    }
+}
+
+struct BitPredStateV2 {
+    p_final: u16,
+    ma_ctx: usize,
+    mb_ctx: usize,
+    mc_ctx: usize,
+    meta_ctx: usize,
+    pa: u16,
+    pb: u16,
+    pc: u16,
+    p_meta: u16,
+    xs: [i32; N_MODELS_V2],
+    mxs: [i32; 3],
+    s1_ctx: usize,
+    s2_ctx: usize,
+    i1: usize,
+    f1: u32,
+    i2: usize,
+    f2: u32,
+}
+
+#[inline(always)]
+fn is_word_byte_v2(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || (b >= 0x80 && b < 0xFE)
+}
+
+/// Движок Context Mixing v2 (`NS-CM v2`, 16 ортогональных моделей).
+struct CmEngineV2 {
+    o0: DirectContextMap,
+    o1: DirectContextMap,
+    o2: NibbleContextMap,
+    o3: NibbleContextMap,
+    o4: NibbleContextMap,
+    o5: NibbleContextMap,
+    o6: NibbleContextMap,
+    o8_rec_d: NibbleContextMap,
+    sp13: NibbleContextMap,
+    sp24: NibbleContextMap,
+    word1: NibbleContextMap,
+    word2: NibbleContextMap,
+    wskip_rec2d: NibbleContextMap,
+    icm2_last: Vec<u8>,
+    icm2: DirectContextMap,
+    col_tag: NibbleContextMap,
+    matcher: MatchModelV2,
+
+    mix_a: Vec<LogMix16>,
+    mix_b: Vec<LogMix16>,
+    mix_c: Vec<LogMix16>,
+    mix_meta: Vec<LogMix3>,
+
+    sse1: Vec<SseRow>,
+    sse2: Vec<SseRow>,
+
+    h2: u64,
+    h3: u64,
+    h4: u64,
+    h5: u64,
+    h6: u64,
+    h_o8d: u64,
+    h_sp13: u64,
+    h_sp24: u64,
+    h_w1: u64,
+    h_w2: u64,
+    h_wsk: u64,
+    h_col: u64,
+    icm_byte: usize,
+    w_cur: u64,
+    w_prev: u64,
+    w_prev2: u64,
+    w_len: usize,
+    line_col: usize,
+    tag_state: u8,
+    record_len: usize,
+    prev1: u8,
+    prev2: u8,
+    prev3: u8,
+    prev4: u8,
+    prev5: u8,
+    prev6: u8,
+    prev7: u8,
+    prev8: u8,
+}
+
+impl CmEngineV2 {
+    fn new(mem_level: u8, record_len: usize) -> Self {
+        let lut = log_lut();
+        let (b2, b3, b4, b5, b6, bo8, bsp13, bsp24, bw1, bw2, bwsk, bcol, m4, m6, m8) = match mem_level {
+            0 => (
+                1 << 11, 1 << 12, 1 << 12, 1 << 12, 1 << 12, 1 << 11,
+                1 << 11, 1 << 10, 1 << 12, 1 << 12, 1 << 11, 1 << 11,
+                15, 15, 15,
+            ),
+            1 => (
+                1 << 15, 1 << 16, 1 << 17, 1 << 17, 1 << 17, 1 << 16,
+                1 << 16, 1 << 15, 1 << 17, 1 << 17, 1 << 16, 1 << 15,
+                18, 19, 19,
+            ),
+            _ => (
+                1 << 16, 1 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 17,
+                1 << 17, 1 << 16, 1 << 18, 1 << 18, 1 << 17, 1 << 16,
+                19, 20, 20,
+            ),
+        };
+        Self {
+            o0: DirectContextMap::new(256),
+            o1: DirectContextMap::new(65536),
+            o2: NibbleContextMap::new(b2),
+            o3: NibbleContextMap::new(b3),
+            o4: NibbleContextMap::new(b4),
+            o5: NibbleContextMap::new(b5),
+            o6: NibbleContextMap::new(b6),
+            o8_rec_d: NibbleContextMap::new(bo8),
+            sp13: NibbleContextMap::new(bsp13),
+            sp24: NibbleContextMap::new(bsp24),
+            word1: NibbleContextMap::new(bw1),
+            word2: NibbleContextMap::new(bw2),
+            wskip_rec2d: NibbleContextMap::new(bwsk),
+            icm2_last: vec![0u8; 65536],
+            icm2: DirectContextMap::new(65536),
+            col_tag: NibbleContextMap::new(bcol),
+            matcher: MatchModelV2::new(m4, m6, m8),
+            mix_a: vec![LogMix16::new(); 256],
+            mix_b: vec![LogMix16::new(); 256],
+            mix_c: vec![LogMix16::new(); 256],
+            mix_meta: vec![LogMix3::new(); 64],
+            sse1: vec![SseRow::new(lut); 1024],
+            sse2: vec![SseRow::new(lut); 4096],
+            h2: 0,
+            h3: 0,
+            h4: 0,
+            h5: 0,
+            h6: 0,
+            h_o8d: 0,
+            h_sp13: 0,
+            h_sp24: 0,
+            h_w1: 0,
+            h_w2: 0,
+            h_wsk: 0,
+            h_col: 0,
+            icm_byte: 0,
+            w_cur: 0,
+            w_prev: 0,
+            w_prev2: 0,
+            w_len: 0,
+            line_col: 0,
+            tag_state: 0,
+            record_len,
+            prev1: 0,
+            prev2: 0,
+            prev3: 0,
+            prev4: 0,
+            prev5: 0,
+            prev6: 0,
+            prev7: 0,
+            prev8: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn on_byte_start(&mut self, buf: &[u8], pos: usize) {
+        self.matcher.on_byte(buf, pos);
+
+        let p1 = self.prev1 as u64;
+        let p2 = self.prev2 as u64;
+        let p3 = self.prev3 as u64;
+        let p4 = self.prev4 as u64;
+        let p5 = self.prev5 as u64;
+        let p6 = self.prev6 as u64;
+        let p7 = self.prev7 as u64;
+        let p8 = self.prev8 as u64;
+
+        self.h2 = mix_hash64((p2 << 8) | p1);
+        self.h3 = mix_hash64((p3 << 16) | (p2 << 8) | p1);
+        self.h4 = mix_hash64((p4 << 24) | (p3 << 16) | (p2 << 8) | p1);
+        self.h5 = mix_hash64((p5 << 32) | (p4 << 24) | (p3 << 16) | (p2 << 8) | p1);
+        self.h6 = mix_hash64((p6 << 40) | (p5 << 32) | (p4 << 24) | (p3 << 16) | (p2 << 8) | p1);
+        self.h_sp13 = mix_hash64((p3 << 8) | p1 | 0xA500_0000);
+        self.h_sp24 = mix_hash64((p4 << 8) | p2 | 0x5A00_0000);
+
+        if self.w_len > 0 {
+            self.h_w1 = mix_hash64(self.w_cur ^ ((self.w_len.min(31) as u64) << 48) ^ 0x1111_2222);
+            self.h_w2 = mix_hash64(self.w_prev.rotate_left(17) ^ self.w_cur ^ 0x3333_4444);
+        } else {
+            self.h_w1 = mix_hash64(self.w_prev ^ (p1 << 48) ^ 0x5555_6666);
+            self.h_w2 = mix_hash64(self.w_prev2.rotate_left(17) ^ self.w_prev ^ (p1 << 48) ^ 0x7777_8888);
+        }
+
+        if self.record_len > 0 {
+            let rl = self.record_len;
+            let rec_prev = if pos >= rl { buf[pos - rl] as u64 } else { 0 };
+            let rec_prev2 = if pos >= rl * 2 { buf[pos - rl * 2] as u64 } else { 0 };
+            let rec_p1_prev = if pos > rl { buf[pos - rl - 1] } else { 0 };
+            let rec_prev_next = if pos >= rl { buf[pos - rl + 1] as u64 } else { 0 };
+            let rec_col = (pos % rl) as u64;
+            let delta_col = self.prev1.wrapping_sub(rec_p1_prev) as u64;
+            self.h_col = mix_hash64((rec_prev2 << 24) | (rec_prev << 16) | (rec_col << 8) | p1 | 0xD400_0000);
+            self.h_o8d = mix_hash64((rec_col << 24) | (delta_col << 16) | (rec_prev << 8) | p1 | 0xE200_0000);
+            self.h_wsk = mix_hash64((rec_col << 24) | (rec_prev_next << 16) | (rec_prev << 8) | p1 | 0xF300_0000);
+        } else {
+            let col_b = if self.line_col < 16 {
+                self.line_col as u64
+            } else {
+                (16 + ((self.line_col - 16) >> 3)).min(31) as u64
+            };
+            self.h_col = mix_hash64(((self.tag_state as u64) << 16) | (col_b << 8) | p1 | 0xC300_0000);
+            self.h_o8d = mix_hash64(
+                ((p8 << 56) | (p7 << 48) | (p6 << 40) | (p5 << 32) | (p4 << 24) | (p3 << 16) | (p2 << 8) | p1)
+                    ^ 0xE1E1_55AA_3C3C_6969,
+            );
+            self.h_wsk = if self.w_len > 0 {
+                mix_hash64(self.w_prev2.rotate_left(23) ^ self.w_cur ^ 0x9999_AAAA)
+            } else {
+                mix_hash64(self.w_prev2.rotate_left(23) ^ (p1 << 48) ^ 0xBBBB_CCCC)
+            };
+        }
+
+        let o2_idx = ((self.prev2 as usize) << 8) | (self.prev1 as usize);
+        self.icm_byte = self.icm2_last[o2_idx] as usize;
+
+        self.o2.select_nibble(self.h2);
+        self.o3.select_nibble(self.h3);
+        self.o4.select_nibble(self.h4);
+        self.o5.select_nibble(self.h5);
+        self.o6.select_nibble(self.h6);
+        self.o8_rec_d.select_nibble(self.h_o8d);
+        self.sp13.select_nibble(self.h_sp13);
+        self.sp24.select_nibble(self.h_sp24);
+        self.word1.select_nibble(self.h_w1);
+        self.word2.select_nibble(self.h_w2);
+        self.wskip_rec2d.select_nibble(self.h_wsk);
+        self.col_tag.select_nibble(self.h_col);
+    }
+
+    #[inline(always)]
+    fn on_nibble_mid(&mut self, hi_nibble: u8) {
+        let salt = ((hi_nibble as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.o2.select_nibble(self.h2 ^ salt);
+        self.o3.select_nibble(self.h3 ^ salt);
+        self.o4.select_nibble(self.h4 ^ salt);
+        self.o5.select_nibble(self.h5 ^ salt);
+        self.o6.select_nibble(self.h6 ^ salt);
+        self.o8_rec_d.select_nibble(self.h_o8d ^ salt);
+        self.sp13.select_nibble(self.h_sp13 ^ salt);
+        self.sp24.select_nibble(self.h_sp24 ^ salt);
+        self.word1.select_nibble(self.h_w1 ^ salt);
+        self.word2.select_nibble(self.h_w2 ^ salt);
+        self.wskip_rec2d.select_nibble(self.h_wsk ^ salt);
+        self.col_tag.select_nibble(self.h_col ^ salt);
+    }
+
+    #[inline(always)]
+    fn on_byte_end(&mut self, b: u8) {
+        let o2_idx = ((self.prev2 as usize) << 8) | (self.prev1 as usize);
+        self.icm2_last[o2_idx] = b;
+
+        self.prev8 = self.prev7;
+        self.prev7 = self.prev6;
+        self.prev6 = self.prev5;
+        self.prev5 = self.prev4;
+        self.prev4 = self.prev3;
+        self.prev3 = self.prev2;
+        self.prev2 = self.prev1;
+        self.prev1 = b;
+
+        if is_word_byte_v2(b) {
+            let lc = if b.is_ascii_uppercase() { b + 32 } else { b } as u64;
+            self.w_cur = self.w_cur.wrapping_mul(131).wrapping_add(lc);
+            self.w_len += 1;
+        } else if self.w_len > 0 {
+            self.w_prev2 = self.w_prev;
+            self.w_prev = self.w_cur;
+            self.w_cur = 0;
+            self.w_len = 0;
+        }
+
+        if b == b'\n' {
+            self.line_col = 0;
+        } else {
+            self.line_col = self.line_col.saturating_add(1);
+        }
+
+        match b {
+            b'<' => self.tag_state = 1,
+            b'>' => {
+                if self.tag_state == 1 {
+                    self.tag_state = 0;
+                }
+            }
+            b'[' => {
+                if self.prev2 == b'[' {
+                    self.tag_state = 2;
+                }
+            }
+            b']' => {
+                if self.tag_state == 2 {
+                    self.tag_state = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(always)]
+    fn predict_bit(
+        &mut self,
+        lut: &LogLut,
+        bpos: usize,
+        c0: usize,
+        nibble_idx: usize,
+    ) -> BitPredStateV2 {
+        let ps = [
+            self.o0.predict(c0),
+            self.o1.predict(((self.prev1 as usize) << 8) | c0),
+            self.o2.predict(nibble_idx),
+            self.o3.predict(nibble_idx),
+            self.o4.predict(nibble_idx),
+            self.o5.predict(nibble_idx),
+            self.o6.predict(nibble_idx),
+            self.o8_rec_d.predict(nibble_idx),
+            self.sp13.predict(nibble_idx),
+            self.sp24.predict(nibble_idx),
+            self.word1.predict(nibble_idx),
+            self.word2.predict(nibble_idx),
+            self.wskip_rec2d.predict(nibble_idx),
+            self.icm2.predict((self.icm_byte << 8) | c0),
+            self.col_tag.predict(nibble_idx),
+            self.matcher.predict(bpos),
+        ];
+
+        let mut xs = [0i32; N_MODELS_V2];
+        for i in 0..N_MODELS_V2 {
+            xs[i] = lut.stretch(ps[i]);
+        }
+
+        let pcls = cm_ch_class(self.prev1);
+        let mlb = self.matcher.len_bucket();
+        let ma_ctx = ((mlb << 5) | (pcls << 3) | bpos) & 255;
+        let mb_ctx = c0 & 255;
+        let mc_ctx = ((((self.prev1 >> 3) as usize) << 3) | bpos) & 255;
+
+        let pa = self.mix_a[ma_ctx].predict(lut, &xs);
+        let pb = self.mix_b[mb_ctx].predict(lut, &xs);
+        let pc = self.mix_c[mc_ctx].predict(lut, &xs);
+
+        let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
+        let (p_meta, mxs) = self.mix_meta[meta_ctx].predict(lut, [pa, pb, pc]);
+
+        let s1_ctx = ((pcls << 8) | (c0 & 255)) & 1023;
+        let (p_s1, i1, f1) = self.sse1[s1_ctx].refine(lut, p_meta);
+        let p1 = (((p_meta as u32) + (p_s1 as u32) * 3) >> 2).clamp(1, 4095) as u16;
+
+        let s2_ctx = (((self.prev1 as usize) << 4) | (nibble_idx & 15)) & 4095;
+        let (p_s2, i2, f2) = self.sse2[s2_ctx].refine(lut, p1);
+        let p_final = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
+
+        BitPredStateV2 {
+            p_final,
+            ma_ctx,
+            mb_ctx,
+            mc_ctx,
+            meta_ctx,
+            pa,
+            pb,
+            pc,
+            p_meta,
+            xs,
+            mxs,
+            s1_ctx,
+            s2_ctx,
+            i1,
+            f1,
+            i2,
+            f2,
+        }
+    }
+
+    #[inline(always)]
+    fn update_bit(&mut self, bpos: usize, bit: bool, st: &BitPredStateV2) {
+        self.o0.update(bit);
+        self.o1.update(bit);
+        self.o2.update(bit);
+        self.o3.update(bit);
+        self.o4.update(bit);
+        self.o5.update(bit);
+        self.o6.update(bit);
+        self.o8_rec_d.update(bit);
+        self.sp13.update(bit);
+        self.sp24.update(bit);
+        self.word1.update(bit);
+        self.word2.update(bit);
+        self.wskip_rec2d.update(bit);
+        self.icm2.update(bit);
+        self.col_tag.update(bit);
+        self.matcher.update(bpos, bit);
+
+        self.mix_a[st.ma_ctx].update(bit, st.pa, &st.xs);
+        self.mix_b[st.mb_ctx].update(bit, st.pb, &st.xs);
+        self.mix_c[st.mc_ctx].update(bit, st.pc, &st.xs);
+        self.mix_meta[st.meta_ctx].update(bit, st.p_meta, st.mxs);
+
+        self.sse1[st.s1_ctx].update(bit, st.i1, st.f1);
+        self.sse2[st.s2_ctx].update(bit, st.i2, st.f2);
+    }
+}
+
+/// Быстрая оценка размера `NS-CM v2` на выборке (до 256 КиБ) с компактным `mem_level = 0` (~4 МБ в L3)
+/// и опциональным префильтром (`CM_PREF_NONE` / `CM_PREF_X64` / `CM_PREF_ARM64`).
+pub(crate) fn cm_sample_size_pref(sample: &[u8], pref: u8, allow_record: bool) -> Option<usize> {
+    if pref == CM_PREF_NONE {
+        let rec_code = if allow_record { detect_record_len_v2(sample) } else { 0 };
+        encode_cm_payload_v2_with(sample, 0, pref, rec_code).map(|v| v.len())
+    } else {
+        let mut filtered = sample.to_vec();
+        apply_cm_prefilter(&mut filtered, pref, true);
+        let rec_code = if allow_record { detect_record_len_v2(&filtered) } else { 0 };
+        encode_cm_payload_v2_with(&filtered, 0, pref, rec_code).map(|v| v.len())
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn cm_sample_size(sample: &[u8]) -> Option<usize> {
+    cm_sample_size_pref(sample, CM_PREF_NONE, true)
+}
+
+/// Сжимает блок данных с помощью `NS-CM v2` и заданного префильтра.
+/// Формат payload v2: `[0x80 | (pref << 2) | mem_level] [record_len_code: u8] [rc_bytes...]`.
+pub(crate) fn encode_cm_payload_pref(data: &[u8], pref: u8, allow_record: bool) -> Option<Vec<u8>> {
+    let n = data.len();
+    let mem_level: u8 = if n < 1024 * 1024 {
+        0
+    } else if n < 16 * 1024 * 1024 {
+        1
+    } else {
+        2
+    };
+    if pref == CM_PREF_NONE {
+        let rec_code = if allow_record { detect_record_len_v2(data) } else { 0 };
+        encode_cm_payload_v2_with(data, mem_level, pref, rec_code)
+    } else {
+        let mut filtered = data.to_vec();
+        apply_cm_prefilter(&mut filtered, pref, true);
+        let rec_code = if allow_record { detect_record_len_v2(&filtered) } else { 0 };
+        encode_cm_payload_v2_with(&filtered, mem_level, pref, rec_code)
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn encode_cm_payload(data: &[u8]) -> Option<Vec<u8>> {
+    encode_cm_payload_pref(data, CM_PREF_NONE, true)
+}
+
+fn encode_cm_payload_v2_with(data: &[u8], mem_level: u8, pref: u8, rec_code: u8) -> Option<Vec<u8>> {
+    let n = data.len();
+    let lut = log_lut();
+    let record_len = decode_record_len_v2(rec_code);
+    let mut eng = CmEngineV2::new(mem_level, record_len);
+    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
+
+    for pos in 0..n {
+        if (pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+            return None;
+        }
+        eng.on_byte_start(data, pos);
+        let b = data[pos];
+        let mut c0 = 1usize;
+        let mut nib = 1usize;
+        for bpos in 0..8usize {
+            if bpos == 4 {
+                eng.on_nibble_mid((c0 & 15) as u8);
+                nib = 1;
+            }
+            let bit = ((b >> (7 - bpos)) & 1) != 0;
+            let st = eng.predict_bit(lut, bpos, c0, nib);
+            rc.encode_bit(bit, st.p_final);
+            eng.update_bit(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        eng.on_byte_end(b);
+    }
+
+    let rc_bytes = rc.finish();
+    let mut payload = Vec::with_capacity(2 + rc_bytes.len());
+    payload.push(CM_V2_FLAG | ((pref & 7) << 2) | (mem_level & 3));
+    payload.push(rec_code);
+    payload.extend_from_slice(&rc_bytes);
+    Some(payload)
+}
+
+#[cfg(test)]
+fn encode_cm_payload_v1_legacy(data: &[u8]) -> Option<Vec<u8>> {
+    let n = data.len();
+    let mem_level: u8 = if n < 1024 * 1024 {
+        0
+    } else if n < 16 * 1024 * 1024 {
+        1
+    } else {
+        2
+    };
+    let record_len = detect_record_len_v1(data);
+    let lut = log_lut();
+    let mut eng = CmEngine::new(mem_level, record_len);
+    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
+
+    for pos in 0..n {
+        if (pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+            return None;
+        }
+        eng.on_byte_start(data, pos);
+        let b = data[pos];
+        let mut c0 = 1usize;
+        let mut nib = 1usize;
+        for bpos in 0..8usize {
+            if bpos == 4 {
+                eng.on_nibble_mid((c0 & 15) as u8);
+                nib = 1;
+            }
+            let bit = ((b >> (7 - bpos)) & 1) != 0;
+            let st = eng.predict_bit(lut, bpos, c0, nib);
+            rc.encode_bit(bit, st.p_final);
+            eng.update_bit(bpos, bit, &st);
+            c0 = (c0 << 1) | (bit as usize);
+            nib = (nib << 1) | (bit as usize);
+        }
+        eng.on_byte_end(b);
+    }
+
+    let rc_bytes = rc.finish();
+    let mut payload = Vec::with_capacity(2 + rc_bytes.len());
+    payload.push(mem_level);
+    payload.push(record_len);
+    payload.extend_from_slice(&rc_bytes);
+    Some(payload)
+}
+
+#[cfg(test)]
+fn detect_record_len_v1(data: &[u8]) -> u8 {
     let n = data.len().min(65536);
     if n < 2048 {
         return 0;
@@ -1051,7 +1981,6 @@ fn detect_record_len(data: &[u8]) -> u8 {
     if printable * 100 >= n * 85 {
         return 0;
     }
-    // Автокорреляция по ненулевым неповторяющимся байтам
     let mut scores = [0u32; 129];
     let mut total_score = 0u64;
     let mut non_const = 0usize;
@@ -1088,72 +2017,67 @@ fn detect_record_len(data: &[u8]) -> u8 {
     }
 }
 
-/// Быстрая оценка размера `NS-CM` на выборке (до 256 КиБ) с компактным `mem_level = 0` (~4 МБ в L3).
-pub(crate) fn cm_sample_size(sample: &[u8]) -> Option<usize> {
-    let record_len = detect_record_len(sample);
-    encode_cm_payload_with(sample, 0, record_len).map(|v| v.len())
-}
-
-/// Сжимает блок данных с помощью `NS-CM`.
-/// Формат payload: `[mem_level: u8] [record_len: u8] [rc_bytes...]`.
-pub(crate) fn encode_cm_payload(data: &[u8]) -> Option<Vec<u8>> {
-    let n = data.len();
-    let mem_level: u8 = if n < 1024 * 1024 {
-        0
-    } else if n < 16 * 1024 * 1024 {
-        1
-    } else {
-        2
-    };
-    let record_len = detect_record_len(data);
-    encode_cm_payload_with(data, mem_level, record_len)
-}
-
-fn encode_cm_payload_with(data: &[u8], mem_level: u8, record_len: u8) -> Option<Vec<u8>> {
-    let n = data.len();
-    let lut = log_lut();
-    let mut eng = CmEngine::new(mem_level, record_len);
-    let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
-
-    for pos in 0..n {
-        if (pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
-            return None;
-        }
-        eng.on_byte_start(data, pos);
-        let b = data[pos];
-        let mut c0 = 1usize;
-        let mut nib = 1usize;
-        for bpos in 0..8usize {
-            if bpos == 4 {
-                eng.on_nibble_mid((c0 & 15) as u8);
-                nib = 1;
-            }
-            let bit = ((b >> (7 - bpos)) & 1) != 0;
-            let st = eng.predict_bit(lut, bpos, c0, nib);
-            rc.encode_bit(bit, st.p_final);
-            eng.update_bit(bpos, bit, &st);
-            c0 = (c0 << 1) | (bit as usize);
-            nib = (nib << 1) | (bit as usize);
-        }
-        eng.on_byte_end(b);
-    }
-
-    let rc_bytes = rc.finish();
-    let mut payload = Vec::with_capacity(2 + rc_bytes.len());
-    payload.push(mem_level);
-    payload.push(record_len);
-    payload.extend_from_slice(&rc_bytes);
-    Some(payload)
-}
-
-/// Распаковывает блок `NS-CM` (`mode = 15`).
+/// Распаковывает блок `NS-CM` (`mode = 15`, поддерживает и v1 из v0.35.0, и v2).
 pub(crate) fn decode_cm_payload(data: &[u8], pos: &mut usize, orig_n: usize) -> Result<Vec<u8>, String> {
     if *pos + 2 > data.len() {
         return Err("Неожиданный конец заголовка NS-CM".into());
     }
-    let mem_level = data[*pos];
-    let record_len = data[*pos + 1];
+    let b0 = data[*pos];
+    let b1 = data[*pos + 1];
     *pos += 2;
+
+    if (b0 & CM_V2_FLAG) != 0 {
+        if (b0 & 0x60) != 0 {
+            return Err(format!("Неизвестные флаги заголовка NS-CM v2: 0x{:02X}", b0));
+        }
+        let mem_level = b0 & 0x03;
+        let pref = (b0 >> 2) & 0x07;
+        if mem_level > 2 {
+            return Err(format!("Неизвестный mem_level NS-CM v2: {}", mem_level));
+        }
+        if pref > CM_PREF_ARM64 {
+            return Err(format!("Неизвестный префильтр NS-CM v2: {}", pref));
+        }
+        let record_len = decode_record_len_v2(b1);
+        let mut rc = RangeDecoder::new(&data[*pos..])?;
+        *pos = data.len();
+
+        let lut = log_lut();
+        let mut eng = CmEngineV2::new(mem_level, record_len);
+        let mut out = Vec::new();
+        out.try_reserve_exact(orig_n)
+            .map_err(|_| "Недостаточно памяти для распаковки NS-CM".to_string())?;
+
+        for cur_pos in 0..orig_n {
+            if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
+            eng.on_byte_start(&out, cur_pos);
+            let mut c0 = 1usize;
+            let mut nib = 1usize;
+            for bpos in 0..8usize {
+                if bpos == 4 {
+                    eng.on_nibble_mid((c0 & 15) as u8);
+                    nib = 1;
+                }
+                let st = eng.predict_bit(lut, bpos, c0, nib);
+                let bit = rc.decode_bit(st.p_final);
+                eng.update_bit(bpos, bit, &st);
+                c0 = (c0 << 1) | (bit as usize);
+                nib = (nib << 1) | (bit as usize);
+            }
+            let b = (c0 & 0xFF) as u8;
+            out.push(b);
+            eng.on_byte_end(b);
+        }
+
+        apply_cm_prefilter(&mut out, pref, false);
+        return Ok(out);
+    }
+
+    // Legacy v1 (v0.35.0): 100% обратная совместимость
+    let mem_level = b0;
+    let record_len = b1;
     if mem_level > 2 {
         return Err(format!("Неизвестный mem_level NS-CM: {}", mem_level));
     }
@@ -1232,20 +2156,87 @@ mod tests {
             recs.extend_from_slice(&((i * 17) as u64).to_le_bytes()); // 8 байт координата
             recs.extend_from_slice(&[0x3F, 0x80, (i & 7) as u8, 0x11, 0x22, 0x33, 0x44, 0x55]); // 8 байт атрибуты
         }
-        assert_eq!(detect_record_len(&recs), 28);
+        assert_eq!(detect_record_len_v2(&recs), 28);
         let payload = encode_cm_payload(&recs).expect("cm encode records failed");
+        assert_eq!(payload[0] & CM_V2_FLAG, CM_V2_FLAG);
         assert_eq!(payload[1], 28);
         let mut pos = 0usize;
         let dec = decode_cm_payload(&payload, &mut pos, recs.len()).expect("cm decode records failed");
         assert_eq!(dec, recs);
 
-        // Защита от битых заголовков
+        // Проверка 100% обратной совместимости с v1 (v0.35.0)
+        let v1_payload = encode_cm_payload_v1_legacy(&recs).expect("v1 encode failed");
+        assert_eq!(v1_payload[0] & CM_V2_FLAG, 0);
+        let mut pos_v1 = 0usize;
+        let dec_v1 = decode_cm_payload(&v1_payload, &mut pos_v1, recs.len()).expect("v1 decode failed");
+        assert_eq!(dec_v1, recs);
+        assert!(
+            payload.len() <= v1_payload.len(),
+            "expected v2 <= v1 on structured records: v2={} vs v1={}",
+            payload.len(),
+            v1_payload.len()
+        );
+
+        // Проверка широких записей L = 256 (код 1)
+        let mut wide = Vec::with_capacity(256 * 128);
+        for r in 0..128u32 {
+            for c in 0..256usize {
+                let b = if c < 4 {
+                    (r >> ((c & 3) * 8)) as u8
+                } else if (c & 7) == 0 {
+                    ((c.wrapping_mul(37) ^ ((r as usize) & 3)) & 0xFF) as u8
+                } else {
+                    (c.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8
+                };
+                wide.push(b);
+            }
+        }
+        assert_eq!(detect_record_len_v2(&wide), 1);
+        let wp = encode_cm_payload(&wide).expect("wide record encode failed");
+        assert_eq!(wp[1], 1);
+        let mut wpos = 0usize;
+        assert_eq!(decode_cm_payload(&wp, &mut wpos, wide.len()).unwrap(), wide);
+
+        // Русский UTF-8 текст с фиксированной длиной строки НЕ должен определяться как бинарная таблица
+        let ru_lines = "словоабв словогде ".repeat(400);
+        assert_eq!(detect_record_len_v2(ru_lines.as_bytes()), 0);
+
+        // Проверка префильтров x86-64 BCJ и ARM64 BCJ внутри mode = 15
+        let mut x64_buf = vec![0x90u8; 8192];
+        for k in 0..400usize {
+            let off = k * 20;
+            x64_buf[off] = 0xE8;
+            let rel = (128i32).wrapping_sub(off as i32);
+            x64_buf[off + 1..off + 5].copy_from_slice(&rel.to_le_bytes());
+        }
+        let px64 = encode_cm_payload_pref(&x64_buf, CM_PREF_X64, true).unwrap();
+        let mut pos_x64 = 0usize;
+        assert_eq!(decode_cm_payload(&px64, &mut pos_x64, x64_buf.len()).unwrap(), x64_buf);
+
+        let mut arm_buf = Vec::with_capacity(8192);
+        for idx in 0..2048u32 {
+            let imm26 = 64u32.wrapping_sub(idx) & 0x03FF_FFFF;
+            let w = if idx % 4 == 0 { 0x9400_0000 | imm26 } else { 0xAA00_03E0 };
+            arm_buf.extend_from_slice(&w.to_le_bytes());
+        }
+        arm_buf.extend_from_slice(&[0xAB, 0xCD]); // невыровненный хвост
+        let parm = encode_cm_payload_pref(&arm_buf, CM_PREF_ARM64, true).unwrap();
+        let mut pos_arm = 0usize;
+        assert_eq!(decode_cm_payload(&parm, &mut pos_arm, arm_buf.len()).unwrap(), arm_buf);
+
+        // Защита от битых заголовков (v1 и v2)
         let mut p0 = 0usize;
         assert!(decode_cm_payload(&[], &mut p0, 10).is_err());
         let mut p1 = 0usize;
         assert!(decode_cm_payload(&[9, 0, 0, 0, 0, 0], &mut p1, 10).is_err());
         let mut p2 = 0usize;
         assert!(decode_cm_payload(&[0, 2, 0, 0, 0, 0], &mut p2, 10).is_err());
+        let mut p3 = 0usize;
+        assert!(decode_cm_payload(&[0x80 | 0x20, 0, 0, 0, 0, 0], &mut p3, 10).is_err()); // reserved bits
+        let mut p4 = 0usize;
+        assert!(decode_cm_payload(&[0x80 | (5 << 2), 0, 0, 0, 0, 0], &mut p4, 10).is_err()); // invalid pref
+        let mut p5 = 0usize;
+        assert!(decode_cm_payload(&[0x80 | 3, 0, 0, 0, 0, 0], &mut p5, 10).is_err()); // invalid mem_level
     }
 
     #[test]

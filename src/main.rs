@@ -20,7 +20,7 @@ fn print_usage() {
     println!(concat!(
         "NSComp v",
         env!("CARGO_PKG_VERSION"),
-        " (формат NS12 / BWT-NS v4 Multi-Ray + NS-Text + BT4 LZ-DualProb + NS-GGUF Q4_K/Q6_K + Deflate/GZIP/PNG-2D/JPEG/BMP/WAV/Float32)"
+        " (формат NS12 / BWT-NS v4 + NS-CM v2 + NS-Text v2 + BT4 LZ-DualProb + NS-GGUF Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS + Deflate/GZIP/PNG-2D/JPEG/BMP/WAV/Float32)"
     ));
     println!();
     println!("Многофайловые архивы (папки, CRC32, пароль на просмотр и распаковку):");

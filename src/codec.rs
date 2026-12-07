@@ -483,30 +483,91 @@ fn no_pre_lzp_promising(data: &[u8]) -> bool {
 
 const CM_SAMPLE_LEN: usize = 256 * 1024;
 
-/// Быстрая проверка на выборке 256 КиБ, перспективен ли `NS-CM` (`mode = 15`) для данного блока в `Ultra`.
-fn cm_candidate_promising(data: &[u8], best_len: usize, best_mode: u8) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmPlan {
+    Skip,
+    Raw(u8),
+    RawAndPref(u8),
+    NsText,
+    BothRawAndNsText,
+}
+
+/// Быстрая проверка на выборке 256 КиБ, перспективен ли `NS-CM v2` (`mode = 15`,
+/// с опциональным BCJ-префильтром или поверх `NS-Text` `mode = 12`) в `Ultra`.
+fn cm_candidate_plan(
+    data: &[u8],
+    best_len: usize,
+    best_mode: u8,
+    is_x64: bool,
+    is_arm64: bool,
+    can_ns_text: bool,
+    suffix_sort: bool,
+) -> CmPlan {
     if best_mode == 16 {
-        return false;
+        return CmPlan::Skip;
     }
+    if is_cancelled() {
+        return CmPlan::Skip;
+    }
+    let pref = if is_x64 {
+        crate::cm::CM_PREF_X64
+    } else if is_arm64 {
+        crate::cm::CM_PREF_ARM64
+    } else {
+        crate::cm::CM_PREF_NONE
+    };
     let n = data.len();
     if n <= 512 * 1024 {
-        return !is_cancelled();
+        return if can_ns_text {
+            CmPlan::BothRawAndNsText
+        } else if pref != crate::cm::CM_PREF_NONE {
+            CmPlan::RawAndPref(pref)
+        } else {
+            CmPlan::Raw(crate::cm::CM_PREF_NONE)
+        };
     }
-    if is_cancelled() {
-        return false;
-    }
+
     let start = (n - CM_SAMPLE_LEN) / 2;
     let sample = &data[start..start + CM_SAMPLE_LEN];
-    let Some(cm_len) = crate::cm::cm_sample_size(sample) else {
-        return false;
+    let Some(cm_none_len) = crate::cm::cm_sample_size_pref(sample, crate::cm::CM_PREF_NONE, true) else {
+        return CmPlan::Skip;
     };
     if is_cancelled() {
-        return false;
+        return CmPlan::Skip;
     }
+    let (chosen_pref, cm_raw_len) = if pref != crate::cm::CM_PREF_NONE {
+        match crate::cm::cm_sample_size_pref(sample, pref, true) {
+            Some(pl) if pl < cm_none_len => (pref, pl),
+            _ => (crate::cm::CM_PREF_NONE, cm_none_len),
+        }
+    } else {
+        (crate::cm::CM_PREF_NONE, cm_none_len)
+    };
+    if is_cancelled() {
+        return CmPlan::Skip;
+    }
+
+    let cm_txt_len = if can_ns_text {
+        crate::ns_text::encode_ns_text_with_order(sample, suffix_sort).and_then(|enc_s| {
+            if is_cancelled() {
+                return None;
+            }
+            let inner = crate::cm::cm_sample_size_pref(&enc_s.data, crate::cm::CM_PREF_NONE, false)?;
+            let dict_est = (enc_s.dict_bytes.len() / 3).saturating_mul(sample.len()) / n.max(1);
+            Some(inner.saturating_add(dict_est))
+        })
+    } else {
+        None
+    };
+    if is_cancelled() {
+        return CmPlan::Skip;
+    }
+
+    let best_cm_len = cm_txt_len.map_or(cm_raw_len, |t| cm_raw_len.min(t));
     let (filtered, flags, _) = apply_bwt_prefilters(sample);
     let (bwt, primary) = bwt_encode(&filtered);
     if is_cancelled() {
-        return false;
+        return CmPlan::Skip;
     }
     let num_cap = if (flags & 0x38) == 0 {
         if (flags & 2) != 0 { 0usize } else { 2usize }
@@ -514,15 +575,33 @@ fn cm_candidate_promising(data: &[u8], best_len: usize, best_mode: u8) -> bool {
         3usize
     };
     let bwt_len = encode_bwt_ns_v32_payload(&bwt, primary, &[], num_cap).len();
-    // Для BWT-победителей (12/13/14) сравниваем честно 256 КиБ CM против 256 КиБ BWT-NS,
-    // чтобы холодный 256 КиБ CM не отсеивался из-за разогретого 40 МБ NS-Text на прозе (dickens/webster).
-    // Для не-BWT победителей (LZ-DualProb / BCJ-Planar) дополнительно сверяемся с expected_best.
-    if matches!(best_mode, 4 | 5 | 6) {
+
+    let promising = if matches!(best_mode, 4 | 5 | 6) {
         let expected_best = ((best_len as u128) * (sample.len() as u128) / (n as u128)) as usize;
         let ref_len = bwt_len.min(expected_best.saturating_mul(110) / 100);
-        cm_len.saturating_mul(100) <= ref_len.saturating_mul(104)
+        best_cm_len.saturating_mul(100) <= ref_len.saturating_mul(104)
     } else {
-        cm_len.saturating_mul(100) <= bwt_len.saturating_mul(106)
+        best_cm_len.saturating_mul(100) <= bwt_len.saturating_mul(106)
+    };
+    if !promising {
+        return CmPlan::Skip;
+    }
+
+    match cm_txt_len {
+        Some(txt_len) => {
+            if txt_len.saturating_mul(100) < cm_raw_len.saturating_mul(99) {
+                CmPlan::NsText
+            } else if cm_raw_len.saturating_mul(100) < txt_len.saturating_mul(99) {
+                CmPlan::Raw(chosen_pref)
+            } else if n <= 4 * 1024 * 1024 {
+                CmPlan::BothRawAndNsText
+            } else if txt_len <= cm_raw_len {
+                CmPlan::NsText
+            } else {
+                CmPlan::Raw(chosen_pref)
+            }
+        }
+        None => CmPlan::Raw(chosen_pref),
     }
 }
 
@@ -722,12 +801,36 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
     NsTextPlan { decision, try_pre_lzp, try_no_pre_lzp, suffix_sort, prefer_cap5 }
 }
 
+fn wrap_ns_text_dict(dict_bytes: &[u8]) -> Vec<u8> {
+    let (dbwt, dprim) = bwt_encode(dict_bytes);
+    let dp = wrap_filtered_payload((6 << 3) | 0x40, 0, dict_bytes.len(), &encode_bwt_ns_v32_payload(&dbwt, dprim, &[], 2));
+    if dp.len() < dict_bytes.len() {
+        wrap_block(dict_bytes.len(), 10, &dp)
+    } else {
+        wrap_block(dict_bytes.len(), 0, dict_bytes)
+    }
+}
+
+fn encode_ns_text_cm_payload(data: &[u8], suffix_sort: bool) -> Option<Vec<u8>> {
+    let enc = crate::ns_text::encode_ns_text_with_order(data, suffix_sort)?;
+    if is_cancelled() {
+        return None;
+    }
+    let p_cm = crate::cm::encode_cm_payload_pref(&enc.data, crate::cm::CM_PREF_NONE, false)?;
+    let inner_block = wrap_block(enc.data.len(), 15, &p_cm);
+    let dict_block = wrap_ns_text_dict(&enc.dict_bytes);
+    let mut payload = Vec::with_capacity(dict_block.len() + inner_block.len());
+    payload.extend_from_slice(&dict_block);
+    payload.extend_from_slice(&inner_block);
+    Some(payload)
+}
+
 fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) -> Option<Vec<u8>> {
     let enc = crate::ns_text::encode_ns_text_with_order(data, plan.suffix_sort)?;
     if is_cancelled() {
         return None;
     }
-    let use_cap5 = enc.dict_bytes.first().copied() == Some(2) && plan.prefer_cap5;
+    let use_cap5 = matches!(enc.dict_bytes.first().copied(), Some(2 | 3)) && plan.prefer_cap5;
     let (mut inner_mode, mut inner_p) = if plan.try_pre_lzp {
         let (filtered, flags, esc) = apply_bwt_prefilters(&enc.data);
         let (bwt, primary, anchors) = bwt_encode_anchors(&filtered);
@@ -749,15 +852,7 @@ fn encode_ns_text_bwt_payload(data: &[u8], num_rays: usize, plan: NsTextPlan) ->
     let _ = (&mut inner_mode, &mut inner_p);
     let inner_block = wrap_block(enc.data.len(), inner_mode, &inner_p);
     // Сжимаем сам словарь (15–20 КБ -> ~6–7 КБ, экономит ~35–40 КБ на enwik8 за <3 мс)
-    let dict_block = {
-        let (dbwt, dprim) = bwt_encode(&enc.dict_bytes);
-        let dp = wrap_filtered_payload((6 << 3) | 0x40, 0, enc.dict_bytes.len(), &encode_bwt_ns_v32_payload(&dbwt, dprim, &[], 2));
-        if dp.len() < enc.dict_bytes.len() {
-            wrap_block(enc.dict_bytes.len(), 10, &dp)
-        } else {
-            wrap_block(enc.dict_bytes.len(), 0, &enc.dict_bytes)
-        }
-    };
+    let dict_block = wrap_ns_text_dict(&enc.dict_bytes);
     let mut payload = Vec::with_capacity(dict_block.len() + inner_block.len());
     payload.extend_from_slice(&dict_block);
     payload.extend_from_slice(&inner_block);
@@ -1103,6 +1198,8 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 }
             }
 
+            let mut ns_text_suffix_sort = false;
+            let mut ns_text_eligible = false;
             if run_bwt && best_mode != 9 {
                 let p_lzp = encode_lzp_payload(data);
                 if p_lzp.len() < best_len {
@@ -1117,6 +1214,8 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 } else {
                     NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true, suffix_sort: false, prefer_cap5: false }
                 };
+                ns_text_suffix_sort = ns_text_plan.suffix_sort;
+                ns_text_eligible = !is_bin && crate::ns_text::is_text_dict_candidate(data);
                 if ns_text_plan.decision != NsTextDecision::Skip {
                     if let Some(p_txt) = encode_ns_text_bwt_payload(data, num_rays, ns_text_plan) {
                         if p_txt.len() < best_len {
@@ -1214,20 +1313,77 @@ fn compress_block_mode(data: &[u8], mode: CompressMode, has_precomp: bool, num_r
                 }
             }
 
-            // NS-CM (mode = 15): битовый Context-Mixing кодек (только в Ultra, после быстрой пробы 256 КиБ).
+            // NS-CM v2 (mode = 15, с опциональным BCJ-префильтром или поверх NS-Text mode = 12):
+            // битовый Context-Mixing кодек (только в Ultra, после быстрой пробы 256 КиБ).
             if mode == CompressMode::Ultra
                 && n >= 4096
                 && best_len * 100 >= n * 5
                 && best_len * 100 <= n * 92
-                && cm_candidate_promising(data, best_len, best_mode)
             {
-                if let Some(p_cm) = crate::cm::encode_cm_payload(data) {
-                    if p_cm.len() < best_len {
-                        best_mode = 15;
-                        best_owned = Some(p_cm);
+                let cm_plan = cm_candidate_plan(
+                    data,
+                    best_len,
+                    best_mode,
+                    is_x64,
+                    is_arm64,
+                    ns_text_eligible,
+                    ns_text_suffix_sort,
+                );
+                match cm_plan {
+                    CmPlan::Skip => {}
+                    CmPlan::Raw(pref) => {
+                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref(data, pref, true) {
+                            if p_cm.len() < best_len {
+                                best_mode = 15;
+                                best_len = p_cm.len();
+                                best_owned = Some(p_cm);
+                            }
+                        }
+                    }
+                    CmPlan::RawAndPref(pref) => {
+                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref(data, pref, true) {
+                            if p_cm.len() < best_len {
+                                best_mode = 15;
+                                best_len = p_cm.len();
+                                best_owned = Some(p_cm);
+                            }
+                        }
+                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref(data, crate::cm::CM_PREF_NONE, true) {
+                            if p_cm.len() < best_len {
+                                best_mode = 15;
+                                best_len = p_cm.len();
+                                best_owned = Some(p_cm);
+                            }
+                        }
+                    }
+                    CmPlan::NsText => {
+                        if let Some(p_txt_cm) = encode_ns_text_cm_payload(data, ns_text_suffix_sort) {
+                            if p_txt_cm.len() < best_len {
+                                best_mode = 12;
+                                best_len = p_txt_cm.len();
+                                best_owned = Some(p_txt_cm);
+                            }
+                        }
+                    }
+                    CmPlan::BothRawAndNsText => {
+                        if let Some(p_txt_cm) = encode_ns_text_cm_payload(data, ns_text_suffix_sort) {
+                            if p_txt_cm.len() < best_len {
+                                best_mode = 12;
+                                best_len = p_txt_cm.len();
+                                best_owned = Some(p_txt_cm);
+                            }
+                        }
+                        if let Some(p_cm) = crate::cm::encode_cm_payload_pref(data, crate::cm::CM_PREF_NONE, true) {
+                            if p_cm.len() < best_len {
+                                best_mode = 15;
+                                best_len = p_cm.len();
+                                best_owned = Some(p_cm);
+                            }
+                        }
                     }
                 }
             }
+            let _ = best_len;
 
             match best_owned {
                 Some(ref buf) => wrap_block(n, best_mode, buf),

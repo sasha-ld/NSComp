@@ -2054,10 +2054,14 @@ pub(crate) fn decompress_lz_dp<const EXACT: bool>(
     let mut reps = [1usize; 4];
     let mut state = 0usize;
 
+    let rc_limit = rc.data.len().saturating_add(8);
     let mut next_cancel_check = 0;
     while out.len() < orig_n {
         let cur_pos = out.len();
         if cur_pos >= next_cancel_check {
+            if rc.ptr > rc_limit {
+                return Err("Обрезанный или повреждённый поток LZ-DualProb".into());
+            }
             if is_cancelled() {
                 return Err("Операция отменена пользователем".into());
             }
@@ -2138,6 +2142,9 @@ pub(crate) fn decompress_lz_dp<const EXACT: bool>(
         }
     }
 
+    if rc.ptr > rc_limit {
+        return Err("Обрезанный или повреждённый поток LZ-DualProb".into());
+    }
     if EXACT && (rc.ptr != rc.data.len() || rc.code != 0) {
         return Err("Некорректное завершение потока LZ-DualProb".into());
     }

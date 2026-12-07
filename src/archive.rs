@@ -572,7 +572,7 @@ fn plain_gz_output_name(path: &Path) -> String {
     format!("{}.out", fname)
 }
 
-fn read_chunk_len(reader: &mut BufReader<File>, toc_offset: u64, cidx: u32) -> Result<usize, String> {
+fn read_chunk_len<R: Read + Seek>(reader: &mut BufReader<R>, toc_offset: u64, cidx: u32) -> Result<usize, String> {
     let start = reader.stream_position().map_err(|e| e.to_string())?;
     let available = toc_offset.saturating_sub(start);
     if available < 4 {
@@ -605,12 +605,12 @@ fn read_nsca_bytes(reader: &mut impl Read, len: usize) -> Result<Vec<u8>, String
     Ok(data)
 }
 
-fn read_bounded_chunk(reader: &mut BufReader<File>, toc_offset: u64, cidx: u32) -> Result<Vec<u8>, String> {
+fn read_bounded_chunk<R: Read + Seek>(reader: &mut BufReader<R>, toc_offset: u64, cidx: u32) -> Result<Vec<u8>, String> {
     let clen = read_chunk_len(reader, toc_offset, cidx)?;
     read_nsca_bytes(reader, clen)
 }
 
-fn ensure_chunks_end(reader: &mut BufReader<File>, toc_offset: u64) -> Result<(), String> {
+fn ensure_chunks_end<R: Read + Seek>(reader: &mut BufReader<R>, toc_offset: u64) -> Result<(), String> {
     if reader.stream_position().map_err(|e| e.to_string())? != toc_offset {
         return Err("Лишние байты между чанками и оглавлением NSCA".into());
     }
@@ -2500,6 +2500,596 @@ fn parse_nsca_parts<'a>(
     }
 }
 
+/// Читатель многотомных архивов (`.nsc.001`, `.nsc.002`, ...) с прозрачной поддержкой `Read + Seek`.
+struct MultiVolumeReader {
+    parts: Vec<(File, u64, u64)>, // (file, start_offset, len)
+    total_len: u64,
+    pos: u64,
+}
+
+impl MultiVolumeReader {
+    fn open(paths: &[PathBuf]) -> Result<Self, String> {
+        let mut parts = Vec::with_capacity(paths.len());
+        let mut total_len = 0u64;
+        for p in paths {
+            let f = open_input_file(p)
+                .map_err(|e| format!("Ошибка открытия тома {}: {}", p.display(), e))?;
+            let len = f.metadata().map_err(|e| e.to_string())?.len();
+            parts.push((f, total_len, len));
+            total_len = total_len
+                .checked_add(len)
+                .ok_or_else(|| "Переполнение суммарного размера многотомного архива".to_string())?;
+        }
+        Ok(Self { parts, total_len, pos: 0 })
+    }
+}
+
+impl Read for MultiVolumeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        let idx = self
+            .parts
+            .partition_point(|&(_, start, len)| start + len <= self.pos);
+        if idx >= self.parts.len() {
+            return Ok(0);
+        }
+        let (ref mut file, start, len) = self.parts[idx];
+        let local_off = self.pos - start;
+        let rem = (len - local_off).min(buf.len() as u64) as usize;
+        file.seek(SeekFrom::Start(local_off))?;
+        let n = file.read(&mut buf[..rem])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for MultiVolumeReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(o) => o as i128,
+            SeekFrom::End(d) => self.total_len as i128 + d as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Отрицательное смещение при seek по многотомному архиву",
+            ));
+        }
+        self.pos = (target as u64).min(self.total_len);
+        Ok(self.pos)
+    }
+}
+
+enum ArchiveStream {
+    Single(File, u64),
+    Multi(MultiVolumeReader),
+}
+
+impl ArchiveStream {
+    fn total_len(&self) -> u64 {
+        match self {
+            ArchiveStream::Single(_, len) => *len,
+            ArchiveStream::Multi(m) => m.total_len,
+        }
+    }
+}
+
+impl Read for ArchiveStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ArchiveStream::Single(f, _) => f.read(buf),
+            ArchiveStream::Multi(m) => m.read(buf),
+        }
+    }
+}
+
+impl Seek for ArchiveStream {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            ArchiveStream::Single(f, _) => f.seek(pos),
+            ArchiveStream::Multi(m) => m.seek(pos),
+        }
+    }
+}
+
+fn detect_split_volumes(path: &Path) -> Option<Vec<PathBuf>> {
+    let fname = path.file_name()?.to_string_lossy();
+    if fname.len() <= 4 || !fname.ends_with(".001") {
+        return None;
+    }
+    let prefix = &fname[..fname.len() - 4];
+    let parent = path.parent();
+    let mut vols = Vec::new();
+    for idx in 1u32..=999 {
+        let name = format!("{}.{:03}", prefix, idx);
+        let p = match parent {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(&name),
+            _ => PathBuf::from(&name),
+        };
+        if win_long_path(&p).is_file() {
+            vols.push(p);
+        } else {
+            break;
+        }
+    }
+    if vols.is_empty() { None } else { Some(vols) }
+}
+
+fn open_archive_stream(path: &Path) -> Result<(ArchiveStream, bool), String> {
+    if let Some(vols) = detect_split_volumes(path) {
+        let multi = MultiVolumeReader::open(&vols)?;
+        return Ok((ArchiveStream::Multi(multi), vols.len() > 1));
+    }
+    let f = open_input_file(path).map_err(|e| format!("Ошибка открытия файла: {}", e))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    Ok((ArchiveStream::Single(f, len), false))
+}
+
+/// Создаёт многотомный `.nsc`-архив (`<out>.001`, `<out>.002`, ...) с размером тома `volume_bytes`.
+pub fn create_nsc_archive_volumes<F>(
+    inputs: &[PathBuf],
+    output_base_path: &Path,
+    mode: CompressMode,
+    block_size: usize,
+    password: Option<&str>,
+    volume_bytes: u64,
+    on_progress: F,
+) -> Result<(PackSummary, Vec<PathBuf>), String>
+where
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    if volume_bytes < 64 * 1024 {
+        return Err("Размер тома должен быть не меньше 64 КиБ".into());
+    }
+    let (tmp_full_path, tmp_file) = create_exclusive_temp_sibling(output_base_path)
+        .map_err(|e| format!("Не удалось создать временный архив: {}", e))?;
+    drop(tmp_file);
+    let _ = fs::remove_file(win_long_path(&tmp_full_path));
+
+    let summary = match create_nsc_archive(inputs, &tmp_full_path, mode, block_size, password, on_progress) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = fs::remove_file(win_long_path(&tmp_full_path));
+            return Err(e);
+        }
+    };
+
+    let split_res: Result<Vec<PathBuf>, String> = (|| {
+        let mut src = File::open(win_long_path(&tmp_full_path)).map_err(|e| e.to_string())?;
+        let total = src.metadata().map_err(|e| e.to_string())?.len();
+        let num_vols = total.div_ceil(volume_bytes).max(1);
+        if num_vols > 999 {
+            return Err(format!("Слишком много томов ({} > 999): увеличьте размер тома -v", num_vols));
+        }
+        let base_str = output_base_path.to_string_lossy();
+        let mut buf = vec![0u8; STREAM_BUF_SIZE];
+        let mut created: Vec<PathBuf> = Vec::with_capacity(num_vols as usize);
+        let mut remaining = total;
+        for vol_idx in 1..=num_vols {
+            let vol_path = PathBuf::from(format!("{}.{:03}", base_str, vol_idx));
+            let to_copy = remaining.min(volume_bytes);
+            if let Err(e) = write_atomic_distinct_with(None, &vol_path, |bw| {
+                let mut left = to_copy;
+                while left > 0 {
+                    let want = (left as usize).min(buf.len());
+                    src.read_exact(&mut buf[..want]).map_err(|e| e.to_string())?;
+                    bw.write_all(&buf[..want]).map_err(|e| e.to_string())?;
+                    left -= want as u64;
+                }
+                Ok(())
+            }) {
+                for p in &created {
+                    let _ = fs::remove_file(win_long_path(p));
+                }
+                return Err(e);
+            }
+            created.push(vol_path);
+            remaining -= to_copy;
+        }
+        Ok(created)
+    })();
+
+    let _ = fs::remove_file(win_long_path(&tmp_full_path));
+    let volumes = split_res?;
+    Ok((summary, volumes))
+}
+
+/// Дописывает новые файлы и папки в существующий потоковый архив `NSCA Chunked` (`.nsc`)
+/// без пересжатия старых чанков:
+/// - Для незашифрованных архивов дописывает новые чанки прямо на место старого футера TOC (O(размер новых файлов))
+///   с откатом старого TOC и заголовка при ошибке/отмене.
+/// - Для зашифрованных архивов перешифровывает сырые сжатые чанки на новый `(salt, nonce_base)` (без расжатия!)
+///   в атомарном временном файле, гарантируя отсутствие повторного использования nonce ChaCha20-Poly1305.
+pub fn append_to_nsc_archive<F>(
+    archive_path: &Path,
+    inputs: &[PathBuf],
+    mode: CompressMode,
+    block_size: usize,
+    password: Option<&str>,
+    on_progress: F,
+) -> Result<PackSummary, String>
+where
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    check_cancelled()?;
+    if inputs.is_empty() {
+        return Err("Не выбраны файлы или папки для добавления в архив".into());
+    }
+    if detect_split_volumes(archive_path).is_some_and(|v| v.len() > 1) {
+        return Err("Дописывание в многотомные архивы (.001/.002/...) не поддерживается".into());
+    }
+    let block_size = block_size.max(65_536);
+
+    // 1. Читаем заголовок и оглавление существующего архива NSCA Chunked
+    let mut existing = open_input_file(archive_path)
+        .map_err(|e| format!("Не удалось открыть архив {}: {}", archive_path.display(), e))?;
+    let old_archive_size = existing.metadata().map_err(|e| e.to_string())?.len();
+    let mut head = [0u8; 5];
+    existing
+        .read_exact(&mut head)
+        .map_err(|_| "Повреждённый заголовок архива NSCA".to_string())?;
+    if &head[0..4] != ARCHIVE_MAGIC {
+        return Err("Дописывание поддерживается только для архивов NSCA (.nsc)".into());
+    }
+    let flags = checked_nsca_flags(head[4])?;
+    if (flags & FLAG_CHUNKED) == 0 {
+        return Err("Дописывание поддерживается только для потоковых архивов NSCA Chunked".into());
+    }
+    let encrypted = (flags & FLAG_ENCRYPTED) != 0;
+    let old_nsca = ChunkedNsca::read(&mut existing, old_archive_size, encrypted, password)?;
+    let old_toc_offset = old_nsca.toc_offset;
+    let old_chunk_count = old_nsca.chunk_count;
+    let old_entries = old_nsca.entries;
+    let old_chunks_start = if encrypted { 5 + 16 + 12 + 12 } else { 5 + 12 } as u64;
+
+    // 2. Собираем новые пути, запрещая перезапись самого архива и коллизии с существующими путями
+    let arc_key = canonical_compare_key(archive_path);
+    let mut seen_rel = PackPathSet::new();
+    for e in &old_entries {
+        seen_rel.insert(&e.path);
+    }
+
+    let mut collected: Vec<CollectedEntry> = Vec::new();
+    for inp in inputs {
+        check_cancelled()?;
+        let meta = fs::symlink_metadata(win_long_path(inp))
+            .map_err(|e| format!("Не удалось прочитать метаданные {}: {}", inp.display(), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("Архивация ссылок не поддерживается: {}", inp.display()));
+        }
+        if canonical_paths_equal(&canonical_compare_key(inp), &arc_key) {
+            return Err(format!(
+                "Нельзя добавить архив в самого себя: {}",
+                archive_path.display()
+            ));
+        }
+        let base_name = inp
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        if meta.is_file() {
+            if !seen_rel.insert(&base_name) {
+                return Err(format!(
+                    "Файл '{}' уже существует в архиве или указан дважды",
+                    base_name
+                ));
+            }
+            collected.push((base_name, inp.clone(), false, file_mtime(&meta), meta.len()));
+        } else if meta.is_dir() {
+            if !seen_rel.insert(&base_name) {
+                return Err(format!(
+                    "Папка '{}' уже существует в архиве или указана дважды",
+                    base_name
+                ));
+            }
+            let inp_key = canonical_compare_key(inp);
+            let arc_inside_inp = canonical_path_inside_dir(&arc_key, &inp_key);
+            collected.push((base_name.clone(), inp.clone(), true, file_mtime(&meta), 0));
+            for entry in WalkDir::new(inp).min_depth(1) {
+                check_cancelled()?;
+                let entry = entry.map_err(|e| format!("Ошибка обхода папки: {}", e))?;
+                let m = entry.metadata().map_err(|e| e.to_string())?;
+                if m.file_type().is_symlink() || !(m.is_dir() || m.is_file()) {
+                    return Err(format!("Неподдерживаемый тип исходного файла: {}", entry.path().display()));
+                }
+                if arc_inside_inp && canonical_paths_equal(&canonical_compare_key(entry.path()), &arc_key) {
+                    return Err(format!(
+                        "Нельзя добавить архив внутрь самого себя: {}",
+                        archive_path.display()
+                    ));
+                }
+                let rel = entry.path().strip_prefix(inp).map_err(|e| e.to_string())?;
+                let rel_str = format!("{}/{}", base_name, rel.to_string_lossy().replace('\\', "/"));
+                if !seen_rel.insert(&rel_str) {
+                    return Err(format!(
+                        "Путь '{}' уже существует в архиве или указан дважды",
+                        rel_str
+                    ));
+                }
+                let is_d = m.is_dir();
+                collected.push((
+                    rel_str,
+                    entry.path().to_path_buf(),
+                    is_d,
+                    file_mtime(&m),
+                    if is_d { 0 } else { m.len() },
+                ));
+            }
+        } else {
+            return Err(format!("Неподдерживаемый тип исходного файла: {}", inp.display()));
+        }
+    }
+
+    // Директории вперёд, файлы по расширению и убыванию размера
+    collected.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.4.cmp(&a.4))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let total_input_bytes = collected.iter().try_fold(0u64, |acc, e| {
+        acc.checked_add(e.4).ok_or("Переполнение суммарного размера добавляемых файлов")
+    })?;
+    let total_bytes_usize = total_input_bytes.min(usize::MAX as u64) as usize;
+
+    // 3. Сжимаем добавляемые файлы в новые solid-чанки (без пересжатия старых!)
+    let mut new_entries = old_entries;
+    let mut files_count = 0usize;
+    let mut dirs_count = 0usize;
+    let mut total_stats = BlockStats::default();
+    let mut new_chunks_comp: Vec<Vec<u8>> = Vec::new();
+    let solid_hard = if usize::BITS >= 64 {
+        let ram_gb = codec::total_system_ram_bytes() / (1024 * 1024 * 1024);
+        if ram_gb < 12 { 512 * 1024 * 1024 } else { 1024 * 1024 * 1024 }
+    } else {
+        256 * 1024 * 1024
+    };
+    let mut solid_buf = Vec::with_capacity(solid_hard.min(total_bytes_usize.max(4096)));
+    let mut read_buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut processed = 0usize;
+
+    let mut flush_new_chunk = |buf: &mut Vec<u8>| -> Result<(), String> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        check_cancelled()?;
+        let base_done = processed;
+        let chunk_len = buf.len();
+        let (comp, st) = codec::compress_bytes_with_progress(buf, mode, block_size, |db, tb, dbytes, tbytes| {
+            let scaled = if tbytes > 0 {
+                ((chunk_len as u128 * dbytes as u128) / tbytes as u128) as usize
+            } else {
+                0
+            };
+            on_progress(db, tb, (base_done + scaled).min(total_bytes_usize), total_bytes_usize.max(1));
+        });
+        check_cancelled()?;
+        total_stats.raw += st.raw;
+        total_stats.bwt_ns += st.bwt_ns;
+        total_stats.lzp += st.lzp;
+        total_stats.lz += st.lz;
+        total_stats.precomp += st.precomp;
+        new_chunks_comp.push(comp);
+        processed = (base_done + chunk_len).min(total_bytes_usize);
+        buf.clear();
+        Ok(())
+    };
+
+    for (rel_path, full_path, is_dir, mtime, _est) in collected {
+        check_cancelled()?;
+        if is_dir {
+            dirs_count += 1;
+            new_entries.push(ArchiveEntry {
+                path: rel_path,
+                is_dir: true,
+                size: 0,
+                compressed_size: None,
+                mtime,
+                crc32: 0,
+                uses_aes_mac: false,
+            });
+        } else {
+            let f = open_input_file(&full_path)
+                .map_err(|e| format!("Не удалось открыть {}: {}", full_path.display(), e))?;
+            let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
+            let mut hasher = Crc32::new();
+            let mut file_sz = 0u64;
+            loop {
+                check_cancelled()?;
+                let n = reader
+                    .read(&mut read_buf)
+                    .map_err(|e| format!("Ошибка чтения {}: {}", full_path.display(), e))?;
+                if n == 0 {
+                    break;
+                }
+                let slice = &read_buf[..n];
+                hasher.update(slice);
+                file_sz += n as u64;
+                let mut off = 0usize;
+                while off < n {
+                    let space = solid_hard.saturating_sub(solid_buf.len()).max(1);
+                    let take = space.min(n - off);
+                    solid_buf.extend_from_slice(&slice[off..off + take]);
+                    off += take;
+                    if solid_buf.len() >= solid_hard {
+                        flush_new_chunk(&mut solid_buf)?;
+                    }
+                }
+            }
+            files_count += 1;
+            new_entries.push(ArchiveEntry {
+                path: rel_path,
+                is_dir: false,
+                size: file_sz,
+                compressed_size: None,
+                mtime,
+                crc32: hasher.finalize(),
+                uses_aes_mac: false,
+            });
+        }
+    }
+    flush_new_chunk(&mut solid_buf)?;
+
+    let new_chunk_count = old_chunk_count
+        .checked_add(new_chunks_comp.len() as u32)
+        .ok_or("Слишком много чанков NSCA")?;
+    let toc_raw = serialize_toc(&new_entries);
+    let (toc_comp, _) = codec::compress_bytes_with_progress(&toc_raw, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+    check_cancelled()?;
+    if toc_comp.is_empty() {
+        return Err("Не удалось сжать обновлённое оглавление NSCA".into());
+    }
+
+    // 4. Записываем результат
+    let archive_bytes = if !encrypted {
+        // Быстрый путь O(новые данные): сохраняем копию старого TOC для отката и дописываем с old_toc_offset
+        existing.seek(SeekFrom::Start(old_toc_offset)).map_err(|e| e.to_string())?;
+        let old_toc_bytes = read_nsca_bytes(&mut existing, (old_archive_size - old_toc_offset) as usize)?;
+        drop(existing);
+
+        let mut rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(win_long_path(archive_path))
+            .map_err(|e| format!("Не удалось открыть архив для записи {}: {}", archive_path.display(), e))?;
+
+        let write_res: Result<u64, String> = (|| {
+            rw.seek(SeekFrom::Start(old_toc_offset)).map_err(|e| e.to_string())?;
+            for chunk in &new_chunks_comp {
+                let clen = u32::try_from(chunk.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
+                rw.write_all(&clen.to_le_bytes()).map_err(|e| e.to_string())?;
+                rw.write_all(chunk).map_err(|e| e.to_string())?;
+            }
+            let new_toc_offset = rw.stream_position().map_err(|e| e.to_string())?;
+            let toc_len = u32::try_from(toc_comp.len()).map_err(|_| "Оглавление слишком велико для NSCA")?;
+            rw.write_all(&toc_len.to_le_bytes()).map_err(|e| e.to_string())?;
+            rw.write_all(&toc_comp).map_err(|e| e.to_string())?;
+            let final_len = rw.stream_position().map_err(|e| e.to_string())?;
+            rw.set_len(final_len).map_err(|e| e.to_string())?;
+            rw.seek(SeekFrom::Start(5)).map_err(|e| e.to_string())?;
+            rw.write_all(&new_toc_offset.to_le_bytes()).map_err(|e| e.to_string())?;
+            rw.write_all(&new_chunk_count.to_le_bytes()).map_err(|e| e.to_string())?;
+            rw.flush().map_err(|e| e.to_string())?;
+            Ok(final_len)
+        })();
+
+        match write_res {
+            Ok(len) => len,
+            Err(e) => {
+                // Откатываем старый TOC и заголовок при сбое записи
+                let _ = rw.seek(SeekFrom::Start(old_toc_offset));
+                let _ = rw.write_all(&old_toc_bytes);
+                let _ = rw.set_len(old_archive_size);
+                let _ = rw.seek(SeekFrom::Start(5));
+                let _ = rw.write_all(&old_toc_offset.to_le_bytes());
+                let _ = rw.write_all(&old_chunk_count.to_le_bytes());
+                let _ = rw.flush();
+                return Err(e);
+            }
+        }
+    } else {
+        // Зашифрованный путь: свежий случайный (salt, nonce_base) -> ноль повторов nonce ChaCha20-Poly1305!
+        let pwd = password.filter(|p| !p.is_empty()).ok_or("PASSWORD_REQUIRED")?;
+        let mut new_salt = [0u8; 16];
+        let mut new_nbase = [0u8; 12];
+        getrandom::getrandom(&mut new_salt).map_err(|e| format!("Ошибка RNG: {}", e))?;
+        getrandom::getrandom(&mut new_nbase).map_err(|e| format!("Ошибка RNG: {}", e))?;
+        let new_key = derive_key(pwd, &new_salt)?;
+        let new_cipher = ChaCha20Poly1305::new_from_slice(&new_key).map_err(|e| e.to_string())?;
+        let old_cipher = old_nsca.cipher.as_ref().ok_or("Внутренняя ошибка шифра NSCA")?;
+
+        let (tmp_path, tmp_file) = create_exclusive_temp_sibling(archive_path)
+            .map_err(|e| format!("Не удалось создать временный архив: {}", e))?;
+        let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, tmp_file);
+
+        let write_res: Result<u64, String> = (|| {
+            writer.write_all(ARCHIVE_MAGIC).map_err(|e| e.to_string())?;
+            writer.write_all(&[FLAG_CHUNKED | FLAG_ENCRYPTED]).map_err(|e| e.to_string())?;
+            writer.write_all(&new_salt).map_err(|e| e.to_string())?;
+            writer.write_all(&new_nbase).map_err(|e| e.to_string())?;
+            let toc_meta_pos = writer.stream_position().map_err(|e| e.to_string())?;
+            writer.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?;
+            writer.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
+
+            // Перешифровываем старые чанки без расжатия/пересжатия (с проверкой границ old_toc_offset)
+            existing.seek(SeekFrom::Start(old_chunks_start)).map_err(|e| e.to_string())?;
+            let mut ex_reader = BufReader::with_capacity(STREAM_BUF_SIZE, existing);
+            for cidx in 0..old_chunk_count {
+                check_cancelled()?;
+                let enc_chunk = read_bounded_chunk(&mut ex_reader, old_toc_offset, cidx)?;
+                let old_nonce = derive_chunk_nonce(&old_nsca.nonce_base, u64::from(cidx));
+                let raw_comp = old_cipher
+                    .decrypt(Nonce::from_slice(&old_nonce), enc_chunk.as_ref())
+                    .map_err(|_| format!("Повреждённый чанк #{} при обновлении архива", cidx))?;
+                let new_nonce = derive_chunk_nonce(&new_nbase, u64::from(cidx));
+                let re_enc = new_cipher
+                    .encrypt(Nonce::from_slice(&new_nonce), raw_comp.as_ref())
+                    .map_err(|_| "Ошибка перешифрования чанка".to_string())?;
+                let rlen = u32::try_from(re_enc.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
+                writer.write_all(&rlen.to_le_bytes()).map_err(|e| e.to_string())?;
+                writer.write_all(&re_enc).map_err(|e| e.to_string())?;
+            }
+            ensure_chunks_end(&mut ex_reader, old_toc_offset)?;
+            drop(ex_reader);
+
+            // Дописываем новые сжатые чанки
+            for (i, comp) in new_chunks_comp.iter().enumerate() {
+                let cidx = old_chunk_count as u64 + i as u64;
+                let new_nonce = derive_chunk_nonce(&new_nbase, cidx);
+                let enc = new_cipher
+                    .encrypt(Nonce::from_slice(&new_nonce), comp.as_ref())
+                    .map_err(|_| "Ошибка шифрования нового чанка".to_string())?;
+                let elen = u32::try_from(enc.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
+                writer.write_all(&elen.to_le_bytes()).map_err(|e| e.to_string())?;
+                writer.write_all(&enc).map_err(|e| e.to_string())?;
+            }
+
+            let new_toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
+            let toc_nonce = derive_chunk_nonce(&new_nbase, u64::MAX);
+            let toc_enc = new_cipher
+                .encrypt(Nonce::from_slice(&toc_nonce), toc_comp.as_ref())
+                .map_err(|_| "Ошибка шифрования оглавления".to_string())?;
+            let tlen = u32::try_from(toc_enc.len()).map_err(|_| "Оглавление слишком велико для NSCA")?;
+            writer.write_all(&tlen.to_le_bytes()).map_err(|e| e.to_string())?;
+            writer.write_all(&toc_enc).map_err(|e| e.to_string())?;
+            let final_len = writer.stream_position().map_err(|e| e.to_string())?;
+
+            writer.seek(SeekFrom::Start(toc_meta_pos)).map_err(|e| e.to_string())?;
+            writer.write_all(&new_toc_offset.to_le_bytes()).map_err(|e| e.to_string())?;
+            writer.write_all(&new_chunk_count.to_le_bytes()).map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+            Ok(final_len)
+        })();
+
+        drop(writer);
+        let final_len = match write_res {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = fs::remove_file(win_long_path(&tmp_path));
+                return Err(e);
+            }
+        };
+        if let Err(e) = replace_file_atomic(&tmp_path, archive_path) {
+            let _ = fs::remove_file(win_long_path(&tmp_path));
+            return Err(format!("Не удалось сохранить обновлённый архив: {}", e));
+        }
+        final_len
+    };
+
+    on_progress(1, 1, total_bytes_usize, total_bytes_usize.max(1));
+    Ok(PackSummary {
+        files_count,
+        dirs_count,
+        total_input_bytes,
+        archive_bytes,
+        encrypted,
+        stats: total_stats,
+    })
+}
+
 fn checked_nsca_flags(flags: u8) -> Result<u8, String> {
     if flags & !(FLAG_ENCRYPTED | FLAG_CHUNKED) != 0 {
         return Err(format!("Неизвестный флаг архива NSCA: {}", flags));
@@ -2516,8 +3106,12 @@ struct ChunkedNsca {
 }
 
 impl ChunkedNsca {
-    fn read(file: &mut File, encrypted: bool, password: Option<&str>) -> Result<Self, String> {
-        let archive_size = file.metadata().map_err(|e| e.to_string())?.len();
+    fn read<R: Read + Seek>(
+        file: &mut R,
+        archive_size: u64,
+        encrypted: bool,
+        password: Option<&str>,
+    ) -> Result<Self, String> {
         file.seek(SeekFrom::Start(5)).map_err(|e| e.to_string())?;
         let mut nonce_base = [0u8; 12];
         let cipher = if encrypted {
@@ -2576,12 +3170,11 @@ impl ChunkedNsca {
     }
 }
 
-/// Читает оглавление любого поддерживаемого архива (`.nsc` NSCA/NS11, `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`).
+/// Читает оглавление любого поддерживаемого архива (`.nsc` NSCA/NS11, многотомные `.nsc.001`, `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`).
 pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveInfo, String> {
     check_cancelled()?;
-    let mut f = open_input_file(path).map_err(|e| format!("Ошибка открытия файла: {}", e))?;
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    let archive_size = meta.len();
+    let (mut f, is_multi) = open_archive_stream(path)?;
+    let archive_size = f.total_len();
 
     let mut head = [0u8; 8];
     let nread = f.read(&mut head).map_err(|e| e.to_string())?;
@@ -2592,14 +3185,16 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
         let encrypted = (flags & FLAG_ENCRYPTED) != 0;
         let chunked = (flags & FLAG_CHUNKED) != 0;
         if chunked {
-            let entries = ChunkedNsca::read(&mut f, encrypted, password)?.entries;
+            let entries = ChunkedNsca::read(&mut f, archive_size, encrypted, password)?.entries;
             let total_uncompressed = checked_entries_total_size(&entries)?;
+            let fmt = match (encrypted, is_multi) {
+                (true, true) => "NSC (Multi-Volume + ChaCha20)",
+                (true, false) => "NSC (NSCA Stream + ChaCha20)",
+                (false, true) => "NSC (Multi-Volume Solid)",
+                (false, false) => "NSC (NSCA Stream Solid)",
+            };
             return Ok(ArchiveInfo {
-                format: if encrypted {
-                    "NSC (NSCA Stream + ChaCha20)".into()
-                } else {
-                    "NSC (NSCA Stream Solid)".into()
-                },
+                format: fmt.into(),
                 encrypted,
                 archive_size,
                 total_uncompressed,
@@ -2679,7 +3274,7 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
                 is_dir: false,
                 size: orig_len,
                 compressed_size: Some(archive_size),
-                mtime: file_mtime(&meta),
+                mtime: fs::metadata(win_long_path(path)).map(|m| file_mtime(&m)).unwrap_or(0),
                 crc32: 0,
                 uses_aes_mac: false,
             }],
@@ -2976,7 +3571,8 @@ where
 {
     run_extraction_with_cleanup(path, dest_dir, |extraction| {
     let mut head = [0u8; 8];
-    let mut f = open_input_file(path).map_err(|e| format!("Ошибка открытия архива: {}", e))?;
+    let (mut f, _) = open_archive_stream(path)?;
+    let archive_size = f.total_len();
     let nread = f.read(&mut head).map_err(|e| e.to_string())?;
 
     // 1. NSCA (наш многофайловый контейнер — потоковый Chunked или классический)
@@ -2986,7 +3582,7 @@ where
         let chunked = (flags & FLAG_CHUNKED) != 0;
 
         if chunked {
-            let archive = ChunkedNsca::read(&mut f, encrypted, password)?;
+            let archive = ChunkedNsca::read(&mut f, archive_size, encrypted, password)?;
             let entries = &archive.entries;
             let total_uncomp = checked_entries_total_size(entries)?.min(usize::MAX as u64) as usize;
             let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
@@ -3399,8 +3995,8 @@ where
 
     run_extraction_with_cleanup(path, dest_dir, |extraction| {
     let mut head = [0u8; 8];
-    let mut f = open_input_file(path)
-        .map_err(|e| format!("Не удалось открыть {}: {}", path.display(), e))?;
+    let (mut f, _) = open_archive_stream(path)?;
+    let archive_size = f.total_len();
     let nread = f.read(&mut head).map_err(|e| e.to_string())?;
 
     // 1. NSCA (Chunked с быстрым seek по чанкам + legacy)
@@ -3408,7 +4004,7 @@ where
         let flags = checked_nsca_flags(head[4])?;
         if (flags & FLAG_CHUNKED) != 0 {
             let encrypted = (flags & FLAG_ENCRYPTED) != 0;
-            let archive = ChunkedNsca::read(&mut f, encrypted, password)?;
+            let archive = ChunkedNsca::read(&mut f, archive_size, encrypted, password)?;
             let entries = &archive.entries;
 
             let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(entries.len());
@@ -3589,7 +4185,8 @@ where
 {
     check_cancelled()?;
     let mut head = [0u8; 8];
-    let mut f = open_input_file(path).map_err(|e| format!("Ошибка открытия архива: {}", e))?;
+    let (mut f, _) = open_archive_stream(path)?;
+    let archive_size = f.total_len();
     let nread = f.read(&mut head).map_err(|e| e.to_string())?;
 
     // 1. NSCA (Chunked или классический)
@@ -3599,7 +4196,7 @@ where
         let chunked = (flags & FLAG_CHUNKED) != 0;
 
         if chunked {
-            let archive = ChunkedNsca::read(&mut f, encrypted, password)?;
+            let archive = ChunkedNsca::read(&mut f, archive_size, encrypted, password)?;
             let entries = &archive.entries;
             let total_uncomp = checked_entries_total_size(entries)?.min(usize::MAX as u64) as usize;
             let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);

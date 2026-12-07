@@ -1,7 +1,8 @@
-# BWT-NS (`Numbers + Symbols`) & NSComp v0.30.0: Technical Specification
+# BWT-NS (`Numbers + Symbols`), `NS-CM v2` & NSComp v0.35.0: Technical Specification
 
-> **Post-BWT transform:** `BWT-NS v3.1` (*Numbers–Symbols Dual-Queue Transform with barrier pruning*), **A. Ksenofontov (2026)**.
-> **Stream & Container:** `NS12` (multi-engine block stream) + `NSCA Chunked` (streaming solid multi-file container with `CRC32` and optional `Argon2id + ChaCha20-Poly1305` encryption).
+> **Post-BWT transform:** `BWT-NS v4` (*Numbers–Symbols Dual-Queue Transform with barrier pruning & `AdapProb`*), **A. Ksenofontov (2026)**.
+> **Context Mixing:** `NS-CM v2` (16-model bit-level context mixer with AVX2 vectorization, prefetching, built-in x64/ARM64 BCJ, and deterministic 2-stripe parallelism).
+> **Stream & Container:** `NS12` (multi-engine block stream), `NS1F` (framed single-file/stdin/stdout stream), and `NSCA Chunked` (streaming solid multi-file container with `CRC32`, in-place append, split volumes `.001/.002/...`, and optional `Argon2id + ChaCha20-Poly1305` encryption).
 
 ---
 
@@ -23,13 +24,14 @@ Classic BWT-based compressors (`bzip2`) follow the Burrows–Wheeler Transform w
 
 ---
 
-## 2. Full Compression Pipeline (`NS12` + `NSCA Chunked`)
+## 2. Full Compression Pipeline (`NS12` / `NS1F` + `NSCA Chunked`)
 
 ```text
-Input Files / Folders
+Input Files / Folders (or stdin/stdout via NS1F)
    │
    ▼  1. NSCA Solid Grouping — ext_tier + canonical group/base_name + MinHash-32 NN
-   │     (protected library families, opaque media/archives last), 1.5–2.25 GiB solid chunks, per-file CRC32
+   │     (protected library families, opaque media/archives last), 1.5–2.25 GiB solid chunks,
+   │     per-file CRC32, in-place append (`nscomp u`), optional split volumes (`-v MB` -> .001/.002/...)
    │
    ▼  2. Reversible Precomp (Auto / Ultra, 100% bit-exact verified)
    │     ├─ Deflate / Zlib / GZIP (preflate-rs + universal NS-Preflate fallback)
@@ -46,28 +48,32 @@ Input Files / Folders
    │        verified against exact LRM by finished stream size
    │
    ▼  5. Content-Aware Chunking & Parallel Block Encoding (work-stealing AtomicUsize)
-   │     ├─ PureNoise           → mode 0 (RAW passthrough)
-   │     ├─ Quantized LLM       → mode 9 (NS-GGUF Q4_K / Q6_K, 3-point phase verified)
-   │     ├─ Binaries / Dumps    → mode 4 (LZ-DualProb GetOptimum: 512 B DP window, head8, rep0..3, Q20 LogMix2 + SSE)
-   │     ├─ Executable Code     → mode 5 (x86-64 BCJ-Planar) / mode 6 (ARM64 BCJ-Planar)
-   │     └─ Text / JSON / XML   → mode 7 (BWT-NS v3.1 1-Way) / mode 8 (Adaptive Multi-Ray 2/4 rays)
-   │        with optional Pre-BWT LZP(12), Float32-Planar, or Byte-Shuffle (2/4/8/16)
+   │     ├─ PureNoise           → mode 0  (RAW passthrough)
+   │     ├─ Quantized LLM       → mode 9  (NS-GGUF: Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS, 3-point phase verified)
+   │     ├─ 16-bit Images       → mode 16 (NS-Img2D: auto LE/BE + width 64..=4096 + MED/AVG/W + ZigZag + Planar → BWT-NS)
+   │     ├─ Binaries / Dumps    → mode 4  (BT4 LZ-DualProb GetOptimum: 512 B DP window, head8, rep0..3, Q20 LogMix2 + SSE)
+   │     ├─ Executable Code     → mode 5  (x86-64 BCJ-Planar) / mode 6 (ARM64 BCJ-Planar)
+   │     ├─ Text / XML / Code   → mode 12 (NS-Text v2: ASCII_V2 / CYRILLIC_V2 / European → BWT-NS v4 or NS-CM v2)
+   │     ├─ General BWT         → mode 13 (BWT-NS v4 1-Way) / mode 14 (BWT-NS v4 Multi-Ray)
+   │     │                        with optional Pre-BWT LZP(12), Float32-Planar, Delta16-Planar, or Byte-Shuffle (2/4/8/16)
+   │     └─ Ultra Context Mix   → mode 15 (NS-CM v2: 16 models, AVX2 LogMix16, BCJ x64/ARM64, 2-stripe >= 8 MiB)
    │
-   ▼  6. Shared 64-bit Adaptive Binary Range Coder (DualProb + Q20 LogMix + 17-pt SSE)
+   ▼  6. Shared 64-bit Adaptive Binary Range Coder (`DualProb` / `AdapProb` / `StateMap` + `Q20 LogMix` + `SSE`)
    │
-   ▼  7. Optional AEAD Encryption (Argon2id + ChaCha20-Poly1305) — per-chunk nonces + encrypted TOC
+   ▼  7. Optional AEAD Encryption (`Argon2id` + `ChaCha20-Poly1305`) — per-chunk nonces + encrypted TOC
+         (fresh random `(salt, nonce_base)` rotated automatically on encrypted `nscomp u` append)
 ```
 
 ---
 
-## 3. How `BWT-NS v3.1` Works Step by Step
+## 3. How `BWT-NS v4` Works Step by Step
 
-Given a BWT output block `bwt[0..n]`:
+Given a BWT output block `bwt[0..n]` (computed with parallel 2-byte-bucketed `SA-IS` and decoded with 16-segment parallel inverse BWT `bwt_decode_anchors`):
 
 ### Step 3.1. BWT Run-Collapsing (RLE)
 Adjacent identical bytes are collapsed into:
 - `run_chars[0..m]` where **`run_chars[i] != run_chars[i + 1]`** for all `i`,
-- `run_extra[0..m]` (`run_len - 1 >= 0`), encoded inline using bijective `RUNA` (digit 1) / `RUNB` (digit 2) conditioned on character class and run history.
+- `run_extra[0..m]` (`run_len - 1 >= 0`), encoded inline using bijective `RUNA` (digit 1) / `RUNB` (digit 2) conditioned on character class, `prev_run_b`, and per-char run history.
 
 ### Step 3.2. 32-Byte Alphabet Bitmask
 A 256-bit (32-byte) bitmask records which bytes exist in the block. All present bytes start in `symbols` with `barrier = -1` (eligible from `pos = 0`), requiring no separate first-occurrence table.
@@ -79,16 +85,16 @@ We maintain:
   - `0` for `Pre-LZP` / XML-like streams (all repeats go via `symbols` + `barrier`),
   - `2` for natural text / JSON,
   - `3` for byte-shuffled streams,
-  - `5` for `BCJ-Planar` binary substreams.
+  - `5` for `BCJ-Planar` binary substreams or large `NS-Text v2` blocks (sample-gated).
 - **`pos + 1` exclusion:** Because `run_chars[pos] != run_chars[pos + 1]`, slot `pos + 1` can *never* equal `next_pos`. Both encoder and decoder skip `pos + 1` when indexing `numbers`.
-- `symbols`: list of `(byte, barrier)` pairs for bytes whose `next_pos` fell beyond `numbers`.
+- `symbols`: stack SOA table (`SymTable`) of `(byte, barrier)` pairs with `O(1)` unseen skip.
 
 At each position `pos` in `0..m`:
 1. **Resolve `ch = run_chars[pos]`:**
    - If `fixed[pos] >= 0`: `ch` was already predicted earlier (**0 bits**).
    - If `fixed[pos] < 0`: remove `pos` from `numbers`, collect all `eligible` entries in `symbols` with `barrier < pos` (entries with `barrier >= pos` are impossible and pruned for free).
    - **Priority ranking:** Both encoder and decoder track `ewma_gap[ch] = (ewma_gap[ch] * 3 + gap) / 4`, plus Order-1 `last_after[prev_ch]` and Order-2 `last_after2[prev2_ch, prev_ch]`. Base score is `(pos - barrier) + ewma_gap[ch]`, scaled down on Order-2 / Order-1 hits.
-   - If `eligible.len() == 1`: emit **0 bits**. Otherwise encode `rank` via an adaptive binary tree (`rank_bits[oct][node]`) conditioned on `eligible.len()` and rank history.
+   - If `eligible.len() == 1`: emit **0 bits**. Otherwise encode `rank == 0` via Order-3 + expanded Order-2 + `(prev, top)` **`LogMix6 + 64-ctx SSE`**, and `rank > 0` via contextual `rank1_top` / `rank_oct_prev` / `rank_bits_cls` using branchless 2-shift **`AdapProb`** (`mode = 13/14`).
 2. **Emit run length & next-position op:**
    - If `run_extra[pos] > 0`, emit `RUNA` / `RUNB` decisions.
    - Emit `next_op`:
@@ -96,36 +102,73 @@ At each position `pos` in `0..m`:
      - Else if `next_pos` exists: emit `SYM`, push `(ch, last_checked_slot)` into `symbols`.
      - Else: emit `END` (retire `ch` permanently).
 
-### Step 3.4. Adaptive Multi-Ray `BWT-NS v3.1` (`mode = 8`)
+### Step 3.4. Adaptive Multi-Ray `BWT-NS v4` (`mode = 14`)
 When a single large block (`>= 1–2 MiB`) has idle CPU cores available, the BWT output is split into 2 or 4 inward-alternating rays sharing one 32-byte alphabet mask, encoded and decoded in parallel for 1.7×–3.0× faster single-file throughput.
 
 ---
 
-## 4. Entropy Coding (`DualProb` Range Coder + `Q20 LogMix` + `SSE`)
+## 4. `NS-CM v2` Bit-Level Context Mixing (`mode = 15`, `Ultra` Preset)
 
-All modern block coders (`BWT-NS v3.1`, `LZ-DualProb`, `NS-JPEG`, `NS-GGUF`) share a 64-bit adaptive binary Range Coder with **zero frequency-table overhead**:
-- **Dual-rate probability trackers (`DualProb`):** each bit context maintains a fast (`>> 4`) and slow (`>> 7`) probability estimate blended together for both quick local adaptation and long-term stability.
-- **Logistic probability mixing (`Q20 LogMix2/3/4`):** combines 2 to 4 context predictions in log-odds (`stretch`/`squash`) space with online gradient weight updates.
-- **17-point Secondary Symbol Estimation (`SSE`):** non-linear probability calibration table indexed by quantized mixed logit and local context.
+In `Ultra` mode, `NS-CM v2` (backward-compatible with `v0.35.0` `NS-CM v1`) competes against `BWT-NS v4`, `NS-Text v2`, and `LZ-DualProb` via a 2-slice (`1/3`, `2/3`) probe:
+- **16 Orthogonal Models:**
+  - `Order-0`, `Order-1`, `Order-2`, `Order-3`, `Order-4`, `Order-6`, `Order-8` (or `Record-Delta` when `record_len > 0`)
+  - `Sparse (p1, p3)`, `Sparse (p2, p4)`
+  - `Word-1`, `Word-2`, `Word-Skip` (UTF-8 / code / `NS-Text` token-aware; switches to causal 2D Record `(W, N, NE)` when `record_len > 0`)
+  - `ICM-2` (Order-2 Indirect Context Model)
+  - `Line-column / XML-tag` (or fixed record column `pos % L` with UTF-8-safe harmonic-reduced `detect_record_len_v2`, `L = 4..=255, 256, 512, 1024`)
+  - `MatchModelV2`: 2-way `head4 + head6 + head8` LZ77 predictor with match-length-weighted confidence
+- **2-Layer Q20 Logistic Mixer & 2-Stage SSE:**
+  - `3 × LogMix16 → LogMix3` with online gradient weight updates and bit-exact **AVX2 SIMD** (`predict_avx2`/`update_avx2` on x86-64, exact scalar fallback elsewhere) + batch `_mm_prefetch` for all 12 `NibbleContextMap` buckets and `MatchModelV2`
+  - 2-stage Secondary Symbol Estimation (`SSE`: `1024 + 4096` states)
+- **Built-in Reversible Prefilters & Composed Pipelines:**
+  - `CM_PREF_X64` / `CM_PREF_ARM64` directly inside `mode = 15` (sample-selected against `CM_PREF_NONE`)
+  - `NS-Text v2 → NS-CM v2` (`mode = 12` wrapping `mode = 15` with `allow_record = false`) for natural prose, Russian/Cyrillic UTF-8, and XML
+- **Deterministic 2-Stripe Parallelism (`CM_V2_STRIPED = 0x20`):**
+  - Blocks `>= 8 MiB` are deterministically split into 2 record-aligned stripes (`[0..mid]`, `[mid..n]`), encoded and decoded in parallel across 2 threads.
+  - Because the split depends only on block length and `record_len` (never on CPU core count), compressed output is **100% bit-for-bit identical on 1, 2, or N cores**.
 
 ---
 
-## 5. Binary Format Summary
+## 5. Specialized Prefilters & Block Codecs
+
+- **`NS-Text v2` (`mode = 12`):** bijective dynamic word prefilter supporting:
+  - `MODE_ASCII (0)` & `MODE_ASCII_V2 (2)` (`64 Tier-1 + 7 560 Tier-2 + up to 31 752 Tier-3`, isolated from `0x00..=0x7F`),
+  - `MODE_CYRILLIC (1)` & `MODE_CYRILLIC_V2 (3)` (`24 Tier-1 + 4 284 Tier-2 + up to 31 752 Tier-3` + Cyrillic `CAP_BYTE` TitleCase).
+- **`NS-Img2D` (`mode = 16`):** auto-detects 16-bit LE/BE imagery and row width (`64..=4096`), evaluates `MED(W,N,NW)`, `AVG(W,N)`, and `W` predictors + ZigZag + 2-plane layout before `BWT-NS`.
+- **`NS-GGUF` (`mode = 9`):** self-detecting 3-point phase-verified block codec for quantized LLM weights across all multi-GB chunks without requiring a `"GGUF"` header:
+  - `Q4_K` (144 B), `Q5_K` (176 B), `Q6_K` (210 B), `Q8_0` (34 B, sign+magnitude), `IQ4_XS` (136 B).
+- **Entropy Coding:** shared 64-bit adaptive binary Range Coder with `DualProb16`, `AdapProb` (count-adaptive 2-shift), `StateMap`, `Q20 LogMix`, and 17-point `SSE` (`0` bytes of frequency tables in file).
+
+---
+
+## 6. Binary Format Summary
 
 ### `NS12` Compressed Stream
 | Field | Size | Description |
 |---|---|---|
-| `magic` | 4 B | `"NS12"` |
+| `magic` | 4 B | `"NS12"` (legacy `"NS11"` supported by decoder) |
 | `orig_len` | 8 B (`u64` LE) | Original uncompressed stream length |
 | `stream_flags` | 1 B | Bit `1` = LRM, Bit `2` = Precomp, Bit `4` = compressed LRM meta, Bit `8` = global x64 BCJ, Bit `16` = LRM XOR patches |
 | *(if bit 2)* `precomp_hdr` | varint + bytes | Precomp metadata length, metadata bytes, expanded length |
 | *(if bit 1)* `lrm_hdr` | varint + bytes | LRM metadata (raw or LZ-DP compressed), optional XOR patch stream (if bit 16), literals length |
 | `blocks[]` | repeated | `[bn: u32 LE][comp_len: u32 LE][mode: u8][payload: comp_len B]` |
 
-Block modes: `0` = RAW, `2` = LZP, `4` = LZ-DualProb, `5` = x86-64 BCJ-Planar, `6` = ARM64 BCJ-Planar, `7` = BWT-NS v3.1 (1-Way), `8` = BWT-NS v3.1 (Multi-Ray), `9` = NS-GGUF (`Q4_K`/`Q6_K`).
+Block modes:
+- `0` = RAW, `2` = LZP, `4` = BT4 LZ-DualProb (`GetOptimum`), `5` = x86-64 BCJ-Planar, `6` = ARM64 BCJ-Planar,
+- `7` / `8` = BWT-NS v3.1 (1-Way / Multi-Ray), `10` / `11` = BWT-NS v3.2, `13` / `14` = BWT-NS v4 (1-Way / Multi-Ray),
+- `9` = NS-GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS`), `12` = NS-Text v2 (`→ BWT-NS` or `→ NS-CM v2`),
+- `15` = NS-CM v1/v2 (single or 2-stripe), `16` = NS-Img2D.
+
+### `NS1F` Framed Single-File / Pipe Stream
+- Used automatically by `nscomp c`/`d` for `stdin`/`stdout` (`-`) and single files `> 256 MiB` to keep RAM bounded:
+  - Header: `"NS1F"` (4 B)
+  - Repeated frames: `[frame_len: u64 LE][NS12 frame bytes]` (when `frame_len > 0`)
+  - Terminator: `0u64` (8 B)
 
 ### `NSCA` Multi-File Container (`Chunked`)
 - Header: `"NSCA"` (4 B) + `flags` (1 B: `FLAG_CHUNKED | FLAG_ENCRYPTED`) + optional `salt`/`nonce_base` (28 B) + `toc_offset` (`u64` LE) + `chunk_count` (`u32` LE).
 - Chunks: sequence of `[chunk_len: u32 LE][NS12 payload (or ChaCha20-Poly1305 ciphertext)]` enabling `< 1 ms` selective seek extraction.
-- Footer TOC: compressed (and optionally encrypted) entry table storing `path`, `is_dir`, `size`, `mtime`, `crc32`, and `(chunk_idx, chunk_offset)`.
-- Integrity & safety: strict trailing-byte rejection on `NS12` and `NSCA`, varint overflow rejection, path-traversal protection, and atomic transactional extraction with rollback on write/lock failure.
+- Footer TOC: compressed (and optionally encrypted with nonce `u64::MAX`) entry table storing `path`, `is_dir`, `size`, `mtime`, `crc32`, and `(chunk_idx, chunk_offset)`.
+- **Append (`nscomp u`):** unencrypted archives append new chunks in-place at `old_toc_offset` with full rollback on error; encrypted archives re-encrypt existing compressed chunks under a fresh random `(salt, nonce_base)` atomically so nonces are never reused.
+- **Multi-Volume Split (`-v MB`):** byte-level split into `<out>.001`, `<out>.002`, ..., `<out>.999`, transparently readable with full random `Seek` across volumes by `l`, `x`, and `test`.
+- Integrity & safety: strict trailing-byte rejection, RangeDecoder EOF overrun protection, varint overflow rejection, path-traversal protection, and atomic transactional extraction with rollback.

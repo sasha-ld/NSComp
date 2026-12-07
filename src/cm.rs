@@ -2323,10 +2323,16 @@ unsafe fn decode_cm_v2_avx2(
     rc: &mut RangeDecoder,
     lut: &LogLut,
     out: &mut Vec<u8>,
-) -> bool {
+) -> u8 {
+    let rc_limit = rc.data.len().saturating_add(8);
     for cur_pos in 0..orig_n {
-        if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
-            return false;
+        if (cur_pos & 255) == 0 {
+            if rc.ptr > rc_limit {
+                return 2;
+            }
+            if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+                return 1;
+            }
         }
         eng.on_byte_start(out, cur_pos);
         let mut c0 = 1usize;
@@ -2351,7 +2357,7 @@ unsafe fn decode_cm_v2_avx2(
         out.push(b);
         eng.on_byte_end(b);
     }
-    true
+    if rc.ptr > rc_limit { 2 } else { 0 }
 }
 
 fn decode_cm_v2_scalar(
@@ -2360,10 +2366,16 @@ fn decode_cm_v2_scalar(
     rc: &mut RangeDecoder,
     lut: &LogLut,
     out: &mut Vec<u8>,
-) -> bool {
+) -> u8 {
+    let rc_limit = rc.data.len().saturating_add(8);
     for cur_pos in 0..orig_n {
-        if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
-            return false;
+        if (cur_pos & 255) == 0 {
+            if rc.ptr > rc_limit {
+                return 2;
+            }
+            if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+                return 1;
+            }
         }
         eng.on_byte_start(out, cur_pos);
         let mut c0 = 1usize;
@@ -2388,7 +2400,7 @@ fn decode_cm_v2_scalar(
         out.push(b);
         eng.on_byte_end(b);
     }
-    true
+    if rc.ptr > rc_limit { 2 } else { 0 }
 }
 
 fn encode_cm_v2_raw_stream(data: &[u8], mem_level: u8, record_len: usize) -> Option<Vec<u8>> {
@@ -2425,7 +2437,7 @@ fn decode_cm_v2_raw_stream(rc_bytes: &[u8], orig_n: usize, mem_level: u8, record
     out.try_reserve_exact(orig_n)
         .map_err(|_| "Недостаточно памяти для распаковки NS-CM".to_string())?;
 
-    let ok = {
+    let status = {
         #[cfg(target_arch = "x86_64")]
         {
             if std::is_x86_feature_detected!("avx2") {
@@ -2439,10 +2451,11 @@ fn decode_cm_v2_raw_stream(rc_bytes: &[u8], orig_n: usize, mem_level: u8, record
             decode_cm_v2_scalar(orig_n, &mut eng, &mut rc, lut, &mut out)
         }
     };
-    if !ok {
-        return Err("Операция отменена пользователем".into());
+    match status {
+        0 => Ok(out),
+        1 => Err("Операция отменена пользователем".into()),
+        _ => Err("Обрезанный или повреждённый поток NS-CM".into()),
     }
-    Ok(out)
 }
 
 fn encode_cm_payload_v2_with(data: &[u8], mem_level: u8, pref: u8, rec_code: u8) -> Option<Vec<u8>> {
@@ -2651,9 +2664,15 @@ pub(crate) fn decode_cm_payload(data: &[u8], pos: &mut usize, orig_n: usize) -> 
     out.try_reserve_exact(orig_n)
         .map_err(|_| "Недостаточно памяти для распаковки NS-CM".to_string())?;
 
+    let rc_limit = rc.data.len().saturating_add(8);
     for cur_pos in 0..orig_n {
-        if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
-            return Err("Операция отменена пользователем".into());
+        if (cur_pos & 255) == 0 {
+            if rc.ptr > rc_limit {
+                return Err("Обрезанный или повреждённый поток NS-CM".into());
+            }
+            if (cur_pos & (CANCEL_CHECK_INTERVAL - 1)) == 0 && is_cancelled() {
+                return Err("Операция отменена пользователем".into());
+            }
         }
         eng.on_byte_start(&out, cur_pos);
         let mut c0 = 1usize;
@@ -2672,6 +2691,9 @@ pub(crate) fn decode_cm_payload(data: &[u8], pos: &mut usize, orig_n: usize) -> 
         let b = (c0 & 0xFF) as u8;
         out.push(b);
         eng.on_byte_end(b);
+    }
+    if rc.ptr > rc_limit {
+        return Err("Обрезанный или повреждённый поток NS-CM".into());
     }
 
     Ok(out)
@@ -2839,8 +2861,9 @@ mod tests {
     #[ignore]
     fn bench_cm_enwik8_slice() {
         use std::time::Instant;
-        let path = r"C:\Users\Alexander\.gemini\antigravity\brain\5881673d-0559-4400-83a0-1577d6f329c8\scratch\bench_tools\enwik8";
-        let full = std::fs::read(path).expect("enwik8 not found");
+        let path = std::env::var("NSCOMP_BENCH_ENWIK8")
+            .expect("Задайте путь к enwik8 через переменную окружения NSCOMP_BENCH_ENWIK8");
+        let full = std::fs::read(&path).expect("enwik8 not found");
         for &mb in &[10usize, 32] {
             let slice = &full[..mb * 1024 * 1024];
             let t0 = Instant::now();

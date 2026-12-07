@@ -6,14 +6,14 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
 
 ## Key Features
 - **Hybrid `NS12` Compression Engine (`v0.35.0`, 100% backward-compatible with `v0.18–v0.34` and `NS11`):**
-  - **`NS-CM` Bit-Level Context-Mixing Codec (`mode = 15`, `Ultra` preset, `v0.35.0`):** 14 orthogonal models (`Order-0..6`, `Sparse (p1,p3)/(p2,p4)`, inter-word `Word-1/2`, Order-2 Indirect Context Model, `Line-column/XML-tag` with auto-detected fixed record-stride `L = 4..128`, adaptive `head4+6+8` LZ77 `MatchModel`) + 2-layer Q20 logistic mixer (`3 × LogMix14 → LogMix3`) + 2-stage SSE (`1024 + 4096`), sample-gated on 256 KiB — cuts `enwik8` to **`20 376 474 B`** (`1.630 bpb`, **−1.76% vs `zpaq -m4`**, **−4.63% vs `v0.34.0`**) and pushes Silesia `ultra` below 40 MB to **`39 415 842 B`** (**−7.53% vs `zpaq -m4`**, **−15.30% vs `bsc -e2`**)!
-  - **`NS-Img2D` 16-bit 2D Image Prefilter (`mode = 16`, `Normal` & `Ultra`, `v0.35.0`):** auto-detects LE/BE 16-bit images and row width (`64..=4096`), selects `MED(W,N,NW)` / `AVG(W,N)` / `W` + ZigZag + 2-plane layout before `BWT-NS` — improves Silesia `mr` by **−10.55%** and `x-ray` by **−3.19%** (**−0.84% total Silesia** in `normal` at zero speed penalty).
-  - **`NS-Text v2` Dynamic Word Prefilter (`mode = 12`, `MODE_ASCII_V2`, `v0.34.0`):** expands large natural-text dictionaries to `64 Tier-1 + 7 560 Tier-2 + up to 31 752 Tier-3` tokens (strictly isolated from ASCII `0x00..=0x7F`, gated by `extra_gain > 4 * t1_loss` + sample-gated `num_cap = 5`) — cuts **−120 KB** on `enwik8` in `normal` (beating **`bsc -b32 -e2`** and **`zpaq -m3`**).
+  - **`NS-CM v2` Bit-Level Context-Mixing Codec (`mode = 15`, `Ultra` preset):** 16 orthogonal models (`Order-0..4/6/8`, `Sparse (p1,p3)/(p2,p4)`, UTF-8/code/`NS-Text`-aware `Word-1/2/Skip`, `ICM-2`, `Line-column/XML-tag` or auto-detected fixed record stride `L = 4..=255, 256, 512, 1024` with `Record-Delta` and causal 2D `(W,N,NE)`, 2-way `head4+6+8` `MatchModelV2`) + 2-layer Q20 logistic mixer (`3 × LogMix16 → LogMix3`, bit-exact **AVX2 SIMD** + batched `_mm_prefetch`) + 2-stage SSE (`1024 + 4096`) + built-in **x86-64/ARM64 BCJ**, composed **`NS-Text → NS-CM v2`**, and deterministic 2-stripe parallelism on blocks `>= 8 MiB` — pushes Silesia `ultra` to **`38 894 412 B`** (**−8.76% vs `zpaq -m4`**, **−16.42% vs `bsc -e2`**, encode `587 → 425 s`, decode `204 → 159 s` on 2 cores)!
+  - **`NS-Img2D` 16-bit 2D Image Prefilter (`mode = 16`, `Normal` & `Ultra`):** auto-detects LE/BE 16-bit images and row width (`64..=4096`), selects `MED(W,N,NW)` / `AVG(W,N)` / `W` + ZigZag + 2-plane layout before `BWT-NS` — improves Silesia `mr` by **−10.55%** and `x-ray` by **−3.19%** (**−0.84% total Silesia** in `normal` at zero speed penalty).
+  - **`NS-Text v2` Dynamic Word Prefilter (`mode = 12`, `MODE_ASCII_V2` + `MODE_CYRILLIC_V2`):** expands large natural-text dictionaries to `64 Tier-1 + 7 560 Tier-2 + up to 31 752 Tier-3` (ASCII) and `24 Tier-1 + 4 284 Tier-2 + up to 31 752 Tier-3` + Cyrillic `TitleCase` (`MODE_CYRILLIC_V2`, **−10..−12%** on Russian UTF-8), feeding both `BWT-NS v4` and `NS-CM v2` — cuts **−120 KB** on `enwik8` in `normal` (beating **`bsc -b32 -e2`** and **`zpaq -m3`**).
   - **`BWT-NS v4 + AdapProb` (`mode = 13` 1-Way, `mode = 14` Multi-Ray, `v0.33.0`):** Order-3 + expanded Order-2 + `(prev, top)` `LogMix6 + 64-ctx SSE` on `rank0`, contextual `rank1_top` / `rank_oct_prev` / `rank_bits_cls`, `prev_run_b` + per-char run-length contexts, Order-2 `is_num`, stack SOA `SymTable` with `O(1)` unseen skip, and branchless 2-shift `AdapProb`/`SseRow`/`RangeCoder` — cuts another **−35 KB** on Silesia at equal-or-faster speed than `v3.2`!
   - **`BT4` Binary-Tree Matchfinder + Self-Verified `LZ-DualProb` (`v0.32.0`):** O(log N) binary-tree matchfinder (like LZMA2) with post-encode roundtrip verification — **1.6× faster** on tabular JSON (`ruleset_3.json`), **−37% faster** on `mozilla`!
   - **16-segment Parallel Inverse BWT & Parallel `SA-IS` (`v0.31–v0.32`):** **8.7×** faster inverse BWT on 32 MiB blocks via `bwt_decode_anchors`, `Delta16-ZigZag-Planar` (`shuf_code = 7`) for 16-bit medical/scientific imagery (`mr`/`x-ray`), and parallel 2-byte-bucketed `SA-IS`!
-  - **Quantized LLM Weights (`GGUF`) → `NS-GGUF` (`mode = 9`, `v0.30.0`):**
-    - Self-detecting multi-threaded block codec for **`Q4_K`** (144 B superblocks, deterministic `q_zero` nibble context) and **`Q6_K`** (210 B superblocks, signed `FP16` scale + ZigZag `i8` + reconstructed 6-bit weights) — works across **all chunks** of multi-GB `.gguf` models without requiring a `"GGUF"` header (`16.5–18.3 MiB/s/core`, **2×+ more bytes saved than `7-Zip`** on quantized `Q4_K_M` models!)
+  - **Quantized LLM Weights (`GGUF`) → `NS-GGUF` (`mode = 9`):**
+    - Self-detecting 3-point phase-verified multi-threaded block codec for **`Q4_K`** (144 B), **`Q5_K`** (176 B), **`Q6_K`** (210 B), **`Q8_0`** (34 B, sign+magnitude), and **`IQ4_XS`** (136 B) — works across **all chunks** of multi-GB `.gguf` models without requiring a `"GGUF"` header (`16.5–18.3 MiB/s/core`, **2×+ more bytes saved than `7-Zip`** on quantized `Q4_K_M` models!)
   - **Text / JSON / Code / Office / PDF / PNG / WAV / Float32 / x86-64 & ARM64 Code → `BWT-NS v3.1` (`mode = 7`, `mode = 8` Multi-Ray, `mode = 5`, `mode = 6`):**
     - BWT run-collapsing + `pos + 1` skip + tuned `NUM_CAP = 0` (Pre-LZP/XML) / `2` (text/JSON) / `3` (shuffled) / `5` (`BCJ-Planar` binary) + exact `barrier` pruning + `(pos - barrier) + ewma_gap[ch]` + **Order-2 Markov `last_after2[prev2, prev]` + Order-1 `last_after[prev]`** priority scoring
     - **Q20 Logistic Mixers (`LogMix2/3/4`) + 17-point SSE** (`v0.28.0`) + adaptive binary tree `rank_bits[oct][node]` + 3-bit `r0_hist`/`run_hist`/`num_hist` + character-class `run_digit`/`run_cont`
@@ -32,10 +32,13 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
     - **Bijective 2D PNG Image Transform (`v0.18`–`v0.29`)**: stitches multi-`IDAT` chunks, removes PNG scanline filters (preserving exact filter bytes), supports `Gray`, `RGB`, `RGBA` (`SubtractGreen + Planar + 2D MED`), **`Palette (ct=3)`** (exact 256-entry 2D neighbor-match bijection), and **`Gray+Alpha (ct=4)`** (`Planar + 2D MED`) (**−38%..−47%** beyond PNG / `7-Zip`!)
     - **Bijective WAV PCM-16/24 Audio Transform (`v0.19`–`v0.27`)**: exact `RIFF/WAVE` chunk parsing + Stereo Mid/Side + 2nd-order `Δ²` predictor + ZigZag + planar bytes
     - Multi-threaded candidate scanner + SWAR 8-byte/cycle **4-way FIFO Long-Range Matcher (`LRM`)** + lock-free `AtomicUsize` **work-stealing** + pipelined background chunk writer
-- **Streaming Solid Multi-File Container (`NSCA Chunked`) & Encryption:**
-  - Group-aligned **`1.5–2.25 GiB` solid chunks** with canonical size-descending file sorting (zero cross-chunk duplicate splitting, bounded RAM on multi-GB folders/ISOs), per-file **CRC32** verification, and `< 1 ms` TOC seek
+- **Streaming Solid Multi-File Container (`NSCA Chunked`), Append, Multi-Volume Split & `NS1F` Streaming:**
+  - Group-aligned **`1.5–2.25 GiB` solid chunks** with canonical size-descending file sorting (zero cross-chunk duplicate splitting, bounded RAM on multi-GB folders/ISOs with real Windows / Linux / macOS RAM detection), per-file **CRC32** verification, and `< 1 ms` TOC seek
+  - **In-place archive append (`nscomp u`):** appends new files/folders without recompressing existing chunks (in-place with full rollback on unencrypted archives; atomic re-encryption of raw compressed chunks under a fresh `(salt, nonce_base)` on encrypted archives)
+  - **Split multi-volume archives (`-v MB`):** creates `.nsc.001`, `.nsc.002`, ... volumes with transparent random-`Seek` listing (`l`), testing, and selective extraction (`x`)
+  - **Framed streaming (`NS1F`, `nscomp c`/`d`):** supports `stdin`/`stdout` (`-`) and automatically streams single files `> 256 MiB` with bounded memory
   - Optional password protection (**`Argon2id` + `ChaCha20-Poly1305`**) encrypting **both filenames and every chunk** with independent nonces
-  - Browse & extract **`.nsc`, `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
+  - Browse & extract **`.nsc` (incl. `.nsc.001`), `.zip`, `.7z`, `.tar`, `.tar.gz` / `.tgz`** archives
 - **Speed/Ratio Presets (`v0.27–v0.35`, CLI `-m fast|normal|ultra` & Desktop GUI dropdown):** `Fast` (`4 MB` greedy `LZ-DualProb`, no precomp), `Normal` (`32 MB` fast balanced `BWT-NS v4 + NS-Text v2 + NS-Img2D + GetOptimum`), `Ultra` (`64 MB` maximum ratio with **`NS-CM` Context Mixing** — note: `NS-CM` has symmetric ~0.5–0.7 MB/s encode/decode throughput per stream, so `Ultra` decompression on large text/binary files is significantly slower than `Normal`).
 - **Minimalist Granite Desktop GUI (Tauri v2, Virtual Scroll for 100k+ files, Lucide icons, dark/light theme)** + **native Windows 11 top-level Explorer Context Menu (`IExplorerCommand` COM DLL + Sparse MSIX, supporting `.nsc/.zip/.7z/.tar/.tar.gz/.tgz`)** + **selective 1-file/folder extraction with `< 1 ms` chunk seek** + one-click **Test Archive (CRC32 integrity without disk extraction)** + instant archive file search + compact WinRAR-style progress dialog + Windows Installer (`NSComp-Setup-0.35.0.exe`) + interactive `NS12` visualizer (`docs/visualizer.html`).
 
@@ -52,10 +55,10 @@ A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers�
 
 | Corpus | `7-Zip -mx=9` | `bsc -b32 -e2` | `zpaq -m4` | **`NSComp v0.35 normal` (32 MB)** | **`NSComp v0.35 ultra` (64 MB, `NS-CM`)** |
 |---|---:|---:|---:|---:|---:|
-| **Silesia** (212 MB, 12 files) | — | 46 536 916 B | 42 627 841 B | **41 763 278 B** (**−2.03%** vs `zpaq -m4`, **−10.26%** vs `bsc -e2`) | **39 415 842 B** (**−7.53%** vs `zpaq -m4`, **−15.30%** vs `bsc -e2`) |
+| **Silesia** (212 MB, 12 files) | — | 46 536 916 B | 42 627 841 B | **41 762 833 B** (**−2.03%** vs `zpaq -m4`, **−10.26%** vs `bsc -e2`) | **38 894 412 B** (**−8.76%** vs `zpaq -m4`, **−16.42%** vs `bsc -e2`) |
 | **`enwik8`** (100 MB XML) | 24 799 463 B | 21 983 674 B (`-b32`) / 21 480 530 B (`-b64`) | 20 740 609 B | **21 861 564 B** (1.749 bpb, beats `bsc -b32 -e2` & `zpaq -m3`, 29s / 8s) | **20 376 474 B** (1.630 bpb, **−1.76% vs `zpaq -m4`**, 212s / 136s) |
 
-> **Speed note:** `Normal` remains fast for everyday archiving (Silesia: ~211s enc / ~29s dec on 2 cores). `Ultra` enables `NS-CM` context mixing where profitable, delivering maximum ratio at symmetric ~0.5–0.7 MB/s throughput (Silesia: ~587s enc / ~204s dec on 2 cores).
+> **Speed & determinism note (`NS-CM v2`):** `Normal` remains fast for everyday archiving (Silesia: ~203s enc / ~29s dec on 2 cores). `Ultra` enables `NS-CM v2` (Silesia: **425s** enc / **159s** dec on 2 cores). Blocks `>= 8 MiB` always use **deterministic 2-stripe parallelism** (two independent stripes encoded/decoded in parallel): this speeds up large single files by **1.6×–2.4×** (e.g., `webster`: `139 → 59s` enc, `58 → 29s` dec; `samba`: `30 → 19s`) at a modest `+0.6..+1.7%` size tradeoff on those files because stripes do not share statistics, while guaranteeing **100% bit-for-bit identical archives** (identical SHA-256) regardless of CPU core count.
 
 ### 26-File Mixed Real-World Corpus (`23.51 GiB`, default `Normal` preset)
 Sizes reported in KiB (matching Windows Explorer) across 26 anonymized real-world files (`PDF`, `DOCX`, `XLSX`, `JSON`, `EXE`, `DLL`, `JPG`, `ISO`, `PST`):
@@ -109,8 +112,14 @@ Building the CLI and desktop GUI requires Rust 1.93 or later.
 ```bash
 cargo test --release
 cargo build --release
+./target/release/nscomp a archive.nsc ./folder file.json -b 32 -p secret
+./target/release/nscomp a split.nsc ./big_folder -v 100
+./target/release/nscomp u archive.nsc ./extra_file.txt -p secret
+./target/release/nscomp l archive.nsc -p secret
+./target/release/nscomp x archive.nsc ./out_dir -p secret
 ./target/release/nscomp c input.json output.nsc -b 32
 ./target/release/nscomp d output.nsc restored.json
+cat big.tar | ./target/release/nscomp c - - > big.tar.nsc
 ./target/release/nscomp t input.json -b 8
 ```
 

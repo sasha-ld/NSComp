@@ -64,7 +64,57 @@ pub fn total_system_ram_bytes() -> u64 {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn total_system_ram_bytes() -> u64 {
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        if kb > 0 {
+                            return kb.saturating_mul(1024);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    16 * 1024 * 1024 * 1024
+}
+
+#[cfg(target_os = "macos")]
+pub fn total_system_ram_bytes() -> u64 {
+    extern "C" {
+        fn sysctl(
+            name: *const i32,
+            namelen: u32,
+            oldp: *mut core::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const core::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mib: [i32; 2] = [6, 24]; // CTL_HW = 6, HW_MEMSIZE = 24
+    let mut mem: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        sysctl(
+            mib.as_ptr(),
+            2,
+            (&mut mem as *mut u64).cast(),
+            &mut len,
+            core::ptr::null(),
+            0,
+        )
+    };
+    if rc == 0 && mem > 0 {
+        mem
+    } else {
+        16 * 1024 * 1024 * 1024
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn total_system_ram_bytes() -> u64 {
     16 * 1024 * 1024 * 1024
 }
@@ -2726,13 +2776,24 @@ pub fn decompress_stream_auto<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
                 return Err(format!("Некорректный размер фрейма NS1F: {}", flen_u64));
             }
             let flen = flen_u64 as usize;
-            let mut frame = Vec::new();
-            frame
-                .try_reserve_exact(flen)
-                .map_err(|_| "Недостаточно памяти для чтения фрейма NS1F".to_string())?;
-            frame.resize(flen, 0);
-            if read_chunk_full(reader, &mut frame)? != flen {
-                return Err("Неожиданный конец сжатого фрейма NS1F".into());
+            // Читаем фрейм порциями без предварительной аллокации flen байт (защита от OOM на битых заголовках)
+            let mut frame = Vec::with_capacity(flen.min(64 * 1024));
+            let mut tmp = [0u8; 64 * 1024];
+            let mut remaining = flen;
+            while remaining > 0 {
+                if is_cancelled() {
+                    return Err("Операция отменена пользователем".into());
+                }
+                let want = remaining.min(tmp.len());
+                let got_n = read_chunk_full(reader, &mut tmp[..want])?;
+                if got_n < want {
+                    return Err("Неожиданный конец сжатого фрейма NS1F".into());
+                }
+                frame
+                    .try_reserve(got_n)
+                    .map_err(|_| "Недостаточно памяти для чтения фрейма NS1F".to_string())?;
+                frame.extend_from_slice(&tmp[..got_n]);
+                remaining -= got_n;
             }
             total_in += flen_u64;
             let dec = decompress_bytes_with_progress(&frame, |_, _, _, _| {})?;
@@ -3654,8 +3715,9 @@ mod bwt_ns_v3_tests {
     #[ignore]
     fn bench_enwik8_breakdown() {
         use std::time::Instant;
-        let path = r"C:\Users\Alexander\.gemini\antigravity\brain\5881673d-0559-4400-83a0-1577d6f329c8\scratch\bench_tools\enwik8";
-        let full = std::fs::read(path).expect("enwik8 not found");
+        let path = std::env::var("NSCOMP_BENCH_ENWIK8")
+            .expect("Задайте путь к enwik8 через переменную окружения NSCOMP_BENCH_ENWIK8");
+        let full = std::fs::read(&path).expect("enwik8 not found");
         let blk = &full[..32 * 1024 * 1024];
 
         let t = Instant::now();

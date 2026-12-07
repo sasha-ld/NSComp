@@ -27,9 +27,10 @@ fn print_usage() {
     ));
     println!();
     println!("Многофайловые архивы (папки, CRC32, пароль на просмотр и распаковку):");
-    println!("  nscomp a  <out.nsc> <file_or_dir...> [-m fast|normal|ultra] [-b MB] [-p PASS]  Создать solid-архив");
-    println!("  nscomp l  <archive> [-p PASS]                                                  Показать содержимое (.nsc/.zip/.7z/.tar.gz)");
-    println!("  nscomp x  <archive> <dest_dir> [file_or_dir...] [-p PASS]                      Извлечь архив (или выбранные пути через seek)");
+    println!("  nscomp a  <out.nsc> <file_or_dir...> [-m fast|normal|ultra] [-b MB] [-v MB] [-p PASS]  Создать solid-архив (или тома .001)");
+    println!("  nscomp u  <archive.nsc> <file_or_dir...> [-m fast|normal|ultra] [-b MB] [-p PASS]      Дописать файлы без пересжатия");
+    println!("  nscomp l  <archive> [-p PASS]                                                          Показать содержимое (.nsc/.001/.zip/.7z/.tar.gz)");
+    println!("  nscomp x  <archive> <dest_dir> [file_or_dir...] [-p PASS]                              Извлечь архив (или выбранные пути через seek)");
     println!();
     println!("Одиночный файл (NS12 / потоковый NS1F для >256 МБ и stdin/stdout '-'):");
     println!("  nscomp c  <in|-> <out.nsc|-> [-m fast|normal|ultra] [-b MB]   Сжать (пресет: fast / normal / ultra)");
@@ -39,6 +40,7 @@ fn print_usage() {
     println!("  nscomp t  <in> [-m fast|normal|ultra] [-b MB]             Тест сжатия и 100% проверки");
     println!("  -m MODE                                                   Пресет скорости: fast | normal (по умолч.) | ultra");
     println!("  -b MB                                                     Размер блока 1..64 МБ (по умолч.: fast=4, normal=32, ultra=64)");
+    println!("  -v MB                                                     Разбить архив на тома по MB МиБ (.001, .002, ...), только для 'a'");
     println!("  -p PASS                                                   Пароль (шифрует имена файлов и данные)");
     println!("  -p=PASS                                                   Пароль, совпадающий с именем флага (например, -p=-m)");
 }
@@ -66,6 +68,7 @@ fn main() {
     }
 
     let mut block_mb_opt: Option<usize> = None;
+    let mut volume_mb_opt: Option<u64> = None;
     let mut password: Option<String> = None;
     let mut preset_mode = CompressMode::Auto;
     let mut positional: Vec<&str> = Vec::new();
@@ -74,9 +77,9 @@ fn main() {
         if let Some(value) = args[i].strip_prefix("-p=") {
             password = Some(value.to_owned());
             i += 1;
-        } else if matches!(args[i].as_str(), "-b" | "-p" | "-m") {
+        } else if matches!(args[i].as_str(), "-b" | "-p" | "-m" | "-v") {
             let value = args.get(i + 1).filter(|value| {
-                !matches!(value.as_str(), "-b" | "-p" | "-m" | "-h" | "--help")
+                !matches!(value.as_str(), "-b" | "-p" | "-m" | "-v" | "-h" | "--help")
                     && !value.starts_with("-p=")
             });
             let Some(value) = value else {
@@ -90,6 +93,13 @@ fn main() {
                         std::process::exit(1);
                     };
                     block_mb_opt = Some(block_mb);
+                }
+                "-v" => {
+                    let Ok(vol_mb @ 1..=65536) = value.parse::<u64>() else {
+                        eprintln!("Ошибка: размер тома -v должен быть целым числом от 1 до 65536 МиБ");
+                        std::process::exit(1);
+                    };
+                    volume_mb_opt = Some(vol_mb);
                 }
                 "-p" => {
                     password = Some(value.clone());
@@ -120,11 +130,15 @@ fn main() {
         eprintln!("Ошибка: пароль не может быть пустым");
         std::process::exit(1);
     }
-    if password.is_some() && !matches!(cmd, "a" | "l" | "x") {
+    if password.is_some() && !matches!(cmd, "a" | "u" | "l" | "x") {
         eprintln!(
-            "Ошибка: флаг -p (шифрование/пароль) поддерживается только для контейнерных команд a, l и x (команда '{}' работает с сырым потоком NS12)",
+            "Ошибка: флаг -p (шифрование/пароль) поддерживается только для контейнерных команд a, u, l и x (команда '{}' работает с сырым потоком NS12)",
             cmd
         );
+        std::process::exit(1);
+    }
+    if volume_mb_opt.is_some() && cmd != "a" {
+        eprintln!("Ошибка: флаг -v (разбиение на тома) поддерживается только для команды 'a'");
         std::process::exit(1);
     }
     let block_mb = block_mb_opt.unwrap_or(match preset_mode {
@@ -143,9 +157,95 @@ fn main() {
             let out_path = Path::new(positional[1]);
             let inputs: Vec<PathBuf> = positional[2..].iter().map(PathBuf::from).collect();
             let t0 = Instant::now();
-            match archive::create_nsc_archive(
+            if let Some(vol_mb) = volume_mb_opt {
+                let vol_bytes = vol_mb * 1_048_576;
+                match archive::create_nsc_archive_volumes(
+                    &inputs,
+                    out_path,
+                    preset_mode,
+                    block_size,
+                    password.as_deref(),
+                    vol_bytes,
+                    |_, _, _, _| {},
+                ) {
+                    Ok((s, vols)) => {
+                        let dt = t0.elapsed().as_secs_f64();
+                        let ratio = if s.total_input_bytes == 0 {
+                            0.0
+                        } else {
+                            s.archive_bytes as f64 / s.total_input_bytes as f64 * 100.0
+                        };
+                        let first_vol = vols
+                            .first()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| out_path.display().to_string());
+                        println!(
+                            "Многотомный архив создан: {} ({} томов по {} МиБ) | файлов: {}, папок: {} | {} -> {} байт ({:.2}%) | {:.1} мс | блоки: [{}]{}",
+                            first_vol,
+                            vols.len(),
+                            vol_mb,
+                            s.files_count,
+                            s.dirs_count,
+                            s.total_input_bytes,
+                            s.archive_bytes,
+                            ratio,
+                            dt * 1000.0,
+                            format_blocks(s.stats),
+                            if s.encrypted { " | ЗАШИФРОВАН" } else { "" }
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Ошибка: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match archive::create_nsc_archive(
+                    &inputs,
+                    out_path,
+                    preset_mode,
+                    block_size,
+                    password.as_deref(),
+                    |_, _, _, _| {},
+                ) {
+                    Ok(s) => {
+                        let dt = t0.elapsed().as_secs_f64();
+                        let ratio = if s.total_input_bytes == 0 {
+                            0.0
+                        } else {
+                            s.archive_bytes as f64 / s.total_input_bytes as f64 * 100.0
+                        };
+                        println!(
+                            "Архив создан: {} | файлов: {}, папок: {} | {} -> {} байт ({:.2}%) | {:.1} мс | блоки: [{}]{}",
+                            out_path.display(),
+                            s.files_count,
+                            s.dirs_count,
+                            s.total_input_bytes,
+                            s.archive_bytes,
+                            ratio,
+                            dt * 1000.0,
+                            format_blocks(s.stats),
+                            if s.encrypted { " | ЗАШИФРОВАН" } else { "" }
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Ошибка: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        "u" => {
+            if positional.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let arc_path = Path::new(positional[1]);
+            let inputs: Vec<PathBuf> = positional[2..].iter().map(PathBuf::from).collect();
+            let t0 = Instant::now();
+            match archive::append_to_nsc_archive(
+                arc_path,
                 &inputs,
-                out_path,
                 preset_mode,
                 block_size,
                 password.as_deref(),
@@ -153,19 +253,13 @@ fn main() {
             ) {
                 Ok(s) => {
                     let dt = t0.elapsed().as_secs_f64();
-                    let ratio = if s.total_input_bytes == 0 {
-                        0.0
-                    } else {
-                        s.archive_bytes as f64 / s.total_input_bytes as f64 * 100.0
-                    };
                     println!(
-                        "Архив создан: {} | файлов: {}, папок: {} | {} -> {} байт ({:.2}%) | {:.1} мс | блоки: [{}]{}",
-                        out_path.display(),
+                        "Архив обновлён: {} | добавлено файлов: {}, папок: {} ({} байт) -> итоговый архив {} байт | {:.1} мс | блоки: [{}]{}",
+                        arc_path.display(),
                         s.files_count,
                         s.dirs_count,
                         s.total_input_bytes,
                         s.archive_bytes,
-                        ratio,
                         dt * 1000.0,
                         format_blocks(s.stats),
                         if s.encrypted { " | ЗАШИФРОВАН" } else { "" }

@@ -757,13 +757,17 @@ fn has_valid_append_journal(archive_path: &Path) -> bool {
         .is_some_and(|raw| parse_append_journal(&raw).is_ok())
 }
 
-/// Восстанавливает повреждённый `.nsc`-архив:
-/// 1) при наличии журнала прерванной дозаписи `.nscomp-journal` откатывает архив к исходному состоянию;
+/// Восстанавливает повреждённый `.nsc`-архив (включая многотомный `.nsc.001/.002/...`):
+/// 1) для одиночного архива при наличии журнала прерванной дозаписи `.nscomp-journal` откатывает его к исходному состоянию;
 /// 2) при наличии записи восстановления `NSRR` (созданной с `-rr`) исправляет повреждённые сектора
-///    кодом Рида–Соломона над `GF(2^8)` и проверяет итоговый CRC32.
+///    кодом Рида–Соломона над `GF(2^8)` прямо на месте (в том числе по всем томам) и проверяет итоговый CRC32.
 pub fn repair_nsc_archive(archive_path: &Path) -> Result<crate::ecc::RepairReport, String> {
-    if detect_split_volumes(archive_path).is_some_and(|v| v.len() > 1) {
-        return Err("Восстановление 'r' поддерживается для одиночных архивов .nsc (склейте тома перед ремонтом)".into());
+    if let Some(vols) = detect_split_volumes(archive_path).filter(|v| v.len() > 1) {
+        let mut mv = MultiVolumeRw::open(&vols)?;
+        let total_len = mv.total_len;
+        let rep = crate::ecc::repair_stream_with_recovery_record(&mut mv, total_len)?;
+        mv.sync_all();
+        return Ok(rep);
     }
     let had_journal = recover_nsc_journal(archive_path)?;
     let lp = win_long_path(archive_path);
@@ -793,6 +797,7 @@ pub fn repair_nsc_archive(archive_path: &Path) -> Result<crate::ecc::RepairRepor
                     damaged_data_sectors: 0,
                     repaired_data_sectors: 0,
                     repaired_parity_sectors: 0,
+                    repaired_metadata: false,
                     verified_ok: true,
                 });
             }
@@ -2769,6 +2774,109 @@ impl Seek for MultiVolumeReader {
     }
 }
 
+/// Читатель/писатель многотомных архивов (`.nsc.001`, `.nsc.002`, ...) для ремонта на месте командой `r`.
+struct MultiVolumeRw {
+    parts: Vec<(File, u64, u64)>,
+    total_len: u64,
+    pos: u64,
+}
+
+impl MultiVolumeRw {
+    fn open(paths: &[PathBuf]) -> Result<Self, String> {
+        let mut parts = Vec::with_capacity(paths.len());
+        let mut total_len = 0u64;
+        for p in paths {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(win_long_path(p))
+                .map_err(|e| format!("Ошибка открытия тома {} для записи: {}", p.display(), e))?;
+            let len = f.metadata().map_err(|e| e.to_string())?.len();
+            parts.push((f, total_len, len));
+            total_len = total_len
+                .checked_add(len)
+                .ok_or_else(|| "Переполнение суммарного размера многотомного архива".to_string())?;
+        }
+        Ok(Self { parts, total_len, pos: 0 })
+    }
+
+    fn sync_all(&mut self) {
+        for (f, _, _) in &mut self.parts {
+            let _ = f.flush();
+            let _ = f.sync_all();
+        }
+    }
+}
+
+impl Read for MultiVolumeRw {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        let idx = self.parts.partition_point(|&(_, start, len)| start + len <= self.pos);
+        if idx >= self.parts.len() {
+            return Ok(0);
+        }
+        let (ref mut file, start, len) = self.parts[idx];
+        let local_off = self.pos - start;
+        let rem = (len - local_off).min(buf.len() as u64) as usize;
+        file.seek(SeekFrom::Start(local_off))?;
+        let n = file.read(&mut buf[..rem])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Write for MultiVolumeRw {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.total_len {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "Запись за пределы многотомного архива при ремонте",
+            ));
+        }
+        let idx = self.parts.partition_point(|&(_, start, len)| start + len <= self.pos);
+        if idx >= self.parts.len() {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "Выход за границы томов"));
+        }
+        let (ref mut file, start, len) = self.parts[idx];
+        let local_off = self.pos - start;
+        let rem = (len - local_off).min(buf.len() as u64) as usize;
+        file.seek(SeekFrom::Start(local_off))?;
+        let n = file.write(&buf[..rem])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        for (f, _, _) in &mut self.parts {
+            f.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Seek for MultiVolumeRw {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(o) => o as i128,
+            SeekFrom::End(d) => self.total_len as i128 + d as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Отрицательное смещение при seek по многотомному архиву",
+            ));
+        }
+        self.pos = (target as u64).min(self.total_len);
+        Ok(self.pos)
+    }
+}
+
 enum ArchiveStream {
     Single(File, u64),
     Multi(MultiVolumeReader),
@@ -3004,6 +3112,12 @@ where
     let encrypted = (flags & FLAG_ENCRYPTED) != 0;
     let has_recovery = (flags & FLAG_RECOVERY) != 0;
     let old_nsca = ChunkedNsca::read(&mut existing, old_archive_size, encrypted, has_recovery, password)?;
+    if has_recovery && old_nsca.recovery_pct.is_none() {
+        return Err(format!(
+            "Повреждена запись восстановления NSRR: сначала выполните 'nscomp r {}' перед дозаписью",
+            archive_path.display()
+        ));
+    }
     let old_rr_pct = old_nsca.recovery_pct;
     let old_toc_offset = old_nsca.toc_offset;
     let old_chunk_count = old_nsca.chunk_count;
@@ -3476,6 +3590,7 @@ struct ChunkedNsca {
     cipher: Option<ChaCha20Poly1305>,
     nonce_base: [u8; 12],
     recovery_pct: Option<u8>,
+    rr_damaged: bool,
 }
 
 impl ChunkedNsca {
@@ -3520,18 +3635,23 @@ impl ChunkedNsca {
             .checked_add(u64::from(toc_len))
             .filter(|&end| end <= archive_size)
             .ok_or("Некорректный размер оглавления NSCA")?;
-        let recovery_pct = if has_recovery {
-            let rr_hdr = crate::ecc::read_recovery_footer(file, archive_size)?;
-            if rr_hdr.protected_len != toc_end {
+        let (recovery_pct, rr_damaged) = if has_recovery {
+            if toc_end >= archive_size {
                 return Err("Некорректная граница оглавления и записи восстановления NSRR".into());
             }
+            let res = match crate::ecc::read_recovery_header_either(file, toc_end, archive_size) {
+                Ok((rr_hdr, footer_was_damaged)) => (Some(rr_hdr.rr_pct), footer_was_damaged),
+                // Если повреждены только метаданные NSRR, но само оглавление и чанки целы,
+                // позволяем `l`/`x`/`t` прочитать данные (их целостность всё равно гарантируется CRC32/AEAD).
+                Err(_) => (None, true),
+            };
             file.seek(SeekFrom::Start(toc_start)).map_err(|e| e.to_string())?;
-            Some(rr_hdr.rr_pct)
+            res
         } else {
             if toc_end != archive_size {
                 return Err("Некорректный размер оглавления NSCA".into());
             }
-            None
+            (None, false)
         };
         let toc = read_nsca_bytes(file, toc_len as usize)?;
         let comp = if let Some(ref cipher) = cipher {
@@ -3544,7 +3664,7 @@ impl ChunkedNsca {
         let toc = codec::decompress_bytes_with_progress(&comp, |_, _, _, _| {})?;
         let entries = deserialize_toc(&toc)?;
         file.seek(SeekFrom::Start(chunks_start)).map_err(|e| e.to_string())?;
-        Ok(Self { entries, toc_offset, chunk_count, cipher, nonce_base, recovery_pct })
+        Ok(Self { entries, toc_offset, chunk_count, cipher, nonce_base, recovery_pct, rr_damaged })
     }
 
     fn decode_chunk(&self, chunk: Vec<u8>, index: u32) -> Result<Vec<u8>, String> {
@@ -3589,9 +3709,11 @@ pub fn list_any_archive(path: &Path, password: Option<&str>) -> Result<ArchiveIn
                 (false, true) => "NSC (Multi-Volume Solid)",
                 (false, false) => "NSC (NSCA Stream Solid)",
             };
-            let fmt = match nsca.recovery_pct {
-                Some(pct) => format!("{} + RR {}%", base_fmt, pct),
-                None => base_fmt.to_string(),
+            let fmt = match (nsca.recovery_pct, nsca.rr_damaged) {
+                (Some(pct), false) => format!("{} + RR {}%", base_fmt, pct),
+                (Some(pct), true) => format!("{} + RR {}% [хвост RR повреждён]", base_fmt, pct),
+                (None, true) => format!("{} + RR [метаданные RR повреждены]", base_fmt),
+                (None, false) => base_fmt.to_string(),
             };
             return Ok(ArchiveInfo {
                 format: fmt,

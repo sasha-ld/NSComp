@@ -1,7 +1,7 @@
 use nscomp::archive::{
     append_to_nsc_archive_with_options, archive_journal_path, create_nsc_archive,
-    create_nsc_archive_with_recovery, extract_any_archive, list_any_archive, repair_nsc_archive,
-    test_any_archive,
+    create_nsc_archive_volumes_with_recovery, create_nsc_archive_with_recovery,
+    extract_any_archive, list_any_archive, repair_nsc_archive, test_any_archive,
 };
 use nscomp::codec::CompressMode;
 use std::fs::{self, OpenOptions};
@@ -296,6 +296,123 @@ fn wal_journal_recovers_interrupted_append_bit_for_bit() {
     f.read_exact(&mut magic).unwrap();
     assert_eq!(&magic, b"NSCA");
     assert_eq!(list_any_archive(&arc, None).unwrap().entries.len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn damaged_rr_tail_still_allows_extract_and_reports_metadata_repair() {
+    let dir = temp_dir("rr_tail_only");
+    let f1 = dir.join("doc.bin");
+    let d1 = make_pseudo_data(300_000, 0x4242);
+    fs::write(&f1, &d1).unwrap();
+
+    let arc = dir.join("tail_rr.nsc");
+    create_nsc_archive_with_recovery(&[f1], &arc, CompressMode::Fast, 256 * 1024, None, Some(5), |_, _, _, _| {})
+        .unwrap();
+    let orig = fs::read(&arc).unwrap();
+
+    // Портим ТОЛЬКО последние 40 байт (футер NSRR), не трогая данные архива
+    let mut dmg = orig.clone();
+    let n = dmg.len();
+    for b in &mut dmg[n - 40..n] {
+        *b ^= 0xFF;
+    }
+    fs::write(&arc, &dmg).unwrap();
+
+    // `l`, `x`, `t` должны работать без ошибок даже при битом хвосте RR!
+    let info = list_any_archive(&arc, None).expect("list must work when only RR tail is damaged");
+    assert!(info.format.contains("хвост RR повреждён"), "unexpected format: {}", info.format);
+    let out = dir.join("out");
+    extract_any_archive(&arc, &out, None, |_, _, _, _| {}).expect("extract must work when only RR tail is damaged");
+    assert_eq!(fs::read(out.join("doc.bin")).unwrap(), d1);
+    test_any_archive(&arc, None, |_, _, _, _| {}).expect("test must work when only RR tail is damaged");
+
+    // `r` должен починить метаданные и честно выставить repaired_metadata = true
+    let rep = repair_nsc_archive(&arc).expect("repair tail must succeed");
+    assert!(rep.verified_ok);
+    assert_eq!(rep.repaired_data_sectors, 0);
+    assert_eq!(rep.repaired_parity_sectors, 0);
+    assert!(rep.repaired_metadata, "repaired_metadata must be true when footer was fixed");
+    assert_eq!(fs::read(&arc).unwrap(), orig);
+
+    // Повторный `r` уже не должен сообщать о ремонте метаданных
+    let rep2 = repair_nsc_archive(&arc).expect("second verify must succeed");
+    assert!(!rep2.repaired_metadata);
+    assert_eq!(rep2.repaired_data_sectors, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multivolume_encrypted_archive_with_rr_repairs_in_place() {
+    let dir = temp_dir("rr_multivol_enc");
+    let f1 = dir.join("part_a.bin");
+    let f2 = dir.join("part_b.bin");
+    let d1 = make_pseudo_data(400_000, 0xAAAA);
+    let d2 = make_pseudo_data(400_000, 0xBBBB);
+    fs::write(&f1, &d1).unwrap();
+    fs::write(&f2, &d2).unwrap();
+
+    let base = dir.join("split_enc.nsc");
+    let (_sum, vols) = create_nsc_archive_volumes_with_recovery(
+        &[f1, f2],
+        &base,
+        CompressMode::Fast,
+        256 * 1024,
+        Some("multi-pass"),
+        128 * 1024, // тома по 128 КиБ -> несколько томов .001, .002, .003, ...
+        Some(5),
+        |_, _, _, _| {},
+    )
+    .unwrap();
+    assert!(vols.len() >= 3, "expected >= 3 volumes, got {}", vols.len());
+
+    let orig_vols: Vec<Vec<u8>> = vols.iter().map(|p| fs::read(p).unwrap()).collect();
+
+    // Портим одновременно:
+    // - том .001 (первые 20 байт заголовка + salt!)
+    // - том .002 (2 КиБ шифртекста в середине!)
+    // - последний том (футер NSRR в самом конце!)
+    {
+        let mut v0 = orig_vols[0].clone();
+        for b in &mut v0[0..20] {
+            *b = 0;
+        }
+        fs::write(&vols[0], &v0).unwrap();
+
+        let mut v1 = orig_vols[1].clone();
+        for b in &mut v1[4096..6144] {
+            *b ^= 0x5A;
+        }
+        fs::write(&vols[1], &v1).unwrap();
+
+        let last_i = vols.len() - 1;
+        let mut vl = orig_vols[last_i].clone();
+        let ln = vl.len();
+        for b in &mut vl[ln - 32..ln] {
+            *b = 0xEE;
+        }
+        fs::write(&vols[last_i], &vl).unwrap();
+    }
+
+    assert!(extract_any_archive(&vols[0], &dir.join("bad_out"), Some("multi-pass"), |_, _, _, _| {}).is_err());
+
+    // Ремонтируем многотомный зашифрованный архив прямо на месте БЕЗ пароля!
+    let rep = repair_nsc_archive(&vols[0]).expect("multi-volume encrypted RR repair must succeed");
+    assert!(rep.verified_ok);
+    assert!(rep.repaired_data_sectors >= 2);
+    assert!(rep.repaired_metadata);
+
+    for (p, expected) in vols.iter().zip(orig_vols.iter()) {
+        assert_eq!(&fs::read(p).unwrap(), expected, "volume {} must match original byte-for-byte", p.display());
+    }
+
+    let out = dir.join("out_mv");
+    extract_any_archive(&vols[0], &out, Some("multi-pass"), |_, _, _, _| {}).unwrap();
+    assert_eq!(fs::read(out.join("part_a.bin")).unwrap(), d1);
+    assert_eq!(fs::read(out.join("part_b.bin")).unwrap(), d2);
+    test_any_archive(&vols[0], Some("multi-pass"), |_, _, _, _| {}).unwrap();
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -29,8 +29,9 @@ fn print_usage() {
     println!("Многофайловые архивы (папки, CRC32, пароль на просмотр и распаковку):");
     println!("  nscomp a  <out.nsc> <file_or_dir...> [-m MODE] [-b MB] [-v MB] [-rr [1..10]] [-p PASS]  Создать solid-архив (или тома .001)");
     println!("  nscomp u  <archive.nsc> <file_or_dir...> [-m MODE] [-b MB] [--safe] [-p PASS]           Дописать файлы без пересжатия (с WAL-журналом)");
-    println!("  nscomp r  <archive.nsc>                                                                 Восстановить архив (журнал 'u' + Reed-Solomon ECC)");
+    println!("  nscomp r  <archive.nsc|.001>                                                            Восстановить архив (журнал 'u' + Reed-Solomon ECC)");
     println!("  nscomp l  <archive> [-p PASS]                                                           Показать содержимое (.nsc/.001/.zip/.7z/.tar.gz)");
+    println!("  nscomp t  <archive> [-p PASS]                                                           Проверить целостность архива (CRC32/AEAD без распаковки на диск)");
     println!("  nscomp x  <archive> <dest_dir> [file_or_dir...] [-p PASS]                               Извлечь архив (или выбранные пути через seek)");
     println!();
     println!("Одиночный файл (NS12 / потоковый NS1F для >256 МБ и stdin/stdout '-'):");
@@ -38,7 +39,7 @@ fn print_usage() {
     println!("  nscomp cn <in|-> <out.nsc|-> [-b MB]                          Сжать (Максимум: BWT-NS + Ultra)");
     println!("  nscomp cf <in|-> <out.nsc|-> [-b MB]                          Сжать (Быстрый LZP-4)");
     println!("  nscomp d  <in.nsc|-> <out|->                                  Распаковать одиночный файл или поток");
-    println!("  nscomp t  <in> [-m fast|normal|ultra] [-b MB]             Тест сжатия и 100% проверки");
+    println!("  nscomp t  <file> [-m fast|normal|ultra] [-b MB]               Тест сжатия/распаковки сырого файла (бенчмарк)");
     println!("  -m MODE                                                   Пресет скорости: fast | normal (по умолч.) | ultra");
     println!("  -b MB                                                     Размер блока 1..64 МБ (по умолч.: fast=4, normal=32, ultra=64)");
     println!("  -v MB                                                     Разбить архив на тома по MB МиБ (.001, .002, ...), только для 'a'");
@@ -76,6 +77,7 @@ fn main() {
     let mut safe_atomic = false;
     let mut password: Option<String> = None;
     let mut preset_mode = CompressMode::Auto;
+    let mut mode_explicit = false;
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -141,6 +143,7 @@ fn main() {
                         std::process::exit(1);
                     };
                     preset_mode = mode;
+                    mode_explicit = true;
                 }
                 _ => unreachable!(),
             }
@@ -161,9 +164,9 @@ fn main() {
         eprintln!("Ошибка: пароль не может быть пустым");
         std::process::exit(1);
     }
-    if password.is_some() && !matches!(cmd, "a" | "u" | "l" | "x") {
+    if password.is_some() && !matches!(cmd, "a" | "u" | "l" | "x" | "t") {
         eprintln!(
-            "Ошибка: флаг -p (шифрование/пароль) поддерживается только для контейнерных команд a, u, l и x (команда '{}' работает с сырым потоком NS12)",
+            "Ошибка: флаг -p (шифрование/пароль) поддерживается только для контейнерных команд a, u, l, x и t (команда '{}' работает с сырым потоком NS12)",
             cmd
         );
         std::process::exit(1);
@@ -336,7 +339,11 @@ fn main() {
                             arc.display(),
                             dt * 1000.0
                         );
-                    } else if rep.repaired_data_sectors == 0 && rep.repaired_parity_sectors == 0 && !rep.had_journal_recovery {
+                    } else if rep.repaired_data_sectors == 0
+                        && rep.repaired_parity_sectors == 0
+                        && !rep.repaired_metadata
+                        && !rep.had_journal_recovery
+                    {
                         println!(
                             "Архив цел: {} | RR {}% ({} секторов данных проверено, CRC32 OK) | {:.1} мс",
                             arc.display(),
@@ -344,15 +351,28 @@ fn main() {
                             rep.total_data_sectors,
                             dt * 1000.0
                         );
+                    } else if rep.repaired_data_sectors == 0
+                        && rep.repaired_parity_sectors == 0
+                        && rep.repaired_metadata
+                        && !rep.had_journal_recovery
+                    {
+                        println!(
+                            "Архив восстановлен: {} | RR {}% | исправлены метаданные NSRR (заголовок/таблицы CRC32), данные целы ({} секторов) | CRC32 OK | {:.1} мс",
+                            arc.display(),
+                            rep.rr_pct,
+                            rep.total_data_sectors,
+                            dt * 1000.0
+                        );
                     } else {
                         println!(
-                            "Архив восстановлен: {} |{} RR {}% | исправлено секторов данных: {}/{}, чётности: {} | CRC32 OK | {:.1} мс",
+                            "Архив восстановлен: {} |{} RR {}% | исправлено секторов данных: {}/{}, чётности: {}{} | CRC32 OK | {:.1} мс",
                             arc.display(),
                             if rep.had_journal_recovery { " откат WAL-журнала |" } else { "" },
                             rep.rr_pct,
                             rep.repaired_data_sectors,
                             rep.total_data_sectors,
                             rep.repaired_parity_sectors,
+                            if rep.repaired_metadata { ", метаданные NSRR" } else { "" },
                             dt * 1000.0
                         );
                     }
@@ -583,6 +603,78 @@ fn main() {
             if out_is_stdout { eprintln!("{}", msg); } else { println!("{}", msg); }
         }
         "t" | "tn" | "tf" => {
+            let target_path = Path::new(positional[1]);
+            let looks_like_archive = cmd == "t" && !mode_explicit && block_mb_opt.is_none() && {
+                let lower = target_path.to_string_lossy().to_ascii_lowercase();
+                let by_ext = lower.ends_with(".nsc")
+                    || lower.ends_with(".001")
+                    || lower.ends_with(".zip")
+                    || lower.ends_with(".7z")
+                    || lower.ends_with(".tar")
+                    || lower.ends_with(".tgz")
+                    || lower.ends_with(".tar.gz");
+                let by_magic = File::open(target_path)
+                    .ok()
+                    .and_then(|mut f| {
+                        let mut m = [0u8; 4];
+                        io::Read::read_exact(&mut f, &mut m).ok().map(|_| m)
+                    })
+                    .is_some_and(|m| matches!(&m, b"NSCA" | b"NS12" | b"NS11" | b"NS1F"));
+                password.is_some() || by_ext || by_magic
+            };
+            if looks_like_archive {
+                let t0 = Instant::now();
+                let is_ns1f = File::open(target_path)
+                    .ok()
+                    .and_then(|mut f| {
+                        let mut m = [0u8; 4];
+                        io::Read::read_exact(&mut f, &mut m).ok().map(|_| m == *b"NS1F")
+                    })
+                    .unwrap_or(false);
+                if is_ns1f {
+                    let res = File::open(target_path)
+                        .map_err(|e| format!("Ошибка чтения {}: {}", target_path.display(), e))
+                        .and_then(|f| {
+                            let mut br = BufReader::with_capacity(256 * 1024, f);
+                            let mut sink = io::sink();
+                            codec::decompress_stream_auto(&mut br, &mut sink)
+                        });
+                    match res {
+                        Ok((in_len, out_len)) => {
+                            let dt = t0.elapsed().as_secs_f64();
+                            println!(
+                                "Проверка потока OK: {} ({} -> {} байт) за {:.1} мс",
+                                target_path.display(),
+                                in_len,
+                                out_len,
+                                dt * 1000.0
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("Ошибка проверки целостности: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    match archive::test_any_archive(target_path, password.as_deref(), |_, _, _, _| {}) {
+                        Ok((files, bytes)) => {
+                            let dt = t0.elapsed().as_secs_f64();
+                            println!(
+                                "Проверка архива OK: {} | файлов: {} ({} байт), CRC32/AEAD OK | {:.1} мс",
+                                target_path.display(),
+                                files,
+                                bytes,
+                                dt * 1000.0
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("Ошибка проверки целостности: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                return;
+            }
             let mode = match cmd {
                 "tn" => CompressMode::BwtNs,
                 "tf" => CompressMode::Lzp,

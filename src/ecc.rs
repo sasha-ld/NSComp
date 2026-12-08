@@ -162,6 +162,7 @@ pub struct RepairReport {
     pub damaged_data_sectors: usize,
     pub repaired_data_sectors: usize,
     pub repaired_parity_sectors: usize,
+    pub repaired_metadata: bool,
     pub verified_ok: bool,
 }
 
@@ -333,6 +334,45 @@ fn read_padded_sector<R: Read + Seek>(
     Ok(())
 }
 
+/// Читает и проверяет заголовок `NSRR` по указанному смещению `offset` (обычно `toc_end` для `header_copy_1`).
+pub fn read_recovery_header_at<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    archive_size: u64,
+) -> Result<RecoveryHeader, String> {
+    if offset.checked_add(NSRR_HEADER_LEN as u64).map_or(true, |e| e > archive_size) {
+        return Err("Архив слишком мал для заголовка NSRR".into());
+    }
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut buf = [0u8; NSRR_HEADER_LEN];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|_| "Не удалось прочитать заголовок NSRR".to_string())?;
+    let hdr = RecoveryHeader::from_bytes(&buf)?;
+    if hdr.protected_len != offset || hdr.protected_len.checked_add(hdr.total_rr_len) != Some(archive_size) {
+        return Err("Несоответствие размера архива и заголовка NSRR".into());
+    }
+    Ok(hdr)
+}
+
+/// Читает валидный заголовок `NSRR`: сначала футер в конце файла (`header_copy_2`),
+/// а при его повреждении — основную копию `header_copy_1` в позиции `toc_end`.
+pub fn read_recovery_header_either<R: Read + Seek>(
+    reader: &mut R,
+    toc_end: u64,
+    archive_size: u64,
+) -> Result<(RecoveryHeader, bool), String> {
+    if let Ok(hdr) = read_recovery_footer(reader, archive_size) {
+        if hdr.protected_len == toc_end {
+            return Ok((hdr, false));
+        }
+    }
+    let hdr = read_recovery_header_at(reader, toc_end, archive_size)?;
+    Ok((hdr, true))
+}
+
 /// Читает и проверяет футер `NSRR` в конце потока (используется `ChunkedNsca::read` для проверки границ).
 pub fn read_recovery_footer<R: Read + Seek>(
     reader: &mut R,
@@ -475,7 +515,7 @@ pub fn append_recovery_record_to_file(
 
 /// Ищет валидный 48-байтный заголовок `NSRR`: сначала в футере `EOF - 48`,
 /// а при его повреждении — сканированием последних `min(file_len, 25% + 1 МиБ)` байт в поисках `header_copy_1`.
-fn locate_valid_recovery_header(file: &mut File, file_len: u64) -> Result<RecoveryHeader, String> {
+fn locate_valid_recovery_header<S: Read + Seek>(file: &mut S, file_len: u64) -> Result<RecoveryHeader, String> {
     if file_len < (NSRR_HEADER_LEN as u64) * 2 {
         return Err("Файл слишком мал и не содержит записи восстановления NSRR".into());
     }
@@ -517,8 +557,8 @@ fn locate_valid_recovery_header(file: &mut File, file_len: u64) -> Result<Recove
     Err("Запись восстановления NSRR не найдена или оба её заголовка повреждены".into())
 }
 
-fn read_crc_table_copy(
-    file: &mut File,
+fn read_crc_table_copy<S: Read + Seek>(
+    file: &mut S,
     offset: u64,
     total_sectors: usize,
 ) -> Result<Vec<u32>, String> {
@@ -554,7 +594,17 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
         .open(path)
         .map_err(|e| format!("Не удалось открыть архив для восстановления {}: {}", path.display(), e))?;
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
-    let hdr = locate_valid_recovery_header(&mut file, file_len)?;
+    let rep = repair_stream_with_recovery_record(&mut file, file_len)?;
+    let _ = file.sync_all();
+    Ok(rep)
+}
+
+/// Обобщённый ремонт произвольного `Read + Write + Seek` потока (одиночный `.nsc` или многотомный `.001/.002/...`).
+pub fn repair_stream_with_recovery_record<S: Read + Write + Seek>(
+    file: &mut S,
+    file_len: u64,
+) -> Result<RepairReport, String> {
+    let hdr = locate_valid_recovery_header(file, file_len)?;
 
     let t = gf_tables();
     let sector_size = hdr.sector_size as usize;
@@ -569,13 +619,13 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
     let parity_bytes = (num_parity as u64) * (sector_size as u64);
     let crc2_off = parity_off + parity_bytes;
 
-    let (sector_crcs, crc1_ok, crc2_ok) = match read_crc_table_copy(&mut file, crc1_off, total_sectors) {
+    let (sector_crcs, crc1_ok, crc2_ok) = match read_crc_table_copy(file, crc1_off, total_sectors) {
         Ok(tbl) => {
-            let c2 = read_crc_table_copy(&mut file, crc2_off, total_sectors).is_ok();
+            let c2 = read_crc_table_copy(file, crc2_off, total_sectors).is_ok();
             (tbl, true, c2)
         }
         Err(_) => {
-            let tbl = read_crc_table_copy(&mut file, crc2_off, total_sectors)
+            let tbl = read_crc_table_copy(file, crc2_off, total_sectors)
                 .map_err(|_| "Обе копии таблицы CRC32 в NSRR повреждены — восстановление невозможно".to_string())?;
             (tbl, false, true)
         }
@@ -593,7 +643,7 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
         let mut bad_data_per_stripe: Vec<Vec<usize>> = vec![Vec::new(); g_stripes];
         for local_i in 0..g_len {
             let sec_idx = g_start + local_i;
-            read_padded_sector(&mut file, hdr.protected_len, sec_idx, sector_size, &mut sec_buf)?;
+            read_padded_sector(file, hdr.protected_len, sec_idx, sector_size, &mut sec_buf)?;
             let mut h = Crc32::new();
             h.update(&sec_buf);
             if h.finalize() != sector_crcs[sec_idx] {
@@ -650,7 +700,7 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
                         continue;
                     }
                     let sec_idx = g_start + col * g_stripes + s;
-                    read_padded_sector(&mut file, hdr.protected_len, sec_idx, sector_size, &mut sec_buf)?;
+                    read_padded_sector(file, hdr.protected_len, sec_idx, sector_size, &mut sec_buf)?;
                     for (i, &r) in chosen_parities.iter().enumerate() {
                         let coeff = cauchy_coeff(t, r, col, m);
                         gf_mul_add_slice(t, &mut rhs[i], &sec_buf, coeff);
@@ -695,7 +745,7 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
                     let mut p_rec = vec![0u8; sector_size];
                     for col in 0..k_s {
                         let sec_idx = g_start + col * g_stripes + s;
-                        read_padded_sector(&mut file, hdr.protected_len, sec_idx, sector_size, &mut sec_buf)?;
+                        read_padded_sector(file, hdr.protected_len, sec_idx, sector_size, &mut sec_buf)?;
                         let coeff = cauchy_coeff(t, r, col, m);
                         gf_mul_add_slice(t, &mut p_rec, &sec_buf, coeff);
                     }
@@ -710,12 +760,25 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
         stripe_base += g_stripes;
     }
 
-    // 5. Восстанавливаем повреждённые копии заголовка и таблиц CRC32 (если пострадала одна из копий)
+    // 5. Проверяем и восстанавливаем повреждённые копии заголовка и таблиц CRC32 (если пострадала одна из копий)
     let hdr_bytes = hdr.to_bytes();
+    let mut cur_h1 = [0u8; NSRR_HEADER_LEN];
     file.seek(SeekFrom::Start(hdr.protected_len)).map_err(|e| e.to_string())?;
-    file.write_all(&hdr_bytes).map_err(|e| e.to_string())?;
+    file.read_exact(&mut cur_h1).map_err(|e| e.to_string())?;
+    let hdr1_ok = cur_h1 == hdr_bytes;
+    if !hdr1_ok {
+        file.seek(SeekFrom::Start(hdr.protected_len)).map_err(|e| e.to_string())?;
+        file.write_all(&hdr_bytes).map_err(|e| e.to_string())?;
+    }
+
+    let mut cur_h2 = [0u8; NSRR_HEADER_LEN];
     file.seek(SeekFrom::Start(file_len - NSRR_HEADER_LEN as u64)).map_err(|e| e.to_string())?;
-    file.write_all(&hdr_bytes).map_err(|e| e.to_string())?;
+    file.read_exact(&mut cur_h2).map_err(|e| e.to_string())?;
+    let hdr2_ok = cur_h2 == hdr_bytes;
+    if !hdr2_ok {
+        file.seek(SeekFrom::Start(file_len - NSRR_HEADER_LEN as u64)).map_err(|e| e.to_string())?;
+        file.write_all(&hdr_bytes).map_err(|e| e.to_string())?;
+    }
 
     if !crc1_ok || !crc2_ok {
         let mut crc_tbl_bytes = Vec::with_capacity(crc_section_len as usize);
@@ -734,6 +797,7 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
             file.write_all(&crc_tbl_bytes).map_err(|e| e.to_string())?;
         }
     }
+    let repaired_metadata = !hdr1_ok || !hdr2_ok || !crc1_ok || !crc2_ok;
 
     // 6. Финальная сквозная проверка CRC32 всего защищённого диапазона [0..protected_len]
     file.flush().map_err(|e| e.to_string())?;
@@ -754,7 +818,6 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
             hdr.protected_crc, actual_crc
         ));
     }
-    let _ = file.sync_all();
 
     Ok(RepairReport {
         had_journal_recovery: false,
@@ -764,6 +827,7 @@ pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, Str
         damaged_data_sectors,
         repaired_data_sectors,
         repaired_parity_sectors,
+        repaired_metadata,
         verified_ok: true,
     })
 }

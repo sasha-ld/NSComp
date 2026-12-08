@@ -837,10 +837,18 @@
       <svg class="lucide" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
       Проверить
     </button>
+    <button class="tool-btn" id="btnRepair" title="Восстановить повреждённый .nsc / .001 архив (журнал WAL и Reed-Solomon ECC, пароль не нужен)">
+      <svg class="lucide" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+      Восстановить
+    </button>
     <button class="tool-btn" id="btnAppend" style="display:none;" disabled title="Дописать новые файлы в открытый .nsc архив без пересжатия старых чанков">
       <svg class="lucide" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
       Дописать
     </button>
+    <label class="pass-wrap" id="safeAppendWrap" style="display:none; cursor:pointer; user-select:none; gap:5px; padding:0 8px;" title="Атомарная дозапись через временный файл (--safe): копирует старые чанки и заменяет архив одним переименованием">
+      <input type="checkbox" id="safeAppendCheck" style="width:auto; accent-color:var(--accent);" />
+      <span style="font-size:11.5px; color:var(--text-dim);">Safe</span>
+    </label>
     <button class="tool-btn" id="btnClear" disabled title="Очистить список">
       <svg class="lucide" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
     </button>
@@ -872,6 +880,11 @@
     <div class="pass-wrap" id="volumeWrap" style="display:none;" title="Опциональное разбиение на тома (.001, .002, ...): размер тома в МиБ (пусто = один файл)">
       <svg class="lucide lucide-sm" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
       <input type="number" id="packVolumeMb" min="1" max="65536" placeholder="Том МБ" style="width:62px;" />
+    </div>
+
+    <div class="pass-wrap" id="rrWrap" style="display:none;" title="Запись восстановления Reed-Solomon ECC (-rr): 1–10% избыточности для ремонта повреждённых секторов (пусто = без RR)">
+      <svg class="lucide lucide-sm" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>
+      <input type="number" id="packRecoveryPct" min="1" max="10" placeholder="RR %" style="width:48px;" />
     </div>
 
     <div class="pass-wrap" title="Опциональный пароль (шифрует имена файлов и данные, ChaCha20-Poly1305)">
@@ -1051,10 +1064,15 @@
     const btnPack = document.getElementById('btnPack');
     const btnExtract = document.getElementById('btnExtract');
     const btnTest = document.getElementById('btnTest');
+    const btnRepair = document.getElementById('btnRepair');
     const btnAppend = document.getElementById('btnAppend');
+    const safeAppendWrap = document.getElementById('safeAppendWrap');
+    const safeAppendCheck = document.getElementById('safeAppendCheck');
     const btnClear = document.getElementById('btnClear');
     const volumeWrap = document.getElementById('volumeWrap');
     const packVolumeMb = document.getElementById('packVolumeMb');
+    const rrWrap = document.getElementById('rrWrap');
+    const packRecoveryPct = document.getElementById('packRecoveryPct');
     const packPassword = document.getElementById('packPassword');
     const searchWrap = document.getElementById('searchWrap');
     const searchInput = document.getElementById('searchInput');
@@ -1275,10 +1293,14 @@
       btnPack.disabled = state || viewMode !== 'queue' || queuedPaths.length === 0;
       btnExtract.disabled = state || viewMode !== 'view' || !currentArchive;
       btnTest.disabled = state || viewMode !== 'view' || !currentArchive;
+      btnRepair.disabled = state;
       const appendable = canAppendCurrentArchive();
       btnAppend.style.display = appendable ? 'inline-flex' : 'none';
       btnAppend.disabled = state || !appendable;
+      safeAppendWrap.style.display = appendable ? 'inline-flex' : 'none';
+      safeAppendCheck.disabled = state || !appendable;
       volumeWrap.style.display = viewMode === 'queue' ? 'inline-flex' : 'none';
+      rrWrap.style.display = viewMode === 'queue' ? 'inline-flex' : 'none';
       btnClear.disabled = state || viewMode === 'empty';
       btnCancelOp.style.display = state ? 'inline-block' : 'none';
       if (!state) btnCancelOp.disabled = false;
@@ -1595,7 +1617,7 @@
       render();
     };
 
-    async function runPack(paths, outPath, pwd, volMb) {
+    async function runPack(paths, outPath, pwd, volMb, rrPct) {
       if (!paths || paths.length === 0 || !outPath || busy) return;
       setBusy(true);
       btnReveal.style.display = 'none';
@@ -1609,7 +1631,8 @@
           algo: currentPreset,
           blockMb: presetBlockMb(currentPreset),
           password: pwd ? pwd : null,
-          volumeMb: volMb ? volMb : null
+          volumeMb: volMb ? volMb : null,
+          recoveryPct: rrPct ? rrPct : null
         });
         lastRevealPath = res.output_path;
         btnReveal.style.display = 'inline-block';
@@ -1618,8 +1641,9 @@
         statusPct.textContent = '100%';
         statusSpeed.textContent = `${res.speed_mb_s.toFixed(1)} МБ/с`;
         const volSuffix = res.volumes_count > 1 ? ` · ${res.volumes_count} томов` : '';
+        const rrSuffix = res.recovery_pct ? ` · RR ${res.recovery_pct}%` : '';
         setStatus(
-          `Готово: ${res.files_count} файлов → ${fmtSize(res.output_size)} (${res.ratio_percent.toFixed(2)}%${volSuffix}, ${res.blocks_summary})`,
+          `Готово: ${res.files_count} файлов → ${fmtSize(res.output_size)} (${res.ratio_percent.toFixed(2)}%${volSuffix}${rrSuffix}, ${res.blocks_summary})`,
           'ok'
         );
         await loadArchive(res.output_path, pwd ? pwd : null, true);
@@ -1643,6 +1667,16 @@
         }
         volMb = parsed;
       }
+      const rawRr = (packRecoveryPct.value || '').trim();
+      let rrPct = null;
+      if (rawRr !== '') {
+        const parsedRr = Number(rawRr);
+        if (!Number.isInteger(parsedRr) || parsedRr < 1 || parsedRr > 10) {
+          setStatus('Процент Recovery Record (RR) должен быть целым числом от 1 до 10', 'err');
+          return;
+        }
+        rrPct = parsedRr;
+      }
       const first = queuedPaths[0];
       const defaultName = (first.split(/[\\/]/).pop() || 'archive') + '.nsc';
       const outPath = await save({
@@ -1652,22 +1686,26 @@
       });
       if (!outPath) return;
       const pwd = packPassword.value;
-      await runPack(queuedPaths, outPath, pwd, volMb);
+      await runPack(queuedPaths, outPath, pwd, volMb, rrPct);
     };
 
     async function runMainAppend(inputs, pwd) {
       if (!currentArchive || !inputs || inputs.length === 0 || busy) return;
+      const safeMode = Boolean(safeAppendCheck.checked);
       setBusy(true);
       barFill.className = 'bar-fill';
       barFill.style.width = '0%';
-      setStatus(`Дописывание ${inputs.length} объектов в архив...`);
+      setStatus(safeMode
+        ? `Атомарное дописывание ${inputs.length} объектов (--safe)...`
+        : `Дописывание ${inputs.length} объектов в архив...`);
       try {
         const res = await invoke('append_archive', {
           archivePath: currentArchive.archive_path,
           inputs,
           algo: currentPreset,
           blockMb: presetBlockMb(currentPreset),
-          password: pwd ? pwd : null
+          password: pwd ? pwd : null,
+          safeAtomic: safeMode
         });
         currentPassword = pwd ? pwd : null;
         lastRevealPath = res.output_path;
@@ -1796,6 +1834,70 @@
     btnTest.onclick = async () => {
       if (!currentArchive || busy) return;
       await runMainTest(currentPassword);
+    };
+
+    function isRepairableNscPath(p) {
+      if (!p) return false;
+      const l = p.toLowerCase();
+      return l.endsWith('.nsc') || l.endsWith('.001');
+    }
+
+    async function runMainRepair(targetPath) {
+      if (!targetPath || busy) return;
+      setBusy(true);
+      barFill.className = 'bar-fill';
+      barFill.style.width = '0%';
+      const baseName = targetPath.split(/[\\/]/).pop() || targetPath;
+      setStatus(`Восстановление ${baseName}...`);
+      try {
+        const rep = await invoke('repair_archive', { archivePath: targetPath });
+        lastRevealPath = rep.archive_path;
+        btnReveal.style.display = 'inline-block';
+        barFill.style.width = '100%';
+        barFill.className = 'bar-fill done';
+        statusPct.textContent = '100%';
+        statusSpeed.textContent = `${(rep.elapsed_ms / 1000).toFixed(2)} с`;
+
+        const parts = [];
+        if (rep.had_journal_recovery) parts.push('откачен журнал прерванной дозаписи (WAL)');
+        if (rep.had_recovery_record) {
+          if (rep.repaired_data_sectors > 0 || rep.repaired_parity_sectors > 0) {
+            parts.push(`исправлено секторов: ${rep.repaired_data_sectors} данных / ${rep.repaired_parity_sectors} паритета (из ${rep.total_data_sectors}, RR ${rep.rr_pct}%)`);
+          } else if (rep.repaired_metadata) {
+            parts.push(`исправлены метаданные NSRR (данные целы, ${rep.total_data_sectors} секторов, RR ${rep.rr_pct}%)`);
+          } else {
+            parts.push(`архив цел (${rep.total_data_sectors} секторов, RR ${rep.rr_pct}%, CRC32 OK)`);
+          }
+        }
+        if (parts.length === 0) parts.push('архив проверен');
+        setStatus(`Восстановление: ${parts.join('; ')}`, 'ok');
+
+        // Переоткрываем восстановленный архив в таблице (если не зашифрован или пароль уже известен)
+        await loadArchive(rep.archive_path, currentPassword, true);
+      } catch (err) {
+        setStatus('Ошибка восстановления: ' + String(err), 'err');
+        barFill.className = 'bar-fill err';
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    btnRepair.onclick = async () => {
+      if (busy) return;
+      let target = null;
+      if (viewMode === 'view' && currentArchive && isRepairableNscPath(currentArchive.archive_path)) {
+        target = currentArchive.archive_path;
+      } else {
+        const sel = await open({
+          multiple: false,
+          directory: false,
+          title: 'Выберите .nsc или .001 архив для восстановления',
+          filters: [{ name: 'NSComp Archive', extensions: ['nsc', '001'] }]
+        });
+        if (typeof sel !== 'string') return;
+        target = sel;
+      }
+      await runMainRepair(target);
     };
 
     searchInput.addEventListener('input', () => {

@@ -109,6 +109,22 @@ struct GuiPackResult {
     blocks_summary: String,
     encrypted: bool,
     volumes_count: usize,
+    recovery_pct: Option<u8>,
+}
+
+#[derive(Clone, Serialize)]
+struct GuiRepairResult {
+    archive_path: String,
+    had_journal_recovery: bool,
+    had_recovery_record: bool,
+    rr_pct: u8,
+    total_data_sectors: u32,
+    damaged_data_sectors: usize,
+    repaired_data_sectors: usize,
+    repaired_parity_sectors: usize,
+    repaired_metadata: bool,
+    verified_ok: bool,
+    elapsed_ms: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -217,10 +233,16 @@ async fn pack_archive(
     block_mb: usize,
     password: Option<String>,
     volume_mb: Option<u64>,
+    recovery_pct: Option<u8>,
 ) -> Result<GuiPackResult, String> {
     let mode = parse_mode(&algo);
     let block_size = block_mb.clamp(1, 64) * 1_048_576;
     let vol_mb_opt = volume_mb.filter(|&v| v > 0).map(|v| v.clamp(1, 65536));
+    let rr_opt = match recovery_pct {
+        None | Some(0) => None,
+        Some(p) if (1..=10).contains(&p) => Some(p),
+        Some(p) => return Err(format!("Процент записи восстановления RR должен быть от 1 до 10 (указано {})", p)),
+    };
     let op_guard = ActiveOpGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _op_guard = op_guard;
@@ -231,13 +253,14 @@ async fn pack_archive(
 
         let app_c = app.clone();
         let (summary, final_output_path, volumes_count) = if let Some(v_mb) = vol_mb_opt {
-            let (s, vols) = archive::create_nsc_archive_volumes(
+            let (s, vols) = archive::create_nsc_archive_volumes_with_recovery(
                 &paths,
                 &out,
                 mode,
                 block_size,
                 password.as_deref(),
                 v_mb * 1_048_576,
+                rr_opt,
                 move |db, tb, dbytes, tbytes| {
                     emit_progress(&app_c, "Сжатие и нарезка томов (NS12)...", db, tb, dbytes, tbytes, t0);
                 },
@@ -248,12 +271,13 @@ async fn pack_archive(
                 .unwrap_or(output_path);
             (s, first, vols.len())
         } else {
-            let s = archive::create_nsc_archive(
+            let s = archive::create_nsc_archive_with_recovery(
                 &paths,
                 &out,
                 mode,
                 block_size,
                 password.as_deref(),
+                rr_opt,
                 move |db, tb, dbytes, tbytes| {
                     emit_progress(&app_c, "Сжатие блоков (NS12)...", db, tb, dbytes, tbytes, t0);
                 },
@@ -295,6 +319,7 @@ async fn pack_archive(
             blocks_summary: format_blocks(summary.stats),
             encrypted: summary.encrypted,
             volumes_count,
+            recovery_pct: rr_opt,
         })
     })
     .await
@@ -309,24 +334,39 @@ async fn append_archive(
     algo: String,
     block_mb: usize,
     password: Option<String>,
+    safe_atomic: Option<bool>,
 ) -> Result<GuiPackResult, String> {
     let mode = parse_mode(&algo);
     let block_size = block_mb.clamp(1, 64) * 1_048_576;
+    let safe_mode = safe_atomic.unwrap_or(false);
     let op_guard = ActiveOpGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _op_guard = op_guard;
         let arc = PathBuf::from(&archive_path);
         let paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
         let t0 = Instant::now();
-        emit_progress(&app, "Дописывание в архив NSCA...", 0, 0, 0, 1, t0);
+        emit_progress(
+            &app,
+            if safe_mode {
+                "Атомарное дописывание в архив (--safe)..."
+            } else {
+                "Дописывание в архив NSCA..."
+            },
+            0,
+            0,
+            0,
+            1,
+            t0,
+        );
 
         let app_c = app.clone();
-        let summary = archive::append_to_nsc_archive(
+        let summary = archive::append_to_nsc_archive_with_options(
             &arc,
             &paths,
             mode,
             block_size,
             password.as_deref(),
+            safe_mode,
             move |db, tb, dbytes, tbytes| {
                 emit_progress(&app_c, "Дописывание новых блоков...", db, tb, dbytes, tbytes, t0);
             },
@@ -362,6 +402,7 @@ async fn append_archive(
             blocks_summary: format_blocks(summary.stats),
             encrypted: summary.encrypted,
             volumes_count: 1,
+            recovery_pct: None,
         })
     })
     .await
@@ -508,6 +549,41 @@ async fn test_archive(
             bytes_extracted: bytes_verified,
             elapsed_ms: dt * 1000.0,
             speed_mb_s: speed,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока: {}", e))?
+}
+
+#[tauri::command]
+async fn repair_archive(
+    app: AppHandle,
+    archive_path: String,
+) -> Result<GuiRepairResult, String> {
+    let op_guard = ActiveOpGuard::acquire()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _op_guard = op_guard;
+        let arc = PathBuf::from(&archive_path);
+        let t0 = Instant::now();
+        emit_progress(&app, "Восстановление архива (WAL / Reed-Solomon)...", 0, 0, 0, 1, t0);
+
+        let rep = archive::repair_nsc_archive(&arc)?;
+        let dt = t0.elapsed().as_secs_f64();
+
+        emit_progress(&app, "Восстановление завершено", 1, 1, 1, 1, t0);
+
+        Ok(GuiRepairResult {
+            archive_path,
+            had_journal_recovery: rep.had_journal_recovery,
+            had_recovery_record: rep.had_recovery_record,
+            rr_pct: rep.rr_pct,
+            total_data_sectors: rep.total_data_sectors,
+            damaged_data_sectors: rep.damaged_data_sectors,
+            repaired_data_sectors: rep.repaired_data_sectors,
+            repaired_parity_sectors: rep.repaired_parity_sectors,
+            repaired_metadata: rep.repaired_metadata,
+            verified_ok: rep.verified_ok,
+            elapsed_ms: dt * 1000.0,
         })
     })
     .await
@@ -770,6 +846,7 @@ fn main() {
             extract_archive,
             extract_selected,
             test_archive,
+            repair_archive,
             open_in_explorer,
             minimize_window,
             toggle_maximize_window,

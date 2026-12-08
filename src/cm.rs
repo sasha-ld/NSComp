@@ -249,17 +249,15 @@ impl StateMap {
     fn update(&mut self, bit: bool) {
         let s = self.last_state;
         let v = unsafe { *self.t.get_unchecked(s) };
-        let mut cnt = v & 1023;
-        let p = v >> 10; // 16-bit [0..65535]
-        let target = if bit { 65535u32 } else { 0u32 };
-        let err = target as i32 - p as i32;
-        let rate = unsafe { *STATE_RATE_LUT.get_unchecked((cnt as usize) & 511) };
-        let new_p = (p as i32 + ((err * rate) >> 10)).clamp(16, 65520) as u32;
-        if cnt < 511 {
-            cnt += 1;
-        }
+        let cnt = v & 1023;
+        let p = (v >> 10) as i32; // 16-bit [0..65535]
+        let target = (0i32.wrapping_sub(bit as i32)) & 65535;
+        let err = target - p;
+        let rate = unsafe { *STATE_RATE_LUT.get_unchecked(cnt as usize) };
+        let new_p = (p + ((err * rate) >> 10)).clamp(16, 65520) as u32;
+        let new_cnt = cnt + ((cnt < 511) as u32);
         unsafe {
-            *self.t.get_unchecked_mut(s) = (new_p << 10) | cnt;
+            *self.t.get_unchecked_mut(s) = (new_p << 10) | new_cnt;
         }
     }
 }
@@ -317,50 +315,51 @@ impl NibbleContextMap {
     fn select_nibble(&mut self, h: u64) {
         let bucket = (h as usize) & self.bucket_mask;
         let base = bucket << 6;
-        let mut tag = ((h >> 32) as u8) ^ ((h >> 48) as u8);
-        if tag == 0 {
-            tag = 1;
-        }
+        let tag_raw = ((h >> 32) as u8) ^ ((h >> 48) as u8);
+        let tag = tag_raw | ((tag_raw == 0) as u8);
         // Инвариант: data.len() == (bucket_mask + 1) * 64, поэтому base + 63 < data.len().
         unsafe {
             let ptr = self.data.as_mut_ptr().add(base);
-            if *ptr == tag {
-                self.cur_slot_off = base;
+            let t0 = *ptr;
+            let t1 = *ptr.add(16);
+            let t2 = *ptr.add(32);
+            let t3 = *ptr.add(48);
+            let hit_mask = ((t0 == tag) as u32)
+                | (((t1 == tag) as u32) << 1)
+                | (((t2 == tag) as u32) << 2)
+                | (((t3 == tag) as u32) << 3);
+            if hit_mask != 0 {
+                self.cur_slot_off = base + ((hit_mask.trailing_zeros() as usize) << 4);
                 return;
             }
-            if *ptr.add(16) == tag {
-                self.cur_slot_off = base + 16;
-                return;
-            }
-            if *ptr.add(32) == tag {
-                self.cur_slot_off = base + 32;
-                return;
-            }
-            if *ptr.add(48) == tag {
-                self.cur_slot_off = base + 48;
-                return;
-            }
-            // Вытесняем пустой или наименее «зрелый» слот (по состоянию корневого бита slot[1])
-            let mut victim_rel = 0usize;
-            let mut min_prio = u32::MAX;
-            for k in 0..4usize {
-                let rel = k << 4;
-                if *ptr.add(rel) == 0 {
-                    victim_rel = rel;
-                    break;
-                }
-                let pr = *ptr.add(rel + 1) as u32;
-                if pr < min_prio {
-                    min_prio = pr;
-                    victim_rel = rel;
-                }
-            }
-            let vp = ptr.add(victim_rel);
-            core::ptr::write_unaligned(vp as *mut u64, 0);
-            core::ptr::write_unaligned(vp.add(8) as *mut u64, 0);
-            *vp = tag;
-            self.cur_slot_off = base + victim_rel;
+            self.cur_slot_off = base + Self::evict_slot(ptr, t0, t1, t2, t3, tag);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn evict_slot(ptr: *mut u8, t0: u8, t1: u8, t2: u8, t3: u8, tag: u8) -> usize {
+        // Вытесняем пустой или наименее «зрелый» слот (по состоянию корневого бита slot[1])
+        let ts = [t0, t1, t2, t3];
+        let mut victim_rel = 0usize;
+        let mut min_prio = u32::MAX;
+        for k in 0..4usize {
+            let rel = k << 4;
+            if ts[k] == 0 {
+                victim_rel = rel;
+                break;
+            }
+            let pr = *ptr.add(rel + 1) as u32;
+            if pr < min_prio {
+                min_prio = pr;
+                victim_rel = rel;
+            }
+        }
+        let vp = ptr.add(victim_rel);
+        core::ptr::write_unaligned(vp as *mut u64, 0);
+        core::ptr::write_unaligned(vp.add(8) as *mut u64, 0);
+        *vp = tag;
+        victim_rel
     }
 
     /// Предсказывает текущий бит по индексу в полубайтовом дереве (`nibble_idx` в `1..=15`).
@@ -372,11 +371,31 @@ impl NibbleContextMap {
     }
 
     #[inline(always)]
+    fn predict_fast(&mut self, nibble_idx: usize) -> u16 {
+        debug_assert!(nibble_idx < 16);
+        let st = unsafe { *self.data.get_unchecked(self.cur_slot_off + nibble_idx) };
+        self.sm.predict(st)
+    }
+
+    #[inline(always)]
     fn update(&mut self, bit: bool) {
         let pos = self.cur_slot_off + (self.cur_nibble_idx & 15);
+        let st = self.sm.last_state;
         unsafe {
-            let cell = self.data.get_unchecked_mut(pos);
-            *cell = *STATE_TABLE.get_unchecked(*cell as usize).get_unchecked(bit as usize);
+            *self.data.get_unchecked_mut(pos) =
+                *STATE_TABLE.get_unchecked(st).get_unchecked(bit as usize);
+        }
+        self.sm.update(bit);
+    }
+
+    #[inline(always)]
+    fn update_fast(&mut self, nibble_idx: usize, bit: bool) {
+        debug_assert!(nibble_idx < 16);
+        let pos = self.cur_slot_off + nibble_idx;
+        let st = self.sm.last_state;
+        unsafe {
+            *self.data.get_unchecked_mut(pos) =
+                *STATE_TABLE.get_unchecked(st).get_unchecked(bit as usize);
         }
         self.sm.update(bit);
     }
@@ -408,9 +427,10 @@ impl DirectContextMap {
 
     #[inline(always)]
     fn update(&mut self, bit: bool) {
+        let st = self.sm.last_state;
         unsafe {
-            let cell = self.states.get_unchecked_mut(self.last_idx);
-            *cell = *STATE_TABLE.get_unchecked(*cell as usize).get_unchecked(bit as usize);
+            *self.states.get_unchecked_mut(self.last_idx) =
+                *STATE_TABLE.get_unchecked(st).get_unchecked(bit as usize);
         }
         self.sm.update(bit);
     }
@@ -519,30 +539,15 @@ impl MatchModel {
 
     #[inline(always)]
     fn predict(&mut self, bpos: usize) -> u16 {
-        if self.match_len == 0 {
+        let ml = self.match_len;
+        if ml == 0 {
             return 2048;
         }
         let exp_bit = ((self.expected_byte >> (7 - bpos)) & 1) != 0;
-        let l_idx = match self.match_len {
-            1..=4 => 1,
-            5..=6 => 2,
-            7..=8 => 3,
-            9..=11 => 4,
-            12..=15 => 5,
-            16..=20 => 6,
-            21..=27 => 7,
-            28..=36 => 8,
-            37..=48 => 9,
-            49..=64 => 10,
-            65..=88 => 11,
-            89..=120 => 12,
-            121..=160 => 13,
-            161..=210 => 14,
-            _ => 15,
-        };
+        let l_idx = unsafe { *MATCH_LEN_IDX_V3.get_unchecked(ml.min(255)) as usize };
         let pm_idx = (l_idx << 3) | bpos;
         self.last_pm_idx = pm_idx;
-        let p = ((self.prob_map[pm_idx] >> 14) as u16).clamp(2048, 4092);
+        let p = ((unsafe { *self.prob_map.get_unchecked(pm_idx) } >> 14) as u16).clamp(2048, 4092);
         if exp_bit { p } else { 4096 - p }
     }
 
@@ -1380,35 +1385,35 @@ impl MatchModelV3 {
     }
 
     #[inline(always)]
-    fn prefetch(&self, buf: &[u8], pos: usize) {
+    fn prefetch_hashes(&self, buf: &[u8], pos: usize) -> (u64, u64, u64, u64) {
         if pos < 12 {
-            return;
-        }
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            let h4 = ((hash4_raw(buf, pos) >> 32) as usize) & self.mask4;
-            let h6 = ((hash6_raw(buf, pos) >> 32) as usize) & self.mask6;
-            let h8 = ((hash8_raw(buf, pos) >> 32) as usize) & self.mask8;
-            let h12 = ((hash12_raw(buf, pos) >> 24) as usize) & self.mask12;
-            core::arch::x86_64::_mm_prefetch(self.head4.as_ptr().add(h4) as *const i8, core::arch::x86_64::_MM_HINT_T0);
-            core::arch::x86_64::_mm_prefetch(self.head6.as_ptr().add(h6) as *const i8, core::arch::x86_64::_MM_HINT_T0);
-            core::arch::x86_64::_mm_prefetch(self.head8.as_ptr().add(h8) as *const i8, core::arch::x86_64::_MM_HINT_T0);
-            core::arch::x86_64::_mm_prefetch(self.head12.as_ptr().add(h12) as *const i8, core::arch::x86_64::_MM_HINT_T0);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (buf, pos);
-    }
-
-    #[inline(always)]
-    fn on_byte(&mut self, buf: &[u8], pos: usize) {
-        if pos < 12 {
-            self.match_len = 0;
-            return;
+            return (0, 0, 0, 0);
         }
         let r4 = hash4_raw(buf, pos);
         let r6 = hash6_raw(buf, pos);
         let r8 = hash8_raw(buf, pos);
         let r12 = hash12_raw(buf, pos);
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let h4 = ((r4 >> 32) as usize) & self.mask4;
+            let h6 = ((r6 >> 32) as usize) & self.mask6;
+            let h8 = ((r8 >> 32) as usize) & self.mask8;
+            let h12 = ((r12 >> 24) as usize) & self.mask12;
+            core::arch::x86_64::_mm_prefetch(self.head4.as_ptr().add(h4) as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(self.head6.as_ptr().add(h6) as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(self.head8.as_ptr().add(h8) as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(self.head12.as_ptr().add(h12) as *const i8, core::arch::x86_64::_MM_HINT_T0);
+        }
+        (r4, r6, r8, r12)
+    }
+
+    #[inline(always)]
+    fn on_byte_with_hashes(&mut self, buf: &[u8], pos: usize, hashes: (u64, u64, u64, u64)) {
+        if pos < 12 {
+            self.match_len = 0;
+            return;
+        }
+        let (r4, r6, r8, r12) = hashes;
         let h4 = ((r4 >> 32) as usize) & self.mask4;
         let h6 = ((r6 >> 32) as usize) & self.mask6;
         let h8 = ((r8 >> 32) as usize) & self.mask8;
@@ -1508,30 +1513,15 @@ impl MatchModelV3 {
 
     #[inline(always)]
     fn predict(&mut self, bpos: usize) -> u16 {
-        if self.match_len == 0 {
+        let ml = self.match_len;
+        if ml == 0 {
             return 2048;
         }
         let exp_bit = ((self.expected_byte >> (7 - bpos)) & 1) != 0;
-        let l_idx = match self.match_len {
-            1..=4 => 1,
-            5..=6 => 2,
-            7..=8 => 3,
-            9..=11 => 4,
-            12..=15 => 5,
-            16..=20 => 6,
-            21..=27 => 7,
-            28..=36 => 8,
-            37..=48 => 9,
-            49..=64 => 10,
-            65..=88 => 11,
-            89..=120 => 12,
-            121..=160 => 13,
-            161..=210 => 14,
-            _ => 15,
-        };
+        let l_idx = unsafe { *MATCH_LEN_IDX_V3.get_unchecked(ml.min(255)) as usize };
         let pm_idx = (l_idx << 3) | bpos;
         self.last_pm_idx = pm_idx;
-        let p = ((self.prob_map[pm_idx] >> 14) as u16).clamp(2048, 4092);
+        let p = ((unsafe { *self.prob_map.get_unchecked(pm_idx) } >> 14) as u16).clamp(2048, 4092);
         if exp_bit { p } else { 4096 - p }
     }
 
@@ -1572,6 +1562,46 @@ impl MatchModelV3 {
         }
     }
 }
+
+const MATCH_LEN_IDX_V3: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        t[i] = if i <= 4 {
+            1
+        } else if i <= 6 {
+            2
+        } else if i <= 8 {
+            3
+        } else if i <= 11 {
+            4
+        } else if i <= 15 {
+            5
+        } else if i <= 20 {
+            6
+        } else if i <= 27 {
+            7
+        } else if i <= 36 {
+            8
+        } else if i <= 48 {
+            9
+        } else if i <= 64 {
+            10
+        } else if i <= 88 {
+            11
+        } else if i <= 120 {
+            12
+        } else if i <= 160 {
+            13
+        } else if i <= 210 {
+            14
+        } else {
+            15
+        };
+        i += 1;
+    }
+    t
+};
 
 const N_MODELS_V3: usize = 24;
 
@@ -1617,15 +1647,7 @@ impl LogMix24 {
 
     #[inline(always)]
     fn shift_for_cnt(cnt: u16) -> u32 {
-        if cnt < 16 {
-            7
-        } else if cnt < 64 {
-            8
-        } else if cnt < 512 {
-            9
-        } else {
-            10
-        }
+        7 + (cnt >= 16) as u32 + (cnt >= 64) as u32 + (cnt >= 512) as u32
     }
 
     #[inline(always)]
@@ -1647,85 +1669,104 @@ impl LogMix24 {
         }
     }
 
-    /// Бит-точная AVX2-версия `LogMix24::predict` (3 × 8 `i32` за проход, 100% идентична скаляру).
+    /// Бит-точная 4-way AVX2-версия `LogMix24::predict`: загружает `xs` и его сдвиги один раз на все 4 миксера.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn predict_avx2(&self, lut: &LogLut, xs: &[i32; N_MODELS_V3]) -> u16 {
+    unsafe fn predict4_avx2(
+        ma: &Self,
+        mb: &Self,
+        mc: &Self,
+        md: &Self,
+        lut: &LogLut,
+        xs: &[i32; N_MODELS_V3],
+    ) -> (u16, u16, u16, u16) {
         use core::arch::x86_64::*;
-        let wp = self.w.as_ptr() as *const __m256i;
         let xp = xs.as_ptr() as *const __m256i;
-
-        let w0 = _mm256_load_si256(wp);
-        let w1 = _mm256_load_si256(wp.add(1));
-        let w2 = _mm256_load_si256(wp.add(2));
         let x0 = _mm256_loadu_si256(xp);
         let x1 = _mm256_loadu_si256(xp.add(1));
         let x2 = _mm256_loadu_si256(xp.add(2));
+        let x0_hi = _mm256_srli_epi64::<32>(x0);
+        let x1_hi = _mm256_srli_epi64::<32>(x1);
+        let x2_hi = _mm256_srli_epi64::<32>(x2);
 
-        let p0_ev = _mm256_mul_epi32(w0, x0);
-        let p0_od = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w0), _mm256_srli_epi64::<32>(x0));
-        let p1_ev = _mm256_mul_epi32(w1, x1);
-        let p1_od = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w1), _mm256_srli_epi64::<32>(x1));
-        let p2_ev = _mm256_mul_epi32(w2, x2);
-        let p2_od = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w2), _mm256_srli_epi64::<32>(x2));
+        macro_rules! dot_one {
+            ($m:expr) => {{
+                let wp = $m.w.as_ptr() as *const __m256i;
+                let w0 = _mm256_load_si256(wp);
+                let w1 = _mm256_load_si256(wp.add(1));
+                let w2 = _mm256_load_si256(wp.add(2));
+                let p0 = _mm256_add_epi64(
+                    _mm256_mul_epi32(w0, x0),
+                    _mm256_mul_epi32(_mm256_srli_epi64::<32>(w0), x0_hi),
+                );
+                let p1 = _mm256_add_epi64(
+                    _mm256_mul_epi32(w1, x1),
+                    _mm256_mul_epi32(_mm256_srli_epi64::<32>(w1), x1_hi),
+                );
+                let p2 = _mm256_add_epi64(
+                    _mm256_mul_epi32(w2, x2),
+                    _mm256_mul_epi32(_mm256_srli_epi64::<32>(w2), x2_hi),
+                );
+                let s = _mm256_add_epi64(_mm256_add_epi64(p0, p1), p2);
+                let lo = _mm256_castsi256_si128(s);
+                let hi = _mm256_extracti128_si256::<1>(s);
+                let s2 = _mm_add_epi64(lo, hi);
+                let acc = _mm_cvtsi128_si64(s2) + _mm_cvtsi128_si64(_mm_unpackhi_epi64(s2, s2));
+                lut.squash((acc >> 20) as i32)
+            }};
+        }
 
-        let s01 = _mm256_add_epi64(_mm256_add_epi64(p0_ev, p0_od), _mm256_add_epi64(p1_ev, p1_od));
-        let s = _mm256_add_epi64(s01, _mm256_add_epi64(p2_ev, p2_od));
-        let lo = _mm256_castsi256_si128(s);
-        let hi = _mm256_extracti128_si256::<1>(s);
-        let s2 = _mm_add_epi64(lo, hi);
-        let acc = _mm_cvtsi128_si64(s2) + _mm_cvtsi128_si64(_mm_unpackhi_epi64(s2, s2));
-        lut.squash((acc >> 20) as i32)
+        (dot_one!(ma), dot_one!(mb), dot_one!(mc), dot_one!(md))
     }
 
-    /// Бит-точная AVX2-версия `LogMix24::update` с адаптивным шагом `7/8/9/10`.
+    /// Бит-точная 4-way AVX2-версия `LogMix24::update`: загружает `xs`, `min_v`, `max_v` один раз на все 4 миксера.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn update_avx2(&mut self, bit: bool, p_mix: u16, xs: &[i32; N_MODELS_V3]) {
+    unsafe fn update4_avx2(
+        ma: &mut Self,
+        mb: &mut Self,
+        mc: &mut Self,
+        md: &mut Self,
+        bit: bool,
+        pa: u16,
+        pb: u16,
+        pc: u16,
+        pd: u16,
+        xs: &[i32; N_MODELS_V3],
+    ) {
         use core::arch::x86_64::*;
-        let err = ((bit as i32) << 12) - (p_mix as i32);
-        let sh = Self::shift_for_cnt(self.cnt);
-        self.cnt = self.cnt.saturating_add(1);
-        let err_v = _mm256_set1_epi32(err);
+        let b12 = (bit as i32) << 12;
+        let xp = xs.as_ptr() as *const __m256i;
+        let x0 = _mm256_loadu_si256(xp);
+        let x1 = _mm256_loadu_si256(xp.add(1));
+        let x2 = _mm256_loadu_si256(xp.add(2));
         let min_v = _mm256_set1_epi32(-512 << 10);
         let max_v = _mm256_set1_epi32(2048 << 10);
 
-        let wp = self.w.as_mut_ptr() as *mut __m256i;
-        let xp = xs.as_ptr() as *const __m256i;
-
-        macro_rules! step_vec {
-            ($idx:expr, $sh_imm:literal) => {{
-                let wv = _mm256_load_si256(wp.add($idx));
-                let xv = _mm256_loadu_si256(xp.add($idx));
-                let dv = _mm256_srai_epi32::<$sh_imm>(_mm256_mullo_epi32(err_v, xv));
-                let nv = _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(wv, dv)));
-                _mm256_store_si256(wp.add($idx), nv);
+        macro_rules! upd_one {
+            ($m:expr, $p:expr) => {{
+                let err_v = _mm256_set1_epi32(b12 - ($p as i32));
+                let sh_v = _mm_cvtsi32_si128(Self::shift_for_cnt($m.cnt) as i32);
+                $m.cnt = $m.cnt.saturating_add(1);
+                let wp = $m.w.as_mut_ptr() as *mut __m256i;
+                let d0 = _mm256_sra_epi32(_mm256_mullo_epi32(err_v, x0), sh_v);
+                let d1 = _mm256_sra_epi32(_mm256_mullo_epi32(err_v, x1), sh_v);
+                let d2 = _mm256_sra_epi32(_mm256_mullo_epi32(err_v, x2), sh_v);
+                let w0 = _mm256_load_si256(wp);
+                let w1 = _mm256_load_si256(wp.add(1));
+                let w2 = _mm256_load_si256(wp.add(2));
+                _mm256_store_si256(wp, _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(w0, d0))));
+                _mm256_store_si256(wp.add(1), _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(w1, d1))));
+                _mm256_store_si256(wp.add(2), _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(w2, d2))));
             }};
         }
-        match sh {
-            7 => {
-                step_vec!(0, 7);
-                step_vec!(1, 7);
-                step_vec!(2, 7);
-            }
-            8 => {
-                step_vec!(0, 8);
-                step_vec!(1, 8);
-                step_vec!(2, 8);
-            }
-            9 => {
-                step_vec!(0, 9);
-                step_vec!(1, 9);
-                step_vec!(2, 9);
-            }
-            _ => {
-                step_vec!(0, 10);
-                step_vec!(1, 10);
-                step_vec!(2, 10);
-            }
-        }
+
+        upd_one!(ma, pa);
+        upd_one!(mb, pb);
+        upd_one!(mc, pc);
+        upd_one!(md, pd);
     }
 }
 
@@ -2002,7 +2043,7 @@ impl CmEngineV3 {
 
     #[inline(always)]
     fn on_byte_start(&mut self, buf: &[u8], pos: usize) {
-        self.matcher.prefetch(buf, pos);
+        let m_hashes = self.matcher.prefetch_hashes(buf, pos);
 
         let p1 = self.prev1 as u64;
         let p2 = self.prev2 as u64;
@@ -2106,12 +2147,25 @@ impl CmEngineV3 {
         self.xml_phase.prefetch(self.h_xml);
         self.col_tag.prefetch(self.h_col);
 
-        self.matcher.on_byte(buf, pos);
-
         let o2_idx = ((self.prev2 as usize) << 8) | (self.prev1 as usize);
+        let icm3_idx = (self.h3 as usize) & 262_143;
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::x86_64::_mm_prefetch(
+                self.icm2_last.as_ptr().add(o2_idx) as *const i8,
+                core::arch::x86_64::_MM_HINT_T0,
+            );
+            core::arch::x86_64::_mm_prefetch(
+                self.icm3_last.as_ptr().add(icm3_idx) as *const i8,
+                core::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+
+        self.matcher.on_byte_with_hashes(buf, pos, m_hashes);
+
         self.icm2_byte = unsafe { *self.icm2_last.get_unchecked(o2_idx) as usize };
-        self.icm3_idx = (self.h3 as usize) & 262_143;
-        self.icm3_byte = unsafe { *self.icm3_last.get_unchecked(self.icm3_idx) as usize };
+        self.icm3_idx = icm3_idx;
+        self.icm3_byte = unsafe { *self.icm3_last.get_unchecked(icm3_idx) as usize };
 
         self.o2.select_nibble(self.h2);
         self.o3.select_nibble(self.h3);
@@ -2134,64 +2188,49 @@ impl CmEngineV3 {
     }
 
     #[inline(always)]
-    fn on_nibble_mid(&mut self, hi_nibble: u8) {
+    fn prefetch_nibble_mid(&self, hi_nibble: u8) {
         let salt = ((hi_nibble as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let h2 = self.h2 ^ salt;
-        let h3 = self.h3 ^ salt;
-        let h4 = self.h4 ^ salt;
-        let h5 = self.h5 ^ salt;
-        let h6 = self.h6 ^ salt;
-        let h_o8d = self.h_o8d ^ salt;
-        let h_o10 = self.h_o10 ^ salt;
-        let h_sp13 = self.h_sp13 ^ salt;
-        let h_sp24 = self.h_sp24 ^ salt;
-        let h_sp124 = self.h_sp124 ^ salt;
-        let h_sp14 = self.h_sp14 ^ salt;
-        let h_w1 = self.h_w1 ^ salt;
-        let h_w2 = self.h_w2 ^ salt;
-        let h_w3 = self.h_w3 ^ salt;
-        let h_wsk = self.h_wsk ^ salt;
-        let h_ci = self.h_ci ^ salt;
-        let h_xml = self.h_xml ^ salt;
-        let h_col = self.h_col ^ salt;
+        self.o2.prefetch(self.h2 ^ salt);
+        self.o3.prefetch(self.h3 ^ salt);
+        self.o4.prefetch(self.h4 ^ salt);
+        self.o5.prefetch(self.h5 ^ salt);
+        self.o6.prefetch(self.h6 ^ salt);
+        self.o8_rec_d.prefetch(self.h_o8d ^ salt);
+        self.o10_rec3.prefetch(self.h_o10 ^ salt);
+        self.sp13.prefetch(self.h_sp13 ^ salt);
+        self.sp24.prefetch(self.h_sp24 ^ salt);
+        self.sp124.prefetch(self.h_sp124 ^ salt);
+        self.sp14.prefetch(self.h_sp14 ^ salt);
+        self.word1.prefetch(self.h_w1 ^ salt);
+        self.word2.prefetch(self.h_w2 ^ salt);
+        self.word3.prefetch(self.h_w3 ^ salt);
+        self.wskip_rec2d.prefetch(self.h_wsk ^ salt);
+        self.ci_recnw.prefetch(self.h_ci ^ salt);
+        self.xml_phase.prefetch(self.h_xml ^ salt);
+        self.col_tag.prefetch(self.h_col ^ salt);
+    }
 
-        self.o2.prefetch(h2);
-        self.o3.prefetch(h3);
-        self.o4.prefetch(h4);
-        self.o5.prefetch(h5);
-        self.o6.prefetch(h6);
-        self.o8_rec_d.prefetch(h_o8d);
-        self.o10_rec3.prefetch(h_o10);
-        self.sp13.prefetch(h_sp13);
-        self.sp24.prefetch(h_sp24);
-        self.sp124.prefetch(h_sp124);
-        self.sp14.prefetch(h_sp14);
-        self.word1.prefetch(h_w1);
-        self.word2.prefetch(h_w2);
-        self.word3.prefetch(h_w3);
-        self.wskip_rec2d.prefetch(h_wsk);
-        self.ci_recnw.prefetch(h_ci);
-        self.xml_phase.prefetch(h_xml);
-        self.col_tag.prefetch(h_col);
-
-        self.o2.select_nibble(h2);
-        self.o3.select_nibble(h3);
-        self.o4.select_nibble(h4);
-        self.o5.select_nibble(h5);
-        self.o6.select_nibble(h6);
-        self.o8_rec_d.select_nibble(h_o8d);
-        self.o10_rec3.select_nibble(h_o10);
-        self.sp13.select_nibble(h_sp13);
-        self.sp24.select_nibble(h_sp24);
-        self.sp124.select_nibble(h_sp124);
-        self.sp14.select_nibble(h_sp14);
-        self.word1.select_nibble(h_w1);
-        self.word2.select_nibble(h_w2);
-        self.word3.select_nibble(h_w3);
-        self.wskip_rec2d.select_nibble(h_wsk);
-        self.ci_recnw.select_nibble(h_ci);
-        self.xml_phase.select_nibble(h_xml);
-        self.col_tag.select_nibble(h_col);
+    #[inline(always)]
+    fn select_nibble_mid(&mut self, hi_nibble: u8) {
+        let salt = ((hi_nibble as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.o2.select_nibble(self.h2 ^ salt);
+        self.o3.select_nibble(self.h3 ^ salt);
+        self.o4.select_nibble(self.h4 ^ salt);
+        self.o5.select_nibble(self.h5 ^ salt);
+        self.o6.select_nibble(self.h6 ^ salt);
+        self.o8_rec_d.select_nibble(self.h_o8d ^ salt);
+        self.o10_rec3.select_nibble(self.h_o10 ^ salt);
+        self.sp13.select_nibble(self.h_sp13 ^ salt);
+        self.sp24.select_nibble(self.h_sp24 ^ salt);
+        self.sp124.select_nibble(self.h_sp124 ^ salt);
+        self.sp14.select_nibble(self.h_sp14 ^ salt);
+        self.word1.select_nibble(self.h_w1 ^ salt);
+        self.word2.select_nibble(self.h_w2 ^ salt);
+        self.word3.select_nibble(self.h_w3 ^ salt);
+        self.wskip_rec2d.select_nibble(self.h_wsk ^ salt);
+        self.ci_recnw.select_nibble(self.h_ci ^ salt);
+        self.xml_phase.select_nibble(self.h_xml ^ salt);
+        self.col_tag.select_nibble(self.h_col ^ salt);
     }
 
     #[inline(always)]
@@ -2294,37 +2333,32 @@ impl CmEngineV3 {
         nibble_idx: usize,
     ) -> BitPredStateV3 {
         let mctx_i = self.match_ctx_idx(c0);
-        let ps = [
-            self.o0.predict(c0),
-            self.o1.predict(((self.prev1 as usize) << 8) | c0),
-            self.o2.predict(nibble_idx),
-            self.o3.predict(nibble_idx),
-            self.o4.predict(nibble_idx),
-            self.o5.predict(nibble_idx),
-            self.o6.predict(nibble_idx),
-            self.o8_rec_d.predict(nibble_idx),
-            self.o10_rec3.predict(nibble_idx),
-            self.sp13.predict(nibble_idx),
-            self.sp24.predict(nibble_idx),
-            self.sp124.predict(nibble_idx),
-            self.sp14.predict(nibble_idx),
-            self.word1.predict(nibble_idx),
-            self.word2.predict(nibble_idx),
-            self.word3.predict(nibble_idx),
-            self.wskip_rec2d.predict(nibble_idx),
-            self.ci_recnw.predict(nibble_idx),
-            self.xml_phase.predict(nibble_idx),
-            self.col_tag.predict(nibble_idx),
-            self.icm2.predict((self.icm2_byte << 8) | c0),
-            self.icm3.predict((self.icm3_byte << 8) | c0),
-            self.matcher.predict(bpos),
-            self.match_ctx.predict(mctx_i),
+        let xs = [
+            lut.stretch(self.o0.predict(c0)),
+            lut.stretch(self.o1.predict(((self.prev1 as usize) << 8) | c0)),
+            lut.stretch(self.o2.predict_fast(nibble_idx)),
+            lut.stretch(self.o3.predict_fast(nibble_idx)),
+            lut.stretch(self.o4.predict_fast(nibble_idx)),
+            lut.stretch(self.o5.predict_fast(nibble_idx)),
+            lut.stretch(self.o6.predict_fast(nibble_idx)),
+            lut.stretch(self.o8_rec_d.predict_fast(nibble_idx)),
+            lut.stretch(self.o10_rec3.predict_fast(nibble_idx)),
+            lut.stretch(self.sp13.predict_fast(nibble_idx)),
+            lut.stretch(self.sp24.predict_fast(nibble_idx)),
+            lut.stretch(self.sp124.predict_fast(nibble_idx)),
+            lut.stretch(self.sp14.predict_fast(nibble_idx)),
+            lut.stretch(self.word1.predict_fast(nibble_idx)),
+            lut.stretch(self.word2.predict_fast(nibble_idx)),
+            lut.stretch(self.word3.predict_fast(nibble_idx)),
+            lut.stretch(self.wskip_rec2d.predict_fast(nibble_idx)),
+            lut.stretch(self.ci_recnw.predict_fast(nibble_idx)),
+            lut.stretch(self.xml_phase.predict_fast(nibble_idx)),
+            lut.stretch(self.col_tag.predict_fast(nibble_idx)),
+            lut.stretch(self.icm2.predict((self.icm2_byte << 8) | c0)),
+            lut.stretch(self.icm3.predict((self.icm3_byte << 8) | c0)),
+            lut.stretch(self.matcher.predict(bpos)),
+            lut.stretch(self.match_ctx.predict(mctx_i)),
         ];
-
-        let mut xs = [0i32; N_MODELS_V3];
-        for i in 0..N_MODELS_V3 {
-            xs[i] = lut.stretch(ps[i]);
-        }
 
         let pcls = cm_ch_class(self.prev1);
         let mlb = self.matcher.len_bucket();
@@ -2388,27 +2422,27 @@ impl CmEngineV3 {
     }
 
     #[inline(always)]
-    fn update_bit_scalar(&mut self, bpos: usize, bit: bool, st: &BitPredStateV3) {
+    fn update_bit_scalar(&mut self, bpos: usize, nibble_idx: usize, bit: bool, st: &BitPredStateV3) {
         self.o0.update(bit);
         self.o1.update(bit);
-        self.o2.update(bit);
-        self.o3.update(bit);
-        self.o4.update(bit);
-        self.o5.update(bit);
-        self.o6.update(bit);
-        self.o8_rec_d.update(bit);
-        self.o10_rec3.update(bit);
-        self.sp13.update(bit);
-        self.sp24.update(bit);
-        self.sp124.update(bit);
-        self.sp14.update(bit);
-        self.word1.update(bit);
-        self.word2.update(bit);
-        self.word3.update(bit);
-        self.wskip_rec2d.update(bit);
-        self.ci_recnw.update(bit);
-        self.xml_phase.update(bit);
-        self.col_tag.update(bit);
+        self.o2.update_fast(nibble_idx, bit);
+        self.o3.update_fast(nibble_idx, bit);
+        self.o4.update_fast(nibble_idx, bit);
+        self.o5.update_fast(nibble_idx, bit);
+        self.o6.update_fast(nibble_idx, bit);
+        self.o8_rec_d.update_fast(nibble_idx, bit);
+        self.o10_rec3.update_fast(nibble_idx, bit);
+        self.sp13.update_fast(nibble_idx, bit);
+        self.sp24.update_fast(nibble_idx, bit);
+        self.sp124.update_fast(nibble_idx, bit);
+        self.sp14.update_fast(nibble_idx, bit);
+        self.word1.update_fast(nibble_idx, bit);
+        self.word2.update_fast(nibble_idx, bit);
+        self.word3.update_fast(nibble_idx, bit);
+        self.wskip_rec2d.update_fast(nibble_idx, bit);
+        self.ci_recnw.update_fast(nibble_idx, bit);
+        self.xml_phase.update_fast(nibble_idx, bit);
+        self.col_tag.update_fast(nibble_idx, bit);
         self.icm2.update(bit);
         self.icm3.update(bit);
         self.matcher.update(bpos, bit);
@@ -2437,39 +2471,6 @@ impl CmEngineV3 {
         c0: usize,
         nibble_idx: usize,
     ) -> BitPredStateV3 {
-        let mctx_i = self.match_ctx_idx(c0);
-        let ps = [
-            self.o0.predict(c0),
-            self.o1.predict(((self.prev1 as usize) << 8) | c0),
-            self.o2.predict(nibble_idx),
-            self.o3.predict(nibble_idx),
-            self.o4.predict(nibble_idx),
-            self.o5.predict(nibble_idx),
-            self.o6.predict(nibble_idx),
-            self.o8_rec_d.predict(nibble_idx),
-            self.o10_rec3.predict(nibble_idx),
-            self.sp13.predict(nibble_idx),
-            self.sp24.predict(nibble_idx),
-            self.sp124.predict(nibble_idx),
-            self.sp14.predict(nibble_idx),
-            self.word1.predict(nibble_idx),
-            self.word2.predict(nibble_idx),
-            self.word3.predict(nibble_idx),
-            self.wskip_rec2d.predict(nibble_idx),
-            self.ci_recnw.predict(nibble_idx),
-            self.xml_phase.predict(nibble_idx),
-            self.col_tag.predict(nibble_idx),
-            self.icm2.predict((self.icm2_byte << 8) | c0),
-            self.icm3.predict((self.icm3_byte << 8) | c0),
-            self.matcher.predict(bpos),
-            self.match_ctx.predict(mctx_i),
-        ];
-
-        let mut xs = [0i32; N_MODELS_V3];
-        for i in 0..N_MODELS_V3 {
-            xs[i] = lut.stretch(ps[i]);
-        }
-
         let pcls = cm_ch_class(self.prev1);
         let mlb = self.matcher.len_bucket();
         let ma_ctx = ((mlb << 5) | (pcls << 3) | bpos) & 255;
@@ -2480,24 +2481,70 @@ impl CmEngineV3 {
         } else {
             (((cm_ch_class(self.prev2) & 3) << 5) | (pcls << 3) | bpos) & 255
         };
+        let s1_ctx = ((pcls << 8) | (c0 & 255)) & 1023;
+        let s2_ctx = (((self.prev1 as usize) << 4) | (nibble_idx & 15)) & 4095;
+        let s3_ctx = ((mlb << 8) | (c0 & 255)) & 1023;
 
-        let pa = self.mix_a.get_unchecked(ma_ctx).predict_avx2(lut, &xs);
-        let pb = self.mix_b.get_unchecked(mb_ctx).predict_avx2(lut, &xs);
-        let pc = self.mix_c.get_unchecked(mc_ctx).predict_avx2(lut, &xs);
-        let pd = self.mix_d.get_unchecked(md_ctx).predict_avx2(lut, &xs);
+        // Предвыборка SSE-строк (особенно sse2 ~278 КБ) параллельно с опросом 24 моделей и 4 миксеров
+        core::arch::x86_64::_mm_prefetch(
+            self.sse1.as_ptr().add(s1_ctx) as *const i8,
+            core::arch::x86_64::_MM_HINT_T0,
+        );
+        core::arch::x86_64::_mm_prefetch(
+            self.sse2.as_ptr().add(s2_ctx) as *const i8,
+            core::arch::x86_64::_MM_HINT_T0,
+        );
+        core::arch::x86_64::_mm_prefetch(
+            self.sse3.as_ptr().add(s3_ctx) as *const i8,
+            core::arch::x86_64::_MM_HINT_T0,
+        );
+
+        let mctx_i = self.match_ctx_idx(c0);
+        let xs = [
+            lut.stretch(self.o0.predict(c0)),
+            lut.stretch(self.o1.predict(((self.prev1 as usize) << 8) | c0)),
+            lut.stretch(self.o2.predict_fast(nibble_idx)),
+            lut.stretch(self.o3.predict_fast(nibble_idx)),
+            lut.stretch(self.o4.predict_fast(nibble_idx)),
+            lut.stretch(self.o5.predict_fast(nibble_idx)),
+            lut.stretch(self.o6.predict_fast(nibble_idx)),
+            lut.stretch(self.o8_rec_d.predict_fast(nibble_idx)),
+            lut.stretch(self.o10_rec3.predict_fast(nibble_idx)),
+            lut.stretch(self.sp13.predict_fast(nibble_idx)),
+            lut.stretch(self.sp24.predict_fast(nibble_idx)),
+            lut.stretch(self.sp124.predict_fast(nibble_idx)),
+            lut.stretch(self.sp14.predict_fast(nibble_idx)),
+            lut.stretch(self.word1.predict_fast(nibble_idx)),
+            lut.stretch(self.word2.predict_fast(nibble_idx)),
+            lut.stretch(self.word3.predict_fast(nibble_idx)),
+            lut.stretch(self.wskip_rec2d.predict_fast(nibble_idx)),
+            lut.stretch(self.ci_recnw.predict_fast(nibble_idx)),
+            lut.stretch(self.xml_phase.predict_fast(nibble_idx)),
+            lut.stretch(self.col_tag.predict_fast(nibble_idx)),
+            lut.stretch(self.icm2.predict((self.icm2_byte << 8) | c0)),
+            lut.stretch(self.icm3.predict((self.icm3_byte << 8) | c0)),
+            lut.stretch(self.matcher.predict(bpos)),
+            lut.stretch(self.match_ctx.predict(mctx_i)),
+        ];
+
+        let (pa, pb, pc, pd) = LogMix24::predict4_avx2(
+            self.mix_a.get_unchecked(ma_ctx),
+            self.mix_b.get_unchecked(mb_ctx),
+            self.mix_c.get_unchecked(mc_ctx),
+            self.mix_d.get_unchecked(md_ctx),
+            lut,
+            &xs,
+        );
 
         let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
         let (p_meta, mxs) = self.mix_meta.get_unchecked(meta_ctx).predict(lut, [pa, pb, pc, pd]);
 
-        let s1_ctx = ((pcls << 8) | (c0 & 255)) & 1023;
         let (p_s1, i1, f1) = self.sse1.get_unchecked(s1_ctx).refine(lut, p_meta);
         let p1 = (((p_meta as u32) + (p_s1 as u32) * 3) >> 2).clamp(1, 4095) as u16;
 
-        let s2_ctx = (((self.prev1 as usize) << 4) | (nibble_idx & 15)) & 4095;
         let (p_s2, i2, f2) = self.sse2.get_unchecked(s2_ctx).refine(lut, p1);
         let p2 = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
 
-        let s3_ctx = ((mlb << 8) | (c0 & 255)) & 1023;
         let (p_s3, i3, f3) = self.sse3.get_unchecked(s3_ctx).refine(lut, p2);
         let p_final = (((p2 as u32) * 3 + (p_s3 as u32)) >> 2).clamp(1, 4095) as u16;
 
@@ -2530,36 +2577,44 @@ impl CmEngineV3 {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn update_bit_avx2(&mut self, bpos: usize, bit: bool, st: &BitPredStateV3) {
+    unsafe fn update_bit_avx2(&mut self, bpos: usize, nibble_idx: usize, bit: bool, st: &BitPredStateV3) {
         self.o0.update(bit);
         self.o1.update(bit);
-        self.o2.update(bit);
-        self.o3.update(bit);
-        self.o4.update(bit);
-        self.o5.update(bit);
-        self.o6.update(bit);
-        self.o8_rec_d.update(bit);
-        self.o10_rec3.update(bit);
-        self.sp13.update(bit);
-        self.sp24.update(bit);
-        self.sp124.update(bit);
-        self.sp14.update(bit);
-        self.word1.update(bit);
-        self.word2.update(bit);
-        self.word3.update(bit);
-        self.wskip_rec2d.update(bit);
-        self.ci_recnw.update(bit);
-        self.xml_phase.update(bit);
-        self.col_tag.update(bit);
+        self.o2.update_fast(nibble_idx, bit);
+        self.o3.update_fast(nibble_idx, bit);
+        self.o4.update_fast(nibble_idx, bit);
+        self.o5.update_fast(nibble_idx, bit);
+        self.o6.update_fast(nibble_idx, bit);
+        self.o8_rec_d.update_fast(nibble_idx, bit);
+        self.o10_rec3.update_fast(nibble_idx, bit);
+        self.sp13.update_fast(nibble_idx, bit);
+        self.sp24.update_fast(nibble_idx, bit);
+        self.sp124.update_fast(nibble_idx, bit);
+        self.sp14.update_fast(nibble_idx, bit);
+        self.word1.update_fast(nibble_idx, bit);
+        self.word2.update_fast(nibble_idx, bit);
+        self.word3.update_fast(nibble_idx, bit);
+        self.wskip_rec2d.update_fast(nibble_idx, bit);
+        self.ci_recnw.update_fast(nibble_idx, bit);
+        self.xml_phase.update_fast(nibble_idx, bit);
+        self.col_tag.update_fast(nibble_idx, bit);
         self.icm2.update(bit);
         self.icm3.update(bit);
         self.matcher.update(bpos, bit);
         self.match_ctx.update(bit);
 
-        self.mix_a.get_unchecked_mut(st.ma_ctx).update_avx2(bit, st.pa, &st.xs);
-        self.mix_b.get_unchecked_mut(st.mb_ctx).update_avx2(bit, st.pb, &st.xs);
-        self.mix_c.get_unchecked_mut(st.mc_ctx).update_avx2(bit, st.pc, &st.xs);
-        self.mix_d.get_unchecked_mut(st.md_ctx).update_avx2(bit, st.pd, &st.xs);
+        LogMix24::update4_avx2(
+            self.mix_a.get_unchecked_mut(st.ma_ctx),
+            self.mix_b.get_unchecked_mut(st.mb_ctx),
+            self.mix_c.get_unchecked_mut(st.mc_ctx),
+            self.mix_d.get_unchecked_mut(st.md_ctx),
+            bit,
+            st.pa,
+            st.pb,
+            st.pc,
+            st.pd,
+            &st.xs,
+        );
         self.mix_meta.get_unchecked_mut(st.meta_ctx).update(bit, st.p_meta, st.mxs);
 
         self.sse1.get_unchecked_mut(st.s1_ctx).update(bit, st.i1, st.f1);
@@ -2712,23 +2767,28 @@ unsafe fn encode_cm_v2_avx2(
         }
         eng.on_byte_start(data, pos);
         let b = *data.get_unchecked(pos);
+        let hi_nib = b >> 4;
         let mut c0 = 1usize;
         let mut nib = 1usize;
         for bpos in 0..4usize {
             let bit = ((b >> (7 - bpos)) & 1) != 0;
             let st = eng.predict_bit_avx2(lut, bpos, c0, nib);
             rc.encode_bit(bit, st.p_final);
-            eng.update_bit_avx2(bpos, bit, &st);
+            // На bpos == 2 (за 2 бита до 2-го полубайта) заранее подгружаем все 18 бакетов L3/RAM!
+            if bpos == 2 {
+                eng.prefetch_nibble_mid(hi_nib);
+            }
+            eng.update_bit_avx2(bpos, nib, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }
-        eng.on_nibble_mid((c0 & 15) as u8);
+        eng.select_nibble_mid(hi_nib);
         nib = 1;
         for bpos in 4..8usize {
             let bit = ((b >> (7 - bpos)) & 1) != 0;
             let st = eng.predict_bit_avx2(lut, bpos, c0, nib);
             rc.encode_bit(bit, st.p_final);
-            eng.update_bit_avx2(bpos, bit, &st);
+            eng.update_bit_avx2(bpos, nib, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }
@@ -2750,23 +2810,27 @@ fn encode_cm_v2_scalar(
         }
         eng.on_byte_start(data, pos);
         let b = data[pos];
+        let hi_nib = b >> 4;
         let mut c0 = 1usize;
         let mut nib = 1usize;
         for bpos in 0..4usize {
             let bit = ((b >> (7 - bpos)) & 1) != 0;
             let st = eng.predict_bit_scalar(lut, bpos, c0, nib);
             rc.encode_bit(bit, st.p_final);
-            eng.update_bit_scalar(bpos, bit, &st);
+            if bpos == 2 {
+                eng.prefetch_nibble_mid(hi_nib);
+            }
+            eng.update_bit_scalar(bpos, nib, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }
-        eng.on_nibble_mid((c0 & 15) as u8);
+        eng.select_nibble_mid(hi_nib);
         nib = 1;
         for bpos in 4..8usize {
             let bit = ((b >> (7 - bpos)) & 1) != 0;
             let st = eng.predict_bit_scalar(lut, bpos, c0, nib);
             rc.encode_bit(bit, st.p_final);
-            eng.update_bit_scalar(bpos, bit, &st);
+            eng.update_bit_scalar(bpos, nib, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }
@@ -2800,16 +2864,20 @@ unsafe fn decode_cm_v2_avx2(
         for bpos in 0..4usize {
             let st = eng.predict_bit_avx2(lut, bpos, c0, nib);
             let bit = rc.decode_bit(st.p_final);
-            eng.update_bit_avx2(bpos, bit, &st);
+            // Сразу после декодирования 3-го бита знаем hi_nibble: запускаем 18 prefetch ДО update_bit(3)!
+            if bpos == 3 {
+                eng.prefetch_nibble_mid((((c0 << 1) | (bit as usize)) & 15) as u8);
+            }
+            eng.update_bit_avx2(bpos, nib, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }
-        eng.on_nibble_mid((c0 & 15) as u8);
+        eng.select_nibble_mid((c0 & 15) as u8);
         nib = 1;
         for bpos in 4..8usize {
             let st = eng.predict_bit_avx2(lut, bpos, c0, nib);
             let bit = rc.decode_bit(st.p_final);
-            eng.update_bit_avx2(bpos, bit, &st);
+            eng.update_bit_avx2(bpos, nib, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }
@@ -2843,16 +2911,19 @@ fn decode_cm_v2_scalar(
         for bpos in 0..4usize {
             let st = eng.predict_bit_scalar(lut, bpos, c0, nib);
             let bit = rc.decode_bit(st.p_final);
-            eng.update_bit_scalar(bpos, bit, &st);
+            if bpos == 3 {
+                eng.prefetch_nibble_mid((((c0 << 1) | (bit as usize)) & 15) as u8);
+            }
+            eng.update_bit_scalar(bpos, nib, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }
-        eng.on_nibble_mid((c0 & 15) as u8);
+        eng.select_nibble_mid((c0 & 15) as u8);
         nib = 1;
         for bpos in 4..8usize {
             let st = eng.predict_bit_scalar(lut, bpos, c0, nib);
             let bit = rc.decode_bit(st.p_final);
-            eng.update_bit_scalar(bpos, bit, &st);
+            eng.update_bit_scalar(bpos, nib, bit, &st);
             c0 = (c0 << 1) | (bit as usize);
             nib = (nib << 1) | (bit as usize);
         }

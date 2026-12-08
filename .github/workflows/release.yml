@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI (Linux x86_64)
+        run: cargo build --release --bin nscomp
+      - name: Package Linux artifact
+        run: |
+          mkdir -p release-artifacts
+          cp target/release/nscomp release-artifacts/nscomp
+          tar -czf release-artifacts/nscomp-linux-x86_64.tar.gz -C release-artifacts nscomp
+          rm -f release-artifacts/nscomp
+          (cd release-artifacts && sha256sum nscomp-linux-x86_64.tar.gz > SHA256SUMS-linux.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: release-artifacts/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI, Shell Ext and Desktop GUI (Windows x64)
+        shell: pwsh
+        run: |
+          cargo build --release --bin nscomp
+          Push-Location shell-ext
+          cargo build --release
+          Pop-Location
+          Push-Location gui/src-tauri
+          cargo build --release
+          Pop-Location
+      - name: Package Windows ZIP and Inno Setup installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item target/release/nscomp.exe release-artifacts/nscomp-windows-x86_64.exe
+          Compress-Archive -Path target/release/nscomp.exe, gui/src-tauri/target/release/nscomp-gui.exe -DestinationPath release-artifacts/nscomp-windows-x86_64.zip -Force
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (Test-Path $iscc) {
+            try {
+              powershell -NoProfile -ExecutionPolicy Bypass -File installer\build_msix.ps1
+              & $iscc installer\nscomp.iss
+              Get-ChildItem dist\NSComp-Setup-*.exe | Copy-Item -Destination release-artifacts\
+            } catch {
+              Write-Warning "Inno Setup / MSIX build skipped: $_"
+            }
+          }
+
+          $lines = Get-ChildItem release-artifacts\* -File | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content -Encoding ascii release-artifacts\SHA256SUMS-windows.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-artifacts/*
+
+  publish-release:
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+      - name: Combine SHA256SUMS and create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd all-artifacts
+          cat SHA256SUMS-linux.txt SHA256SUMS-windows.txt > SHA256SUMS.txt
+          rm -f SHA256SUMS-linux.txt SHA256SUMS-windows.txt
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber
+          else
+            gh release create "$TAG" * \
+              --draft \
+              --title "NSComp $TAG" \
+              --generate-notes
+          fi

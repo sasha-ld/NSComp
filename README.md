@@ -112,9 +112,11 @@ Building the CLI and desktop GUI requires Rust 1.93 or later.
 ```bash
 cargo test --release
 cargo build --release
-./target/release/nscomp a archive.nsc ./folder file.json -b 32 -p secret
+./target/release/nscomp a archive.nsc ./folder file.json -b 32 -rr 3 -p secret
 ./target/release/nscomp a split.nsc ./big_folder -v 100
 ./target/release/nscomp u archive.nsc ./extra_file.txt -p secret
+./target/release/nscomp u archive.nsc ./extra_file.txt --safe
+./target/release/nscomp r archive.nsc
 ./target/release/nscomp l archive.nsc -p secret
 ./target/release/nscomp x archive.nsc ./out_dir -p secret
 ./target/release/nscomp c input.json output.nsc -b 32

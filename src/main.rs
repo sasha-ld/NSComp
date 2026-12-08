@@ -27,10 +27,11 @@ fn print_usage() {
     ));
     println!();
     println!("Многофайловые архивы (папки, CRC32, пароль на просмотр и распаковку):");
-    println!("  nscomp a  <out.nsc> <file_or_dir...> [-m fast|normal|ultra] [-b MB] [-v MB] [-p PASS]  Создать solid-архив (или тома .001)");
-    println!("  nscomp u  <archive.nsc> <file_or_dir...> [-m fast|normal|ultra] [-b MB] [-p PASS]      Дописать файлы без пересжатия");
-    println!("  nscomp l  <archive> [-p PASS]                                                          Показать содержимое (.nsc/.001/.zip/.7z/.tar.gz)");
-    println!("  nscomp x  <archive> <dest_dir> [file_or_dir...] [-p PASS]                              Извлечь архив (или выбранные пути через seek)");
+    println!("  nscomp a  <out.nsc> <file_or_dir...> [-m MODE] [-b MB] [-v MB] [-rr [1..10]] [-p PASS]  Создать solid-архив (или тома .001)");
+    println!("  nscomp u  <archive.nsc> <file_or_dir...> [-m MODE] [-b MB] [--safe] [-p PASS]           Дописать файлы без пересжатия (с WAL-журналом)");
+    println!("  nscomp r  <archive.nsc>                                                                 Восстановить архив (журнал 'u' + Reed-Solomon ECC)");
+    println!("  nscomp l  <archive> [-p PASS]                                                           Показать содержимое (.nsc/.001/.zip/.7z/.tar.gz)");
+    println!("  nscomp x  <archive> <dest_dir> [file_or_dir...] [-p PASS]                               Извлечь архив (или выбранные пути через seek)");
     println!();
     println!("Одиночный файл (NS12 / потоковый NS1F для >256 МБ и stdin/stdout '-'):");
     println!("  nscomp c  <in|-> <out.nsc|-> [-m fast|normal|ultra] [-b MB]   Сжать (пресет: fast / normal / ultra)");
@@ -41,6 +42,8 @@ fn print_usage() {
     println!("  -m MODE                                                   Пресет скорости: fast | normal (по умолч.) | ultra");
     println!("  -b MB                                                     Размер блока 1..64 МБ (по умолч.: fast=4, normal=32, ultra=64)");
     println!("  -v MB                                                     Разбить архив на тома по MB МиБ (.001, .002, ...), только для 'a'");
+    println!("  -rr [PCT]                                                 Запись восстановления Reed-Solomon ECC 1..10% (по умолч. 3%), для 'a'");
+    println!("  --safe                                                    Атомарная дозапись через временный файл (копирует старые чанки), для 'u'");
     println!("  -p PASS                                                   Пароль (шифрует имена файлов и данные)");
     println!("  -p=PASS                                                   Пароль, совпадающий с именем флага (например, -p=-m)");
 }
@@ -69,6 +72,8 @@ fn main() {
 
     let mut block_mb_opt: Option<usize> = None;
     let mut volume_mb_opt: Option<u64> = None;
+    let mut recovery_pct_opt: Option<u8> = None;
+    let mut safe_atomic = false;
     let mut password: Option<String> = None;
     let mut preset_mode = CompressMode::Auto;
     let mut positional: Vec<&str> = Vec::new();
@@ -77,10 +82,36 @@ fn main() {
         if let Some(value) = args[i].strip_prefix("-p=") {
             password = Some(value.to_owned());
             i += 1;
+        } else if let Some(value) = args[i].strip_prefix("-rr=") {
+            let Ok(pct @ 1..=10) = value.trim_end_matches('%').parse::<u8>() else {
+                eprintln!("Ошибка: процент Recovery Record -rr должен быть целым числом от 1 до 10");
+                std::process::exit(1);
+            };
+            recovery_pct_opt = Some(pct);
+            i += 1;
+        } else if args[i] == "-rr" {
+            if let Some(next) = args.get(i + 1) {
+                let trimmed = next.trim_end_matches('%');
+                if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    let Ok(pct @ 1..=10) = trimmed.parse::<u8>() else {
+                        eprintln!("Ошибка: процент Recovery Record -rr должен быть целым числом от 1 до 10");
+                        std::process::exit(1);
+                    };
+                    recovery_pct_opt = Some(pct);
+                    i += 2;
+                    continue;
+                }
+            }
+            recovery_pct_opt = Some(3);
+            i += 1;
+        } else if args[i] == "--safe" {
+            safe_atomic = true;
+            i += 1;
         } else if matches!(args[i].as_str(), "-b" | "-p" | "-m" | "-v") {
             let value = args.get(i + 1).filter(|value| {
-                !matches!(value.as_str(), "-b" | "-p" | "-m" | "-v" | "-h" | "--help")
+                !matches!(value.as_str(), "-b" | "-p" | "-m" | "-v" | "-rr" | "--safe" | "-h" | "--help")
                     && !value.starts_with("-p=")
+                    && !value.starts_with("-rr=")
             });
             let Some(value) = value else {
                 eprintln!("Ошибка: флаг {} требует значение", args[i]);
@@ -141,6 +172,14 @@ fn main() {
         eprintln!("Ошибка: флаг -v (разбиение на тома) поддерживается только для команды 'a'");
         std::process::exit(1);
     }
+    if recovery_pct_opt.is_some() && cmd != "a" {
+        eprintln!("Ошибка: флаг -rr (Recovery Record ECC) поддерживается только для команды 'a'");
+        std::process::exit(1);
+    }
+    if safe_atomic && cmd != "u" {
+        eprintln!("Ошибка: флаг --safe поддерживается только для команды 'u'");
+        std::process::exit(1);
+    }
     let block_mb = block_mb_opt.unwrap_or(match preset_mode {
         CompressMode::Fast | CompressMode::Lzp => 4,
         CompressMode::Ultra => 64,
@@ -159,13 +198,14 @@ fn main() {
             let t0 = Instant::now();
             if let Some(vol_mb) = volume_mb_opt {
                 let vol_bytes = vol_mb * 1_048_576;
-                match archive::create_nsc_archive_volumes(
+                match archive::create_nsc_archive_volumes_with_recovery(
                     &inputs,
                     out_path,
                     preset_mode,
                     block_size,
                     password.as_deref(),
                     vol_bytes,
+                    recovery_pct_opt,
                     |_, _, _, _| {},
                 ) {
                     Ok((s, vols)) => {
@@ -179,8 +219,12 @@ fn main() {
                             .first()
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|| out_path.display().to_string());
+                        let rr_tag = match recovery_pct_opt {
+                            Some(p) => format!(" | RR {}%", p),
+                            None => String::new(),
+                        };
                         println!(
-                            "Многотомный архив создан: {} ({} томов по {} МиБ) | файлов: {}, папок: {} | {} -> {} байт ({:.2}%) | {:.1} мс | блоки: [{}]{}",
+                            "Многотомный архив создан: {} ({} томов по {} МиБ) | файлов: {}, папок: {} | {} -> {} байт ({:.2}%) | {:.1} мс | блоки: [{}]{}{}",
                             first_vol,
                             vols.len(),
                             vol_mb,
@@ -191,6 +235,7 @@ fn main() {
                             ratio,
                             dt * 1000.0,
                             format_blocks(s.stats),
+                            rr_tag,
                             if s.encrypted { " | ЗАШИФРОВАН" } else { "" }
                         );
                     }
@@ -200,12 +245,13 @@ fn main() {
                     }
                 }
             } else {
-                match archive::create_nsc_archive(
+                match archive::create_nsc_archive_with_recovery(
                     &inputs,
                     out_path,
                     preset_mode,
                     block_size,
                     password.as_deref(),
+                    recovery_pct_opt,
                     |_, _, _, _| {},
                 ) {
                     Ok(s) => {
@@ -215,8 +261,12 @@ fn main() {
                         } else {
                             s.archive_bytes as f64 / s.total_input_bytes as f64 * 100.0
                         };
+                        let rr_tag = match recovery_pct_opt {
+                            Some(p) => format!(" | RR {}%", p),
+                            None => String::new(),
+                        };
                         println!(
-                            "Архив создан: {} | файлов: {}, папок: {} | {} -> {} байт ({:.2}%) | {:.1} мс | блоки: [{}]{}",
+                            "Архив создан: {} | файлов: {}, папок: {} | {} -> {} байт ({:.2}%) | {:.1} мс | блоки: [{}]{}{}",
                             out_path.display(),
                             s.files_count,
                             s.dirs_count,
@@ -225,6 +275,7 @@ fn main() {
                             ratio,
                             dt * 1000.0,
                             format_blocks(s.stats),
+                            rr_tag,
                             if s.encrypted { " | ЗАШИФРОВАН" } else { "" }
                         );
                     }
@@ -243,18 +294,19 @@ fn main() {
             let arc_path = Path::new(positional[1]);
             let inputs: Vec<PathBuf> = positional[2..].iter().map(PathBuf::from).collect();
             let t0 = Instant::now();
-            match archive::append_to_nsc_archive(
+            match archive::append_to_nsc_archive_with_options(
                 arc_path,
                 &inputs,
                 preset_mode,
                 block_size,
                 password.as_deref(),
+                safe_atomic,
                 |_, _, _, _| {},
             ) {
                 Ok(s) => {
                     let dt = t0.elapsed().as_secs_f64();
                     println!(
-                        "Архив обновлён: {} | добавлено файлов: {}, папок: {} ({} байт) -> итоговый архив {} байт | {:.1} мс | блоки: [{}]{}",
+                        "Архив обновлён: {} | добавлено файлов: {}, папок: {} ({} байт) -> итоговый архив {} байт | {:.1} мс | блоки: [{}]{}{}",
                         arc_path.display(),
                         s.files_count,
                         s.dirs_count,
@@ -262,11 +314,51 @@ fn main() {
                         s.archive_bytes,
                         dt * 1000.0,
                         format_blocks(s.stats),
+                        if safe_atomic { " | SAFE" } else { "" },
                         if s.encrypted { " | ЗАШИФРОВАН" } else { "" }
                     );
                 }
                 Err(e) => {
                     eprintln!("Ошибка: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "r" => {
+            let arc = Path::new(positional[1]);
+            let t0 = Instant::now();
+            match archive::repair_nsc_archive(arc) {
+                Ok(rep) => {
+                    let dt = t0.elapsed().as_secs_f64();
+                    if rep.had_journal_recovery && !rep.had_recovery_record {
+                        println!(
+                            "Архив восстановлен из журнала прерванной дозаписи: {} | {:.1} мс | OK",
+                            arc.display(),
+                            dt * 1000.0
+                        );
+                    } else if rep.repaired_data_sectors == 0 && rep.repaired_parity_sectors == 0 && !rep.had_journal_recovery {
+                        println!(
+                            "Архив цел: {} | RR {}% ({} секторов данных проверено, CRC32 OK) | {:.1} мс",
+                            arc.display(),
+                            rep.rr_pct,
+                            rep.total_data_sectors,
+                            dt * 1000.0
+                        );
+                    } else {
+                        println!(
+                            "Архив восстановлен: {} |{} RR {}% | исправлено секторов данных: {}/{}, чётности: {} | CRC32 OK | {:.1} мс",
+                            arc.display(),
+                            if rep.had_journal_recovery { " откат WAL-журнала |" } else { "" },
+                            rep.rr_pct,
+                            rep.repaired_data_sectors,
+                            rep.total_data_sectors,
+                            rep.repaired_parity_sectors,
+                            dt * 1000.0
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Ошибка восстановления: {}", e);
                     std::process::exit(1);
                 }
             }

@@ -3,6 +3,7 @@ pub(crate) mod bwt;
 pub(crate) mod bwt_ns;
 pub(crate) mod cm;
 pub mod codec;
+pub mod ecc;
 pub(crate) mod entropy;
 pub(crate) mod lrm;
 pub(crate) mod lz_dp;

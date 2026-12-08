@@ -113,12 +113,16 @@
 cargo test --release
 cargo build --release
 
-# Создать solid-архив из файлов и папок (опционально с паролем -p или томами -v MB)
-./target/release/nscomp a archive.nsc ./folder file.json -b 32 -p secret
+# Создать solid-архив из файлов и папок (опционально с паролем -p, томами -v MB или Recovery Record -rr)
+./target/release/nscomp a archive.nsc ./folder file.json -b 32 -rr 3 -p secret
 ./target/release/nscomp a split.nsc ./big_folder -v 100
 
-# Дописать новые файлы в существующий архив без пересжатия старых чанков
+# Дописать новые файлы без пересжатия старых чанков (WAL-журнал .nscomp-journal или --safe)
 ./target/release/nscomp u archive.nsc ./extra_file.txt -p secret
+./target/release/nscomp u archive.nsc ./extra_file.txt --safe
+
+# Восстановить повреждённый архив (откат прерванного `u` по WAL-журналу + Reed-Solomon ECC `-rr`)
+./target/release/nscomp r archive.nsc
 
 # Посмотреть содержимое (.nsc, .nsc.001, .zip, .7z, .tar.gz)
 ./target/release/nscomp l archive.nsc -p secret

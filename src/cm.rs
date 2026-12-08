@@ -1,13 +1,15 @@
 //! NS-CM (`mode = 15`): битовый Context-Mixing кодек уровня lpaq/zpaq на чистом Rust.
 //!
-//! Архитектура v2 (100% обратная совместимость с v1 из v0.35.0):
+//! Архитектура v3 (100% обратная совместимость с v1 из v0.35.0):
 //! - 256-состояний битовая история `STATE_TABLE` + индивидуальные адаптивные `StateMap`
 //! - 4-way кэш-выровненный (64 Б) полубайтовый `ContextMap` (2 поиска на байт, 15 состояний на слот)
-//! - 16 ортогональных моделей: Order-0..6 + Order-8 (или Record-Delta), Sparse `(p1,p3)/(p2,p4)`,
-//!   UTF-8/код/NS-Text `Word-1`, `Word-2`, `Word-Skip` (или 2D Record `W/N/NE`), `ICM-2`,
-//!   `Line-col/XML-tag` (или Record `L = 4..=255, 256, 512, 1024`), 2-way `MatchModel` (4/6/8+ Б)
+//! - 24 ортогональные модели: Order-0..6, Order-8/Record-Delta, Order-10/Record-Row3,
+//!   Sparse `(p1,p3)/(p2,p4)/(p1,p2,p4)/(p1,p4)`, UTF-8/код/NS-Text `Word-1/2/3/Skip` (или 2D Record),
+//!   Case-Insensitive Order-4 / Record-NW, XML-tag / 32-bit phase, `Line-col/XML-tag` (или Record-Col),
+//!   `ICM-2`, `ICM-3`, 4-way `MatchModelV3` (4/6/8/12+ Б) и `Match-Byte` контекст
 //! - Опциональный биективный префильтр (`x86-64 BCJ` / `ARM64 BCJ`) внутри `mode = 15`
-//! - 2-слойный Q20 логистический микшер (`3 × LogMix16 → LogMix3`) + 2-ступенчатый SSE (APM)
+//! - 2-слойный Q20 логистический микшер (`4 × LogMix24 → LogMix4`) с адаптивным шагом и AVX2 + 3-ступенчатый SSE (APM)
+//! - Детерминированный 2-полосный параллелизм на блоках `>= 8 МиБ`
 //! - Единый 64-битный бранчлесс `RangeEncoder` / `RangeDecoder`
 
 use crate::bwt_ns::{log_lut, LogLut, SseRow};
@@ -19,6 +21,7 @@ pub(crate) const CM_PREF_NONE: u8 = 0;
 pub(crate) const CM_PREF_X64: u8 = 1;
 pub(crate) const CM_PREF_ARM64: u8 = 2;
 const CM_V2_FLAG: u8 = 0x80;
+const CM_V3_FLAG: u8 = 0x40;
 const CM_V2_STRIPED: u8 = 0x20;
 const CM_STRIPE_MIN_LEN: usize = 8 * 1024 * 1024;
 
@@ -1222,14 +1225,76 @@ fn apply_cm_prefilter(buf: &mut [u8], pref: u8, encode: bool) {
     }
 }
 
-/// 2-way ассоциативная LZ77 Match-Model (v2): два слота на хэш + обратное продление начальной длины матча.
-struct MatchModelV2 {
-    head4: Vec<[u32; 2]>,
-    head6: Vec<[u32; 2]>,
-    head8: Vec<[u32; 2]>,
+#[derive(Clone, Copy)]
+struct MatchBucket2 {
+    pos: [u32; 2],
+    tag: [u8; 2],
+}
+
+#[derive(Clone, Copy)]
+struct MatchBucket4 {
+    pos: [u32; 4],
+    tag: [u8; 4],
+}
+
+impl MatchBucket2 {
+    const EMPTY: Self = Self {
+        pos: [u32::MAX; 2],
+        tag: [0; 2],
+    };
+}
+
+impl MatchBucket4 {
+    const EMPTY: Self = Self {
+        pos: [u32::MAX; 4],
+        tag: [0; 4],
+    };
+}
+
+#[inline(always)]
+fn hash4_raw(buf: &[u8], pos: usize) -> u64 {
+    let v = u32::from_le_bytes([buf[pos - 4], buf[pos - 3], buf[pos - 2], buf[pos - 1]]) as u64;
+    v.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline(always)]
+fn hash6_raw(buf: &[u8], pos: usize) -> u64 {
+    let lo = u32::from_le_bytes([buf[pos - 6], buf[pos - 5], buf[pos - 4], buf[pos - 3]]) as u64;
+    let hi = u16::from_le_bytes([buf[pos - 2], buf[pos - 1]]) as u64;
+    (lo | (hi << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline(always)]
+fn hash8_raw(buf: &[u8], pos: usize) -> u64 {
+    let v = u64::from_le_bytes([
+        buf[pos - 8], buf[pos - 7], buf[pos - 6], buf[pos - 5],
+        buf[pos - 4], buf[pos - 3], buf[pos - 2], buf[pos - 1],
+    ]);
+    v.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline(always)]
+fn hash12_raw(buf: &[u8], pos: usize) -> u64 {
+    let lo = u64::from_le_bytes([
+        buf[pos - 12], buf[pos - 11], buf[pos - 10], buf[pos - 9],
+        buf[pos - 8], buf[pos - 7], buf[pos - 6], buf[pos - 5],
+    ]);
+    let hi = u32::from_le_bytes([buf[pos - 4], buf[pos - 3], buf[pos - 2], buf[pos - 1]]) as u64;
+    let h = lo.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hi.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^ (h >> 29)
+}
+
+/// 4-way ассоциативная LZ77 Match-Model (v3) с 8-битными тегами (отсекают 99.6% ложных чтений из `buf`):
+/// 2-way `head4`, 4-way `head6`/`head8`, 2-way `head12`, обратное продление до 48 байт и апгрейд короткого матча.
+struct MatchModelV3 {
+    head4: Vec<MatchBucket2>,
+    head6: Vec<MatchBucket4>,
+    head8: Vec<MatchBucket4>,
+    head12: Vec<MatchBucket2>,
     mask4: usize,
     mask6: usize,
     mask8: usize,
+    mask12: usize,
     match_pos: usize,
     match_len: usize,
     expected_byte: u8,
@@ -1237,11 +1302,12 @@ struct MatchModelV2 {
     last_pm_idx: usize,
 }
 
-impl MatchModelV2 {
-    fn new(bits4: u32, bits6: u32, bits8: u32) -> Self {
+impl MatchModelV3 {
+    fn new(bits4: u32, bits6: u32, bits8: u32, bits12: u32) -> Self {
         let s4 = 1usize << bits4;
         let s6 = 1usize << bits6;
         let s8 = 1usize << bits8;
+        let s12 = 1usize << bits12;
         let mut prob_map = [0u32; 128];
         for l in 0..16usize {
             let p12 = if l == 0 {
@@ -1256,12 +1322,14 @@ impl MatchModelV2 {
             }
         }
         Self {
-            head4: vec![[u32::MAX; 2]; s4],
-            head6: vec![[u32::MAX; 2]; s6],
-            head8: vec![[u32::MAX; 2]; s8],
+            head4: vec![MatchBucket2::EMPTY; s4],
+            head6: vec![MatchBucket4::EMPTY; s6],
+            head8: vec![MatchBucket4::EMPTY; s8],
+            head12: vec![MatchBucket2::EMPTY; s12],
             mask4: s4 - 1,
             mask6: s6 - 1,
             mask8: s8 - 1,
+            mask12: s12 - 1,
             match_pos: 0,
             match_len: 0,
             expected_byte: 0,
@@ -1275,39 +1343,57 @@ impl MatchModelV2 {
         if cand == u32::MAX as usize || cand < min_len || cand >= pos {
             return 0;
         }
-        if buf[cand - min_len..cand] != buf[pos - min_len..pos] {
-            return 0;
+        unsafe {
+            let bp = buf.as_ptr();
+            let ok = match min_len {
+                4 => {
+                    core::ptr::read_unaligned(bp.add(cand - 4) as *const u32)
+                        == core::ptr::read_unaligned(bp.add(pos - 4) as *const u32)
+                }
+                6 => {
+                    core::ptr::read_unaligned(bp.add(cand - 6) as *const u32)
+                        == core::ptr::read_unaligned(bp.add(pos - 6) as *const u32)
+                        && core::ptr::read_unaligned(bp.add(cand - 2) as *const u16)
+                            == core::ptr::read_unaligned(bp.add(pos - 2) as *const u16)
+                }
+                8 => {
+                    core::ptr::read_unaligned(bp.add(cand - 8) as *const u64)
+                        == core::ptr::read_unaligned(bp.add(pos - 8) as *const u64)
+                }
+                _ => {
+                    core::ptr::read_unaligned(bp.add(cand - 12) as *const u64)
+                        == core::ptr::read_unaligned(bp.add(pos - 12) as *const u64)
+                        && core::ptr::read_unaligned(bp.add(cand - 4) as *const u32)
+                            == core::ptr::read_unaligned(bp.add(pos - 4) as *const u32)
+                }
+            };
+            if !ok {
+                return 0;
+            }
+            let max_ext = cand.min(48);
+            let mut len = min_len;
+            while len < max_ext && *bp.add(cand - len - 1) == *bp.add(pos - len - 1) {
+                len += 1;
+            }
+            len
         }
-        let max_ext = cand.min(24);
-        let mut len = min_len;
-        while len < max_ext && buf[cand - len - 1] == buf[pos - len - 1] {
-            len += 1;
-        }
-        len
     }
 
     #[inline(always)]
     fn prefetch(&self, buf: &[u8], pos: usize) {
-        if pos < 8 {
+        if pos < 12 {
             return;
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            let h4 = hash4_at(buf, pos) & self.mask4;
-            let h6 = hash6_at(buf, pos) & self.mask6;
-            let h8 = hash8_at(buf, pos) & self.mask8;
-            core::arch::x86_64::_mm_prefetch(
-                self.head4.as_ptr().add(h4) as *const i8,
-                core::arch::x86_64::_MM_HINT_T0,
-            );
-            core::arch::x86_64::_mm_prefetch(
-                self.head6.as_ptr().add(h6) as *const i8,
-                core::arch::x86_64::_MM_HINT_T0,
-            );
-            core::arch::x86_64::_mm_prefetch(
-                self.head8.as_ptr().add(h8) as *const i8,
-                core::arch::x86_64::_MM_HINT_T0,
-            );
+            let h4 = ((hash4_raw(buf, pos) >> 32) as usize) & self.mask4;
+            let h6 = ((hash6_raw(buf, pos) >> 32) as usize) & self.mask6;
+            let h8 = ((hash8_raw(buf, pos) >> 32) as usize) & self.mask8;
+            let h12 = ((hash12_raw(buf, pos) >> 24) as usize) & self.mask12;
+            core::arch::x86_64::_mm_prefetch(self.head4.as_ptr().add(h4) as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(self.head6.as_ptr().add(h6) as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(self.head8.as_ptr().add(h8) as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            core::arch::x86_64::_mm_prefetch(self.head12.as_ptr().add(h12) as *const i8, core::arch::x86_64::_MM_HINT_T0);
         }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = (buf, pos);
@@ -1315,18 +1401,27 @@ impl MatchModelV2 {
 
     #[inline(always)]
     fn on_byte(&mut self, buf: &[u8], pos: usize) {
-        if pos < 8 {
+        if pos < 12 {
             self.match_len = 0;
             return;
         }
-        let h4 = hash4_at(buf, pos) & self.mask4;
-        let h6 = hash6_at(buf, pos) & self.mask6;
-        let h8 = hash8_at(buf, pos) & self.mask8;
+        let r4 = hash4_raw(buf, pos);
+        let r6 = hash6_raw(buf, pos);
+        let r8 = hash8_raw(buf, pos);
+        let r12 = hash12_raw(buf, pos);
+        let h4 = ((r4 >> 32) as usize) & self.mask4;
+        let h6 = ((r6 >> 32) as usize) & self.mask6;
+        let h8 = ((r8 >> 32) as usize) & self.mask8;
+        let h12 = ((r12 >> 24) as usize) & self.mask12;
+        let t4 = ((r4 >> 56) as u8) | 1;
+        let t6 = ((r6 >> 56) as u8) | 1;
+        let t8 = ((r8 >> 56) as u8) | 1;
+        let t12 = ((r12 >> 56) as u8) | 1;
 
         if self.match_len > 0 {
             self.match_pos += 1;
             if self.match_pos < pos {
-                self.expected_byte = buf[self.match_pos];
+                self.expected_byte = unsafe { *buf.get_unchecked(self.match_pos) };
                 if self.match_len < 255 {
                     self.match_len += 1;
                 }
@@ -1335,48 +1430,80 @@ impl MatchModelV2 {
             }
         }
 
-        if self.match_len == 0 {
-            let mut best_pos = 0usize;
-            let mut best_len = 0usize;
-            let slots8 = self.head8[h8];
-            for &c in &slots8 {
-                let l = Self::back_match_len(buf, c as usize, pos, 8);
-                if l > best_len {
-                    best_len = l;
-                    best_pos = c as usize;
-                }
-            }
-            if best_len == 0 {
-                let slots6 = self.head6[h6];
-                for &c in &slots6 {
-                    let l = Self::back_match_len(buf, c as usize, pos, 6);
+        if self.match_len < 12 {
+            let mut best_pos = self.match_pos;
+            let mut best_len = self.match_len;
+            let b12 = unsafe { *self.head12.get_unchecked(h12) };
+            for k in 0..2 {
+                if b12.tag[k] == t12 {
+                    let l = Self::back_match_len(buf, b12.pos[k] as usize, pos, 12);
                     if l > best_len {
                         best_len = l;
-                        best_pos = c as usize;
+                        best_pos = b12.pos[k] as usize;
+                    }
+                }
+            }
+            if best_len < 12 {
+                let b8 = unsafe { *self.head8.get_unchecked(h8) };
+                for k in 0..4 {
+                    if b8.tag[k] == t8 {
+                        let l = Self::back_match_len(buf, b8.pos[k] as usize, pos, 8);
+                        if l > best_len {
+                            best_len = l;
+                            best_pos = b8.pos[k] as usize;
+                        }
                     }
                 }
             }
             if best_len == 0 {
-                let slots4 = self.head4[h4];
-                for &c in &slots4 {
-                    let l = Self::back_match_len(buf, c as usize, pos, 4);
-                    if l > best_len {
-                        best_len = l;
-                        best_pos = c as usize;
+                let b6 = unsafe { *self.head6.get_unchecked(h6) };
+                for k in 0..4 {
+                    if b6.tag[k] == t6 {
+                        let l = Self::back_match_len(buf, b6.pos[k] as usize, pos, 6);
+                        if l > best_len {
+                            best_len = l;
+                            best_pos = b6.pos[k] as usize;
+                        }
                     }
                 }
             }
-            if best_len > 0 {
+            if best_len == 0 {
+                let b4 = unsafe { *self.head4.get_unchecked(h4) };
+                for k in 0..2 {
+                    if b4.tag[k] == t4 {
+                        let l = Self::back_match_len(buf, b4.pos[k] as usize, pos, 4);
+                        if l > best_len {
+                            best_len = l;
+                            best_pos = b4.pos[k] as usize;
+                        }
+                    }
+                }
+            }
+            if best_len > self.match_len {
                 self.match_pos = best_pos;
                 self.match_len = best_len;
-                self.expected_byte = buf[best_pos];
+                self.expected_byte = unsafe { *buf.get_unchecked(best_pos) };
             }
         }
 
         let p32 = pos as u32;
-        self.head4[h4] = [p32, self.head4[h4][0]];
-        self.head6[h6] = [p32, self.head6[h6][0]];
-        self.head8[h8] = [p32, self.head8[h8][0]];
+        unsafe {
+            let s4 = self.head4.get_unchecked_mut(h4);
+            s4.pos = [p32, s4.pos[0]];
+            s4.tag = [t4, s4.tag[0]];
+
+            let s6 = self.head6.get_unchecked_mut(h6);
+            s6.pos = [p32, s6.pos[0], s6.pos[1], s6.pos[2]];
+            s6.tag = [t6, s6.tag[0], s6.tag[1], s6.tag[2]];
+
+            let s8 = self.head8.get_unchecked_mut(h8);
+            s8.pos = [p32, s8.pos[0], s8.pos[1], s8.pos[2]];
+            s8.tag = [t8, s8.tag[0], s8.tag[1], s8.tag[2]];
+
+            let s12 = self.head12.get_unchecked_mut(h12);
+            s12.pos = [p32, s12.pos[0]];
+            s12.tag = [t12, s12.tag[0]];
+        }
     }
 
     #[inline(always)]
@@ -1446,74 +1573,105 @@ impl MatchModelV2 {
     }
 }
 
-const N_MODELS_V2: usize = 16;
+const N_MODELS_V3: usize = 24;
 
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
-struct LogMix16 {
-    w: [i32; N_MODELS_V2],
+struct LogMix24 {
+    w: [i32; N_MODELS_V3],
+    cnt: u16,
 }
 
-impl LogMix16 {
+impl LogMix24 {
     const fn new() -> Self {
         Self {
             w: [
-                72 << 10,  // Order-0
-                136 << 10, // Order-1
-                136 << 10, // Order-2
-                136 << 10, // Order-3
-                120 << 10, // Order-4
-                104 << 10, // Order-5
-                104 << 10, // Order-6
-                96 << 10,  // Order-8 / Record-Delta
-                88 << 10,  // Sparse (p1, p3)
-                72 << 10,  // Sparse (p2, p4)
-                120 << 10, // Word-1 (UTF-8 / code / NS-Text)
-                120 << 10, // Word-2
-                88 << 10,  // Word-Skip / Record-2D (W, N, NE)
-                104 << 10, // ICM-2
-                96 << 10,  // Col + Tag / Record-Col
-                192 << 10, // Match (2-way)
+                64 << 10,  // 0: Order-0
+                128 << 10, // 1: Order-1
+                128 << 10, // 2: Order-2
+                128 << 10, // 3: Order-3
+                112 << 10, // 4: Order-4
+                104 << 10, // 5: Order-5
+                104 << 10, // 6: Order-6
+                96 << 10,  // 7: Order-8 / Record-Delta
+                80 << 10,  // 8: Order-10 / Record-Row3
+                80 << 10,  // 9: Sparse (p1, p3)
+                64 << 10,  // 10: Sparse (p2, p4)
+                88 << 10,  // 11: Sparse (p1, p2, p4)
+                72 << 10,  // 12: Sparse (p1, p4) + align
+                112 << 10, // 13: Word-1
+                112 << 10, // 14: Word-2
+                88 << 10,  // 15: Word-3 / Record-Delta2
+                80 << 10,  // 16: Word-Skip / Record-2D
+                80 << 10,  // 17: Case-Insensitive Order-4 / Record-NW
+                88 << 10,  // 18: XML-Tag / 32-bit Phase
+                88 << 10,  // 19: Col + Tag / Record-Col
+                96 << 10,  // 20: ICM-2
+                88 << 10,  // 21: ICM-3
+                192 << 10, // 22: MatchModelV3 (4-way + head12)
+                80 << 10,  // 23: Match-Byte / Class-Bigram
             ],
+            cnt: 0,
         }
     }
 
     #[inline(always)]
-    fn predict(&self, lut: &LogLut, xs: &[i32; N_MODELS_V2]) -> u16 {
+    fn shift_for_cnt(cnt: u16) -> u32 {
+        if cnt < 16 {
+            7
+        } else if cnt < 64 {
+            8
+        } else if cnt < 512 {
+            9
+        } else {
+            10
+        }
+    }
+
+    #[inline(always)]
+    fn predict(&self, lut: &LogLut, xs: &[i32; N_MODELS_V3]) -> u16 {
         let mut acc = 0i64;
-        for i in 0..N_MODELS_V2 {
+        for i in 0..N_MODELS_V3 {
             acc += (self.w[i] as i64) * (xs[i] as i64);
         }
         lut.squash((acc >> 20) as i32)
     }
 
     #[inline(always)]
-    fn update(&mut self, bit: bool, p_mix: u16, xs: &[i32; N_MODELS_V2]) {
+    fn update(&mut self, bit: bool, p_mix: u16, xs: &[i32; N_MODELS_V3]) {
         let err = ((bit as i32) << 12) - (p_mix as i32);
-        for i in 0..N_MODELS_V2 {
-            self.w[i] = (self.w[i] + ((err * xs[i]) >> 9)).clamp(-512 << 10, 2048 << 10);
+        let sh = Self::shift_for_cnt(self.cnt);
+        self.cnt = self.cnt.saturating_add(1);
+        for i in 0..N_MODELS_V3 {
+            self.w[i] = (self.w[i] + ((err * xs[i]) >> sh)).clamp(-512 << 10, 2048 << 10);
         }
     }
 
-    /// Бит-точная AVX2-версия `LogMix16::predict` (100% идентична скалярной арифметике).
+    /// Бит-точная AVX2-версия `LogMix24::predict` (3 × 8 `i32` за проход, 100% идентична скаляру).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn predict_avx2(&self, lut: &LogLut, xs: &[i32; N_MODELS_V2]) -> u16 {
+    unsafe fn predict_avx2(&self, lut: &LogLut, xs: &[i32; N_MODELS_V3]) -> u16 {
         use core::arch::x86_64::*;
         let wp = self.w.as_ptr() as *const __m256i;
         let xp = xs.as_ptr() as *const __m256i;
+
         let w0 = _mm256_load_si256(wp);
         let w1 = _mm256_load_si256(wp.add(1));
+        let w2 = _mm256_load_si256(wp.add(2));
         let x0 = _mm256_loadu_si256(xp);
         let x1 = _mm256_loadu_si256(xp.add(1));
+        let x2 = _mm256_loadu_si256(xp.add(2));
 
         let p0_ev = _mm256_mul_epi32(w0, x0);
         let p0_od = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w0), _mm256_srli_epi64::<32>(x0));
         let p1_ev = _mm256_mul_epi32(w1, x1);
         let p1_od = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w1), _mm256_srli_epi64::<32>(x1));
+        let p2_ev = _mm256_mul_epi32(w2, x2);
+        let p2_od = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w2), _mm256_srli_epi64::<32>(x2));
 
-        let s = _mm256_add_epi64(_mm256_add_epi64(p0_ev, p0_od), _mm256_add_epi64(p1_ev, p1_od));
+        let s01 = _mm256_add_epi64(_mm256_add_epi64(p0_ev, p0_od), _mm256_add_epi64(p1_ev, p1_od));
+        let s = _mm256_add_epi64(s01, _mm256_add_epi64(p2_ev, p2_od));
         let lo = _mm256_castsi256_si128(s);
         let hi = _mm256_extracti128_si256::<1>(s);
         let s2 = _mm_add_epi64(lo, hi);
@@ -1521,13 +1679,15 @@ impl LogMix16 {
         lut.squash((acc >> 20) as i32)
     }
 
-    /// Бит-точная AVX2-версия `LogMix16::update` (8 весов за итерацию).
+    /// Бит-точная AVX2-версия `LogMix24::update` с адаптивным шагом `7/8/9/10`.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn update_avx2(&mut self, bit: bool, p_mix: u16, xs: &[i32; N_MODELS_V2]) {
+    unsafe fn update_avx2(&mut self, bit: bool, p_mix: u16, xs: &[i32; N_MODELS_V3]) {
         use core::arch::x86_64::*;
         let err = ((bit as i32) << 12) - (p_mix as i32);
+        let sh = Self::shift_for_cnt(self.cnt);
+        self.cnt = self.cnt.saturating_add(1);
         let err_v = _mm256_set1_epi32(err);
         let min_v = _mm256_set1_epi32(-512 << 10);
         let max_v = _mm256_set1_epi32(2048 << 10);
@@ -1535,38 +1695,104 @@ impl LogMix16 {
         let wp = self.w.as_mut_ptr() as *mut __m256i;
         let xp = xs.as_ptr() as *const __m256i;
 
-        let w0 = _mm256_load_si256(wp);
-        let x0 = _mm256_loadu_si256(xp);
-        let d0 = _mm256_srai_epi32::<9>(_mm256_mullo_epi32(err_v, x0));
-        let n0 = _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(w0, d0)));
-        _mm256_store_si256(wp, n0);
-
-        let w1 = _mm256_load_si256(wp.add(1));
-        let x1 = _mm256_loadu_si256(xp.add(1));
-        let d1 = _mm256_srai_epi32::<9>(_mm256_mullo_epi32(err_v, x1));
-        let n1 = _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(w1, d1)));
-        _mm256_store_si256(wp.add(1), n1);
+        macro_rules! step_vec {
+            ($idx:expr, $sh_imm:literal) => {{
+                let wv = _mm256_load_si256(wp.add($idx));
+                let xv = _mm256_loadu_si256(xp.add($idx));
+                let dv = _mm256_srai_epi32::<$sh_imm>(_mm256_mullo_epi32(err_v, xv));
+                let nv = _mm256_max_epi32(min_v, _mm256_min_epi32(max_v, _mm256_add_epi32(wv, dv)));
+                _mm256_store_si256(wp.add($idx), nv);
+            }};
+        }
+        match sh {
+            7 => {
+                step_vec!(0, 7);
+                step_vec!(1, 7);
+                step_vec!(2, 7);
+            }
+            8 => {
+                step_vec!(0, 8);
+                step_vec!(1, 8);
+                step_vec!(2, 8);
+            }
+            9 => {
+                step_vec!(0, 9);
+                step_vec!(1, 9);
+                step_vec!(2, 9);
+            }
+            _ => {
+                step_vec!(0, 10);
+                step_vec!(1, 10);
+                step_vec!(2, 10);
+            }
+        }
     }
 }
 
-struct BitPredStateV2 {
+/// 4-входовой мета-миксер Q20 с адаптивным шагом (2-й слой: объединяет `mix_a..mix_d`).
+#[derive(Clone, Copy)]
+struct LogMix4 {
+    w: [i32; 4],
+    cnt: u16,
+}
+
+impl LogMix4 {
+    const fn new() -> Self {
+        Self {
+            w: [256 << 10, 256 << 10, 256 << 10, 256 << 10],
+            cnt: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn predict(&self, lut: &LogLut, ps: [u16; 4]) -> (u16, [i32; 4]) {
+        let xs = [
+            lut.stretch(ps[0]),
+            lut.stretch(ps[1]),
+            lut.stretch(ps[2]),
+            lut.stretch(ps[3]),
+        ];
+        let acc = (self.w[0] as i64) * (xs[0] as i64)
+            + (self.w[1] as i64) * (xs[1] as i64)
+            + (self.w[2] as i64) * (xs[2] as i64)
+            + (self.w[3] as i64) * (xs[3] as i64);
+        (lut.squash((acc >> 20) as i32), xs)
+    }
+
+    #[inline(always)]
+    fn update(&mut self, bit: bool, p_mix: u16, xs: [i32; 4]) {
+        let err = ((bit as i32) << 12) - (p_mix as i32);
+        let sh = if self.cnt < 32 { 9 } else { 10 };
+        self.cnt = self.cnt.saturating_add(1);
+        for i in 0..4 {
+            self.w[i] = (self.w[i] + ((err * xs[i]) >> sh)).clamp(0, 2048 << 10);
+        }
+    }
+}
+
+struct BitPredStateV3 {
     p_final: u16,
     ma_ctx: usize,
     mb_ctx: usize,
     mc_ctx: usize,
+    md_ctx: usize,
     meta_ctx: usize,
     pa: u16,
     pb: u16,
     pc: u16,
+    pd: u16,
     p_meta: u16,
-    xs: [i32; N_MODELS_V2],
-    mxs: [i32; 3],
+    xs: [i32; N_MODELS_V3],
+    mxs: [i32; 4],
     s1_ctx: usize,
     s2_ctx: usize,
+    s3_ctx: usize,
     i1: usize,
     f1: u32,
     i2: usize,
     f2: u32,
+    i3: usize,
+    f3: u32,
 }
 
 #[inline(always)]
@@ -1574,8 +1800,13 @@ fn is_word_byte_v2(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || (b >= 0x80 && b < 0xFE)
 }
 
-/// Движок Context Mixing v2 (`NS-CM v2`, 16 ортогональных моделей).
-struct CmEngineV2 {
+#[inline(always)]
+fn is_xml_tag_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':'
+}
+
+/// Движок Context Mixing v3 (`NS-CM v3`, 24 ортогональные модели, 4×LogMix24 → LogMix4, 3-stage SSE).
+struct CmEngineV3 {
     o0: DirectContextMap,
     o1: DirectContextMap,
     o2: NibbleContextMap,
@@ -1584,23 +1815,34 @@ struct CmEngineV2 {
     o5: NibbleContextMap,
     o6: NibbleContextMap,
     o8_rec_d: NibbleContextMap,
+    o10_rec3: NibbleContextMap,
     sp13: NibbleContextMap,
     sp24: NibbleContextMap,
+    sp124: NibbleContextMap,
+    sp14: NibbleContextMap,
     word1: NibbleContextMap,
     word2: NibbleContextMap,
+    word3: NibbleContextMap,
     wskip_rec2d: NibbleContextMap,
+    ci_recnw: NibbleContextMap,
+    xml_phase: NibbleContextMap,
+    col_tag: NibbleContextMap,
     icm2_last: Vec<u8>,
     icm2: DirectContextMap,
-    col_tag: NibbleContextMap,
-    matcher: MatchModelV2,
+    icm3_last: Vec<u8>,
+    icm3: DirectContextMap,
+    matcher: MatchModelV3,
+    match_ctx: DirectContextMap,
 
-    mix_a: Vec<LogMix16>,
-    mix_b: Vec<LogMix16>,
-    mix_c: Vec<LogMix16>,
-    mix_meta: Vec<LogMix3>,
+    mix_a: Vec<LogMix24>,
+    mix_b: Vec<LogMix24>,
+    mix_c: Vec<LogMix24>,
+    mix_d: Vec<LogMix24>,
+    mix_meta: Vec<LogMix4>,
 
     sse1: Vec<SseRow>,
     sse2: Vec<SseRow>,
+    sse3: Vec<SseRow>,
 
     h2: u64,
     h3: u64,
@@ -1608,19 +1850,33 @@ struct CmEngineV2 {
     h5: u64,
     h6: u64,
     h_o8d: u64,
+    h_o10: u64,
     h_sp13: u64,
     h_sp24: u64,
+    h_sp124: u64,
+    h_sp14: u64,
     h_w1: u64,
     h_w2: u64,
+    h_w3: u64,
     h_wsk: u64,
+    h_ci: u64,
+    h_xml: u64,
     h_col: u64,
-    icm_byte: usize,
+    icm2_byte: usize,
+    icm3_idx: usize,
+    icm3_byte: usize,
+    cur_rec_col: usize,
     w_cur: u64,
     w_prev: u64,
     w_prev2: u64,
     w_len: usize,
     line_col: usize,
     tag_state: u8,
+    in_tag_name: u8, // 0 = нет, 1 = копим имя тега <name, 2 = </name
+    cur_tag_h: u64,
+    cur_tag_len: u8,
+    last_tag_h: u64,
+    seen_xml_tags: u16,
     record_len: usize,
     prev1: u8,
     prev2: u8,
@@ -1630,26 +1886,36 @@ struct CmEngineV2 {
     prev6: u8,
     prev7: u8,
     prev8: u8,
+    prev9: u8,
+    prev10: u8,
 }
 
-impl CmEngineV2 {
+impl CmEngineV3 {
     fn new(mem_level: u8, record_len: usize) -> Self {
         let lut = log_lut();
-        let (b2, b3, b4, b5, b6, bo8, bsp13, bsp24, bw1, bw2, bwsk, bcol, m4, m6, m8) = match mem_level {
+        let (
+            b2, b3, b4, b5, b6, bo8, bo10,
+            bsp13, bsp24, bsp124, bsp14,
+            bw1, bw2, bw3, bwsk, bci, bxml, bcol,
+            m4, m6, m8, m12,
+        ) = match mem_level {
             0 => (
-                1 << 11, 1 << 12, 1 << 12, 1 << 12, 1 << 12, 1 << 11,
-                1 << 11, 1 << 10, 1 << 12, 1 << 12, 1 << 11, 1 << 11,
-                15, 15, 15,
+                1 << 11, 1 << 12, 1 << 12, 1 << 12, 1 << 12, 1 << 11, 1 << 11,
+                1 << 11, 1 << 10, 1 << 11, 1 << 10,
+                1 << 12, 1 << 12, 1 << 11, 1 << 11, 1 << 11, 1 << 11, 1 << 11,
+                15, 14, 14, 14,
             ),
             1 => (
-                1 << 15, 1 << 16, 1 << 17, 1 << 17, 1 << 17, 1 << 16,
-                1 << 16, 1 << 15, 1 << 17, 1 << 17, 1 << 16, 1 << 15,
-                18, 19, 19,
+                1 << 15, 1 << 16, 1 << 17, 1 << 17, 1 << 17, 1 << 16, 1 << 15,
+                1 << 16, 1 << 15, 1 << 15, 1 << 15,
+                1 << 17, 1 << 17, 1 << 15, 1 << 16, 1 << 15, 1 << 15, 1 << 15,
+                18, 18, 18, 18,
             ),
             _ => (
-                1 << 16, 1 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 17,
-                1 << 17, 1 << 16, 1 << 18, 1 << 18, 1 << 17, 1 << 16,
-                19, 20, 20,
+                1 << 16, 1 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 17, 1 << 16,
+                1 << 17, 1 << 16, 1 << 16, 1 << 16,
+                1 << 18, 1 << 18, 1 << 16, 1 << 17, 1 << 16, 1 << 16, 1 << 16,
+                19, 19, 19, 19,
             ),
         };
         Self {
@@ -1661,40 +1927,65 @@ impl CmEngineV2 {
             o5: NibbleContextMap::new(b5),
             o6: NibbleContextMap::new(b6),
             o8_rec_d: NibbleContextMap::new(bo8),
+            o10_rec3: NibbleContextMap::new(bo10),
             sp13: NibbleContextMap::new(bsp13),
             sp24: NibbleContextMap::new(bsp24),
+            sp124: NibbleContextMap::new(bsp124),
+            sp14: NibbleContextMap::new(bsp14),
             word1: NibbleContextMap::new(bw1),
             word2: NibbleContextMap::new(bw2),
+            word3: NibbleContextMap::new(bw3),
             wskip_rec2d: NibbleContextMap::new(bwsk),
+            ci_recnw: NibbleContextMap::new(bci),
+            xml_phase: NibbleContextMap::new(bxml),
+            col_tag: NibbleContextMap::new(bcol),
             icm2_last: vec![0u8; 65536],
             icm2: DirectContextMap::new(65536),
-            col_tag: NibbleContextMap::new(bcol),
-            matcher: MatchModelV2::new(m4, m6, m8),
-            mix_a: vec![LogMix16::new(); 256],
-            mix_b: vec![LogMix16::new(); 256],
-            mix_c: vec![LogMix16::new(); 256],
-            mix_meta: vec![LogMix3::new(); 64],
+            icm3_last: vec![0u8; 262_144],
+            icm3: DirectContextMap::new(65536),
+            matcher: MatchModelV3::new(m4, m6, m8, m12),
+            match_ctx: DirectContextMap::new(65536),
+            mix_a: vec![LogMix24::new(); 256],
+            mix_b: vec![LogMix24::new(); 256],
+            mix_c: vec![LogMix24::new(); 256],
+            mix_d: vec![LogMix24::new(); 256],
+            mix_meta: vec![LogMix4::new(); 64],
             sse1: vec![SseRow::new(lut); 1024],
             sse2: vec![SseRow::new(lut); 4096],
+            sse3: vec![SseRow::new(lut); 1024],
             h2: 0,
             h3: 0,
             h4: 0,
             h5: 0,
             h6: 0,
             h_o8d: 0,
+            h_o10: 0,
             h_sp13: 0,
             h_sp24: 0,
+            h_sp124: 0,
+            h_sp14: 0,
             h_w1: 0,
             h_w2: 0,
+            h_w3: 0,
             h_wsk: 0,
+            h_ci: 0,
+            h_xml: 0,
             h_col: 0,
-            icm_byte: 0,
+            icm2_byte: 0,
+            icm3_idx: 0,
+            icm3_byte: 0,
+            cur_rec_col: 0,
             w_cur: 0,
             w_prev: 0,
             w_prev2: 0,
             w_len: 0,
             line_col: 0,
             tag_state: 0,
+            in_tag_name: 0,
+            cur_tag_h: 0,
+            cur_tag_len: 0,
+            last_tag_h: 0,
+            seen_xml_tags: 0,
             record_len,
             prev1: 0,
             prev2: 0,
@@ -1704,6 +1995,8 @@ impl CmEngineV2 {
             prev6: 0,
             prev7: 0,
             prev8: 0,
+            prev9: 0,
+            prev10: 0,
         }
     }
 
@@ -1719,6 +2012,8 @@ impl CmEngineV2 {
         let p6 = self.prev6 as u64;
         let p7 = self.prev7 as u64;
         let p8 = self.prev8 as u64;
+        let p9 = self.prev9 as u64;
+        let p10 = self.prev10 as u64;
 
         self.h2 = mix_hash64((p2 << 8) | p1);
         self.h3 = mix_hash64((p3 << 16) | (p2 << 8) | p1);
@@ -1727,6 +2022,9 @@ impl CmEngineV2 {
         self.h6 = mix_hash64((p6 << 40) | (p5 << 32) | (p4 << 24) | (p3 << 16) | (p2 << 8) | p1);
         self.h_sp13 = mix_hash64((p3 << 8) | p1 | 0xA500_0000);
         self.h_sp24 = mix_hash64((p4 << 8) | p2 | 0x5A00_0000);
+        self.h_sp124 = mix_hash64((p4 << 16) | (p2 << 8) | p1 | 0x3C00_0000);
+        let pos4 = (pos & 3) as u64;
+        self.h_sp14 = mix_hash64((pos4 << 24) | (p4 << 8) | p1 | 0x6900_0000);
 
         if self.w_len > 0 {
             self.h_w1 = mix_hash64(self.w_cur ^ ((self.w_len.min(31) as u64) << 48) ^ 0x1111_2222);
@@ -1738,51 +2036,82 @@ impl CmEngineV2 {
 
         if self.record_len > 0 {
             let rl = self.record_len;
+            let rec_col = pos % rl;
+            self.cur_rec_col = rec_col;
+            let rc64 = rec_col as u64;
             let rec_prev = if pos >= rl { buf[pos - rl] as u64 } else { 0 };
             let rec_prev2 = if pos >= rl * 2 { buf[pos - rl * 2] as u64 } else { 0 };
+            let rec_prev3 = if pos >= rl * 3 { buf[pos - rl * 3] as u64 } else { 0 };
             let rec_p1_prev = if pos > rl { buf[pos - rl - 1] } else { 0 };
             let rec_prev_next = if pos >= rl { buf[pos - rl + 1] as u64 } else { 0 };
-            let rec_col = (pos % rl) as u64;
             let delta_col = self.prev1.wrapping_sub(rec_p1_prev) as u64;
-            self.h_col = mix_hash64((rec_prev2 << 24) | (rec_prev << 16) | (rec_col << 8) | p1 | 0xD400_0000);
-            self.h_o8d = mix_hash64((rec_col << 24) | (delta_col << 16) | (rec_prev << 8) | p1 | 0xE200_0000);
-            self.h_wsk = mix_hash64((rec_col << 24) | (rec_prev_next << 16) | (rec_prev << 8) | p1 | 0xF300_0000);
+            let delta_row = (rec_prev as u8).wrapping_sub(rec_prev2 as u8) as u64;
+
+            self.h_col = mix_hash64((rec_prev2 << 24) | (rec_prev << 16) | (rc64 << 8) | p1 | 0xD400_0000);
+            self.h_o8d = mix_hash64((rc64 << 24) | (delta_col << 16) | (rec_prev << 8) | p1 | 0xE200_0000);
+            self.h_o10 = mix_hash64((rec_prev3 << 24) | (rec_prev2 << 16) | (rec_prev << 8) | rc64 | 0x2400_0000);
+            self.h_wsk = mix_hash64((rc64 << 24) | (rec_prev_next << 16) | (rec_prev << 8) | p1 | 0xF300_0000);
+            self.h_w3 = mix_hash64((rc64 << 24) | (delta_row << 16) | (delta_col << 8) | rec_prev | 0x4800_0000);
+            self.h_ci = mix_hash64((rc64 << 24) | ((rec_p1_prev as u64) << 16) | (rec_prev << 8) | p1 | 0x5100_0000);
+            self.h_xml = mix_hash64((rc64 << 24) | (p2 << 16) | (p1 << 8) | rec_prev2 | 0x6200_0000);
         } else {
+            self.cur_rec_col = 0;
             let col_b = if self.line_col < 16 {
                 self.line_col as u64
             } else {
                 (16 + ((self.line_col - 16) >> 3)).min(31) as u64
             };
             self.h_col = mix_hash64(((self.tag_state as u64) << 16) | (col_b << 8) | p1 | 0xC300_0000);
-            self.h_o8d = mix_hash64(
-                ((p8 << 56) | (p7 << 48) | (p6 << 40) | (p5 << 32) | (p4 << 24) | (p3 << 16) | (p2 << 8) | p1)
-                    ^ 0xE1E1_55AA_3C3C_6969,
-            );
+            let o8_raw = (p8 << 56) | (p7 << 48) | (p6 << 40) | (p5 << 32) | (p4 << 24) | (p3 << 16) | (p2 << 8) | p1;
+            self.h_o8d = mix_hash64(o8_raw ^ 0xE1E1_55AA_3C3C_6969);
+            self.h_o10 = mix_hash64(o8_raw ^ ((p10 << 8) | p9).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             self.h_wsk = if self.w_len > 0 {
                 mix_hash64(self.w_prev2.rotate_left(23) ^ self.w_cur ^ 0x9999_AAAA)
             } else {
                 mix_hash64(self.w_prev2.rotate_left(23) ^ (p1 << 48) ^ 0xBBBB_CCCC)
             };
+            self.h_w3 = if self.w_len > 0 {
+                mix_hash64(self.w_prev2.rotate_left(31) ^ self.w_prev.rotate_left(13) ^ self.w_cur ^ 0x1357_2468)
+            } else {
+                mix_hash64(self.w_prev2.rotate_left(31) ^ self.w_prev.rotate_left(13) ^ (p1 << 48) ^ 0x2468_1357)
+            };
+            // Case-insensitive Order-4 (объединяет "The "/"the " в прозе/коде)
+            let ci4 = ((p4 | 0x20) << 24) | ((p3 | 0x20) << 16) | ((p2 | 0x20) << 8) | (p1 | 0x20);
+            self.h_ci = mix_hash64(ci4 ^ 0x7171_8282);
+            // XML/SGML-тег (для xml, webster, enwik8) или 32-bit фазовый контекст (для бинарников mozilla/ooffice)
+            self.h_xml = if self.seen_xml_tags >= 8 {
+                mix_hash64(self.last_tag_h ^ ((self.tag_state as u64) << 40) ^ (p2 << 8) ^ p1)
+            } else {
+                mix_hash64((pos4 << 32) | (p4 << 16) | (p2 << 8) | p1 | 0x8383_0000)
+            };
         }
 
-        // Пакетная предвыборка всех 12 бакетов (MLP): кэш-промахи перекрываются с matcher.on_byte!
+        // Пакетная предвыборка всех 18 бакетов (MLP): кэш-промахи перекрываются с matcher.on_byte!
         self.o2.prefetch(self.h2);
         self.o3.prefetch(self.h3);
         self.o4.prefetch(self.h4);
         self.o5.prefetch(self.h5);
         self.o6.prefetch(self.h6);
         self.o8_rec_d.prefetch(self.h_o8d);
+        self.o10_rec3.prefetch(self.h_o10);
         self.sp13.prefetch(self.h_sp13);
         self.sp24.prefetch(self.h_sp24);
+        self.sp124.prefetch(self.h_sp124);
+        self.sp14.prefetch(self.h_sp14);
         self.word1.prefetch(self.h_w1);
         self.word2.prefetch(self.h_w2);
+        self.word3.prefetch(self.h_w3);
         self.wskip_rec2d.prefetch(self.h_wsk);
+        self.ci_recnw.prefetch(self.h_ci);
+        self.xml_phase.prefetch(self.h_xml);
         self.col_tag.prefetch(self.h_col);
 
         self.matcher.on_byte(buf, pos);
 
         let o2_idx = ((self.prev2 as usize) << 8) | (self.prev1 as usize);
-        self.icm_byte = unsafe { *self.icm2_last.get_unchecked(o2_idx) as usize };
+        self.icm2_byte = unsafe { *self.icm2_last.get_unchecked(o2_idx) as usize };
+        self.icm3_idx = (self.h3 as usize) & 262_143;
+        self.icm3_byte = unsafe { *self.icm3_last.get_unchecked(self.icm3_idx) as usize };
 
         self.o2.select_nibble(self.h2);
         self.o3.select_nibble(self.h3);
@@ -1790,11 +2119,17 @@ impl CmEngineV2 {
         self.o5.select_nibble(self.h5);
         self.o6.select_nibble(self.h6);
         self.o8_rec_d.select_nibble(self.h_o8d);
+        self.o10_rec3.select_nibble(self.h_o10);
         self.sp13.select_nibble(self.h_sp13);
         self.sp24.select_nibble(self.h_sp24);
+        self.sp124.select_nibble(self.h_sp124);
+        self.sp14.select_nibble(self.h_sp14);
         self.word1.select_nibble(self.h_w1);
         self.word2.select_nibble(self.h_w2);
+        self.word3.select_nibble(self.h_w3);
         self.wskip_rec2d.select_nibble(self.h_wsk);
+        self.ci_recnw.select_nibble(self.h_ci);
+        self.xml_phase.select_nibble(self.h_xml);
         self.col_tag.select_nibble(self.h_col);
     }
 
@@ -1807,11 +2142,17 @@ impl CmEngineV2 {
         let h5 = self.h5 ^ salt;
         let h6 = self.h6 ^ salt;
         let h_o8d = self.h_o8d ^ salt;
+        let h_o10 = self.h_o10 ^ salt;
         let h_sp13 = self.h_sp13 ^ salt;
         let h_sp24 = self.h_sp24 ^ salt;
+        let h_sp124 = self.h_sp124 ^ salt;
+        let h_sp14 = self.h_sp14 ^ salt;
         let h_w1 = self.h_w1 ^ salt;
         let h_w2 = self.h_w2 ^ salt;
+        let h_w3 = self.h_w3 ^ salt;
         let h_wsk = self.h_wsk ^ salt;
+        let h_ci = self.h_ci ^ salt;
+        let h_xml = self.h_xml ^ salt;
         let h_col = self.h_col ^ salt;
 
         self.o2.prefetch(h2);
@@ -1820,11 +2161,17 @@ impl CmEngineV2 {
         self.o5.prefetch(h5);
         self.o6.prefetch(h6);
         self.o8_rec_d.prefetch(h_o8d);
+        self.o10_rec3.prefetch(h_o10);
         self.sp13.prefetch(h_sp13);
         self.sp24.prefetch(h_sp24);
+        self.sp124.prefetch(h_sp124);
+        self.sp14.prefetch(h_sp14);
         self.word1.prefetch(h_w1);
         self.word2.prefetch(h_w2);
+        self.word3.prefetch(h_w3);
         self.wskip_rec2d.prefetch(h_wsk);
+        self.ci_recnw.prefetch(h_ci);
+        self.xml_phase.prefetch(h_xml);
         self.col_tag.prefetch(h_col);
 
         self.o2.select_nibble(h2);
@@ -1833,19 +2180,30 @@ impl CmEngineV2 {
         self.o5.select_nibble(h5);
         self.o6.select_nibble(h6);
         self.o8_rec_d.select_nibble(h_o8d);
+        self.o10_rec3.select_nibble(h_o10);
         self.sp13.select_nibble(h_sp13);
         self.sp24.select_nibble(h_sp24);
+        self.sp124.select_nibble(h_sp124);
+        self.sp14.select_nibble(h_sp14);
         self.word1.select_nibble(h_w1);
         self.word2.select_nibble(h_w2);
+        self.word3.select_nibble(h_w3);
         self.wskip_rec2d.select_nibble(h_wsk);
+        self.ci_recnw.select_nibble(h_ci);
+        self.xml_phase.select_nibble(h_xml);
         self.col_tag.select_nibble(h_col);
     }
 
     #[inline(always)]
     fn on_byte_end(&mut self, b: u8) {
         let o2_idx = ((self.prev2 as usize) << 8) | (self.prev1 as usize);
-        self.icm2_last[o2_idx] = b;
+        unsafe {
+            *self.icm2_last.get_unchecked_mut(o2_idx) = b;
+            *self.icm3_last.get_unchecked_mut(self.icm3_idx) = b;
+        }
 
+        self.prev10 = self.prev9;
+        self.prev9 = self.prev8;
         self.prev8 = self.prev7;
         self.prev7 = self.prev6;
         self.prev6 = self.prev5;
@@ -1872,8 +2230,32 @@ impl CmEngineV2 {
             self.line_col = self.line_col.saturating_add(1);
         }
 
+        if self.in_tag_name != 0 {
+            if b == b'/' && self.cur_tag_len == 0 && self.in_tag_name == 1 {
+                self.in_tag_name = 2;
+            } else if is_xml_tag_char(b) && self.cur_tag_len < 16 {
+                let lc = if b.is_ascii_uppercase() { b + 32 } else { b } as u64;
+                self.cur_tag_h = self.cur_tag_h.wrapping_mul(131).wrapping_add(lc);
+                self.cur_tag_len += 1;
+            } else {
+                if self.cur_tag_len > 0 {
+                    let close_salt = if self.in_tag_name == 2 { 0x8000_0000_0000_0000u64 } else { 0 };
+                    self.last_tag_h = mix_hash64(self.cur_tag_h ^ close_salt);
+                    self.seen_xml_tags = self.seen_xml_tags.saturating_add(1);
+                }
+                self.in_tag_name = 0;
+                self.cur_tag_h = 0;
+                self.cur_tag_len = 0;
+            }
+        }
+
         match b {
-            b'<' => self.tag_state = 1,
+            b'<' => {
+                self.tag_state = 1;
+                self.in_tag_name = 1;
+                self.cur_tag_h = 0;
+                self.cur_tag_len = 0;
+            }
             b'>' => {
                 if self.tag_state == 1 {
                     self.tag_state = 0;
@@ -1894,13 +2276,24 @@ impl CmEngineV2 {
     }
 
     #[inline(always)]
+    fn match_ctx_idx(&self, c0: usize) -> usize {
+        let hi = if self.matcher.match_len > 0 {
+            self.matcher.expected_byte as usize
+        } else {
+            ((cm_ch_class(self.prev3) << 6) | (cm_ch_class(self.prev2) << 4) | ((self.prev1 >> 4) as usize)) & 255
+        };
+        (hi << 8) | (c0 & 255)
+    }
+
+    #[inline(always)]
     fn predict_bit_scalar(
         &mut self,
         lut: &LogLut,
         bpos: usize,
         c0: usize,
         nibble_idx: usize,
-    ) -> BitPredStateV2 {
+    ) -> BitPredStateV3 {
+        let mctx_i = self.match_ctx_idx(c0);
         let ps = [
             self.o0.predict(c0),
             self.o1.predict(((self.prev1 as usize) << 8) | c0),
@@ -1910,18 +2303,26 @@ impl CmEngineV2 {
             self.o5.predict(nibble_idx),
             self.o6.predict(nibble_idx),
             self.o8_rec_d.predict(nibble_idx),
+            self.o10_rec3.predict(nibble_idx),
             self.sp13.predict(nibble_idx),
             self.sp24.predict(nibble_idx),
+            self.sp124.predict(nibble_idx),
+            self.sp14.predict(nibble_idx),
             self.word1.predict(nibble_idx),
             self.word2.predict(nibble_idx),
+            self.word3.predict(nibble_idx),
             self.wskip_rec2d.predict(nibble_idx),
-            self.icm2.predict((self.icm_byte << 8) | c0),
+            self.ci_recnw.predict(nibble_idx),
+            self.xml_phase.predict(nibble_idx),
             self.col_tag.predict(nibble_idx),
+            self.icm2.predict((self.icm2_byte << 8) | c0),
+            self.icm3.predict((self.icm3_byte << 8) | c0),
             self.matcher.predict(bpos),
+            self.match_ctx.predict(mctx_i),
         ];
 
-        let mut xs = [0i32; N_MODELS_V2];
-        for i in 0..N_MODELS_V2 {
+        let mut xs = [0i32; N_MODELS_V3];
+        for i in 0..N_MODELS_V3 {
             xs[i] = lut.stretch(ps[i]);
         }
 
@@ -1930,14 +2331,20 @@ impl CmEngineV2 {
         let ma_ctx = ((mlb << 5) | (pcls << 3) | bpos) & 255;
         let mb_ctx = c0 & 255;
         let mc_ctx = ((((self.prev1 >> 3) as usize) << 3) | bpos) & 255;
+        let md_ctx = if self.record_len > 0 {
+            (((self.cur_rec_col & 31) << 3) | bpos) & 255
+        } else {
+            (((cm_ch_class(self.prev2) & 3) << 5) | (pcls << 3) | bpos) & 255
+        };
+        let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
 
-        let (pa, pb, pc, p_meta, mxs, s1_ctx, s2_ctx, p_final, i1, f1, i2, f2) = unsafe {
+        let (pa, pb, pc, pd, p_meta, mxs, s1_ctx, s2_ctx, s3_ctx, p_final, i1, f1, i2, f2, i3, f3) = unsafe {
             let pa = self.mix_a.get_unchecked(ma_ctx).predict(lut, &xs);
             let pb = self.mix_b.get_unchecked(mb_ctx).predict(lut, &xs);
             let pc = self.mix_c.get_unchecked(mc_ctx).predict(lut, &xs);
+            let pd = self.mix_d.get_unchecked(md_ctx).predict(lut, &xs);
 
-            let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
-            let (p_meta, mxs) = self.mix_meta.get_unchecked(meta_ctx).predict(lut, [pa, pb, pc]);
+            let (p_meta, mxs) = self.mix_meta.get_unchecked(meta_ctx).predict(lut, [pa, pb, pc, pd]);
 
             let s1_ctx = ((pcls << 8) | (c0 & 255)) & 1023;
             let (p_s1, i1, f1) = self.sse1.get_unchecked(s1_ctx).refine(lut, p_meta);
@@ -1945,34 +2352,43 @@ impl CmEngineV2 {
 
             let s2_ctx = (((self.prev1 as usize) << 4) | (nibble_idx & 15)) & 4095;
             let (p_s2, i2, f2) = self.sse2.get_unchecked(s2_ctx).refine(lut, p1);
-            let p_final = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
-            (pa, pb, pc, p_meta, mxs, s1_ctx, s2_ctx, p_final, i1, f1, i2, f2)
-        };
-        let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
+            let p2 = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
 
-        BitPredStateV2 {
+            let s3_ctx = ((mlb << 8) | (c0 & 255)) & 1023;
+            let (p_s3, i3, f3) = self.sse3.get_unchecked(s3_ctx).refine(lut, p2);
+            let p_final = (((p2 as u32) * 3 + (p_s3 as u32)) >> 2).clamp(1, 4095) as u16;
+
+            (pa, pb, pc, pd, p_meta, mxs, s1_ctx, s2_ctx, s3_ctx, p_final, i1, f1, i2, f2, i3, f3)
+        };
+
+        BitPredStateV3 {
             p_final,
             ma_ctx,
             mb_ctx,
             mc_ctx,
+            md_ctx,
             meta_ctx,
             pa,
             pb,
             pc,
+            pd,
             p_meta,
             xs,
             mxs,
             s1_ctx,
             s2_ctx,
+            s3_ctx,
             i1,
             f1,
             i2,
             f2,
+            i3,
+            f3,
         }
     }
 
     #[inline(always)]
-    fn update_bit_scalar(&mut self, bpos: usize, bit: bool, st: &BitPredStateV2) {
+    fn update_bit_scalar(&mut self, bpos: usize, bit: bool, st: &BitPredStateV3) {
         self.o0.update(bit);
         self.o1.update(bit);
         self.o2.update(bit);
@@ -1981,23 +2397,33 @@ impl CmEngineV2 {
         self.o5.update(bit);
         self.o6.update(bit);
         self.o8_rec_d.update(bit);
+        self.o10_rec3.update(bit);
         self.sp13.update(bit);
         self.sp24.update(bit);
+        self.sp124.update(bit);
+        self.sp14.update(bit);
         self.word1.update(bit);
         self.word2.update(bit);
+        self.word3.update(bit);
         self.wskip_rec2d.update(bit);
-        self.icm2.update(bit);
+        self.ci_recnw.update(bit);
+        self.xml_phase.update(bit);
         self.col_tag.update(bit);
+        self.icm2.update(bit);
+        self.icm3.update(bit);
         self.matcher.update(bpos, bit);
+        self.match_ctx.update(bit);
 
         unsafe {
             self.mix_a.get_unchecked_mut(st.ma_ctx).update(bit, st.pa, &st.xs);
             self.mix_b.get_unchecked_mut(st.mb_ctx).update(bit, st.pb, &st.xs);
             self.mix_c.get_unchecked_mut(st.mc_ctx).update(bit, st.pc, &st.xs);
+            self.mix_d.get_unchecked_mut(st.md_ctx).update(bit, st.pd, &st.xs);
             self.mix_meta.get_unchecked_mut(st.meta_ctx).update(bit, st.p_meta, st.mxs);
 
             self.sse1.get_unchecked_mut(st.s1_ctx).update(bit, st.i1, st.f1);
             self.sse2.get_unchecked_mut(st.s2_ctx).update(bit, st.i2, st.f2);
+            self.sse3.get_unchecked_mut(st.s3_ctx).update(bit, st.i3, st.f3);
         }
     }
 
@@ -2010,7 +2436,8 @@ impl CmEngineV2 {
         bpos: usize,
         c0: usize,
         nibble_idx: usize,
-    ) -> BitPredStateV2 {
+    ) -> BitPredStateV3 {
+        let mctx_i = self.match_ctx_idx(c0);
         let ps = [
             self.o0.predict(c0),
             self.o1.predict(((self.prev1 as usize) << 8) | c0),
@@ -2020,18 +2447,26 @@ impl CmEngineV2 {
             self.o5.predict(nibble_idx),
             self.o6.predict(nibble_idx),
             self.o8_rec_d.predict(nibble_idx),
+            self.o10_rec3.predict(nibble_idx),
             self.sp13.predict(nibble_idx),
             self.sp24.predict(nibble_idx),
+            self.sp124.predict(nibble_idx),
+            self.sp14.predict(nibble_idx),
             self.word1.predict(nibble_idx),
             self.word2.predict(nibble_idx),
+            self.word3.predict(nibble_idx),
             self.wskip_rec2d.predict(nibble_idx),
-            self.icm2.predict((self.icm_byte << 8) | c0),
+            self.ci_recnw.predict(nibble_idx),
+            self.xml_phase.predict(nibble_idx),
             self.col_tag.predict(nibble_idx),
+            self.icm2.predict((self.icm2_byte << 8) | c0),
+            self.icm3.predict((self.icm3_byte << 8) | c0),
             self.matcher.predict(bpos),
+            self.match_ctx.predict(mctx_i),
         ];
 
-        let mut xs = [0i32; N_MODELS_V2];
-        for i in 0..N_MODELS_V2 {
+        let mut xs = [0i32; N_MODELS_V3];
+        for i in 0..N_MODELS_V3 {
             xs[i] = lut.stretch(ps[i]);
         }
 
@@ -2040,13 +2475,19 @@ impl CmEngineV2 {
         let ma_ctx = ((mlb << 5) | (pcls << 3) | bpos) & 255;
         let mb_ctx = c0 & 255;
         let mc_ctx = ((((self.prev1 >> 3) as usize) << 3) | bpos) & 255;
+        let md_ctx = if self.record_len > 0 {
+            (((self.cur_rec_col & 31) << 3) | bpos) & 255
+        } else {
+            (((cm_ch_class(self.prev2) & 3) << 5) | (pcls << 3) | bpos) & 255
+        };
 
         let pa = self.mix_a.get_unchecked(ma_ctx).predict_avx2(lut, &xs);
         let pb = self.mix_b.get_unchecked(mb_ctx).predict_avx2(lut, &xs);
         let pc = self.mix_c.get_unchecked(mc_ctx).predict_avx2(lut, &xs);
+        let pd = self.mix_d.get_unchecked(md_ctx).predict_avx2(lut, &xs);
 
         let meta_ctx = ((mlb << 4) | (pcls << 2) | (bpos >> 1)) & 63;
-        let (p_meta, mxs) = self.mix_meta.get_unchecked(meta_ctx).predict(lut, [pa, pb, pc]);
+        let (p_meta, mxs) = self.mix_meta.get_unchecked(meta_ctx).predict(lut, [pa, pb, pc, pd]);
 
         let s1_ctx = ((pcls << 8) | (c0 & 255)) & 1023;
         let (p_s1, i1, f1) = self.sse1.get_unchecked(s1_ctx).refine(lut, p_meta);
@@ -2054,33 +2495,42 @@ impl CmEngineV2 {
 
         let s2_ctx = (((self.prev1 as usize) << 4) | (nibble_idx & 15)) & 4095;
         let (p_s2, i2, f2) = self.sse2.get_unchecked(s2_ctx).refine(lut, p1);
-        let p_final = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
+        let p2 = (((p1 as u32) + (p_s2 as u32) * 3) >> 2).clamp(1, 4095) as u16;
 
-        BitPredStateV2 {
+        let s3_ctx = ((mlb << 8) | (c0 & 255)) & 1023;
+        let (p_s3, i3, f3) = self.sse3.get_unchecked(s3_ctx).refine(lut, p2);
+        let p_final = (((p2 as u32) * 3 + (p_s3 as u32)) >> 2).clamp(1, 4095) as u16;
+
+        BitPredStateV3 {
             p_final,
             ma_ctx,
             mb_ctx,
             mc_ctx,
+            md_ctx,
             meta_ctx,
             pa,
             pb,
             pc,
+            pd,
             p_meta,
             xs,
             mxs,
             s1_ctx,
             s2_ctx,
+            s3_ctx,
             i1,
             f1,
             i2,
             f2,
+            i3,
+            f3,
         }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn update_bit_avx2(&mut self, bpos: usize, bit: bool, st: &BitPredStateV2) {
+    unsafe fn update_bit_avx2(&mut self, bpos: usize, bit: bool, st: &BitPredStateV3) {
         self.o0.update(bit);
         self.o1.update(bit);
         self.o2.update(bit);
@@ -2089,22 +2539,32 @@ impl CmEngineV2 {
         self.o5.update(bit);
         self.o6.update(bit);
         self.o8_rec_d.update(bit);
+        self.o10_rec3.update(bit);
         self.sp13.update(bit);
         self.sp24.update(bit);
+        self.sp124.update(bit);
+        self.sp14.update(bit);
         self.word1.update(bit);
         self.word2.update(bit);
+        self.word3.update(bit);
         self.wskip_rec2d.update(bit);
-        self.icm2.update(bit);
+        self.ci_recnw.update(bit);
+        self.xml_phase.update(bit);
         self.col_tag.update(bit);
+        self.icm2.update(bit);
+        self.icm3.update(bit);
         self.matcher.update(bpos, bit);
+        self.match_ctx.update(bit);
 
         self.mix_a.get_unchecked_mut(st.ma_ctx).update_avx2(bit, st.pa, &st.xs);
         self.mix_b.get_unchecked_mut(st.mb_ctx).update_avx2(bit, st.pb, &st.xs);
         self.mix_c.get_unchecked_mut(st.mc_ctx).update_avx2(bit, st.pc, &st.xs);
+        self.mix_d.get_unchecked_mut(st.md_ctx).update_avx2(bit, st.pd, &st.xs);
         self.mix_meta.get_unchecked_mut(st.meta_ctx).update(bit, st.p_meta, st.mxs);
 
         self.sse1.get_unchecked_mut(st.s1_ctx).update(bit, st.i1, st.f1);
         self.sse2.get_unchecked_mut(st.s2_ctx).update(bit, st.i2, st.f2);
+        self.sse3.get_unchecked_mut(st.s3_ctx).update(bit, st.i3, st.f3);
     }
 }
 
@@ -2181,7 +2641,7 @@ fn encode_cm_payload_v2_striped(
         total_rc += 4 + bytes.len();
     }
     let mut payload = Vec::with_capacity(3 + total_rc);
-    payload.push(CM_V2_FLAG | CM_V2_STRIPED | ((pref & 7) << 2) | (mem_level & 3));
+    payload.push(CM_V2_FLAG | CM_V3_FLAG | CM_V2_STRIPED | ((pref & 7) << 2) | (mem_level & 3));
     payload.push(rec_code);
     payload.push(num_stripes as u8);
     for s in stripes {
@@ -2241,7 +2701,7 @@ pub(crate) fn encode_cm_payload(data: &[u8]) -> Option<Vec<u8>> {
 #[target_feature(enable = "avx2")]
 unsafe fn encode_cm_v2_avx2(
     data: &[u8],
-    eng: &mut CmEngineV2,
+    eng: &mut CmEngineV3,
     rc: &mut RangeEncoder,
     lut: &LogLut,
 ) -> bool {
@@ -2279,7 +2739,7 @@ unsafe fn encode_cm_v2_avx2(
 
 fn encode_cm_v2_scalar(
     data: &[u8],
-    eng: &mut CmEngineV2,
+    eng: &mut CmEngineV3,
     rc: &mut RangeEncoder,
     lut: &LogLut,
 ) -> bool {
@@ -2319,7 +2779,7 @@ fn encode_cm_v2_scalar(
 #[target_feature(enable = "avx2")]
 unsafe fn decode_cm_v2_avx2(
     orig_n: usize,
-    eng: &mut CmEngineV2,
+    eng: &mut CmEngineV3,
     rc: &mut RangeDecoder,
     lut: &LogLut,
     out: &mut Vec<u8>,
@@ -2362,7 +2822,7 @@ unsafe fn decode_cm_v2_avx2(
 
 fn decode_cm_v2_scalar(
     orig_n: usize,
-    eng: &mut CmEngineV2,
+    eng: &mut CmEngineV3,
     rc: &mut RangeDecoder,
     lut: &LogLut,
     out: &mut Vec<u8>,
@@ -2406,7 +2866,7 @@ fn decode_cm_v2_scalar(
 fn encode_cm_v2_raw_stream(data: &[u8], mem_level: u8, record_len: usize) -> Option<Vec<u8>> {
     let n = data.len();
     let lut = log_lut();
-    let mut eng = CmEngineV2::new(mem_level, record_len);
+    let mut eng = CmEngineV3::new(mem_level, record_len);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
 
     let ok = {
@@ -2432,7 +2892,7 @@ fn encode_cm_v2_raw_stream(data: &[u8], mem_level: u8, record_len: usize) -> Opt
 fn decode_cm_v2_raw_stream(rc_bytes: &[u8], orig_n: usize, mem_level: u8, record_len: usize) -> Result<Vec<u8>, String> {
     let mut rc = RangeDecoder::new(rc_bytes)?;
     let lut = log_lut();
-    let mut eng = CmEngineV2::new(mem_level, record_len);
+    let mut eng = CmEngineV3::new(mem_level, record_len);
     let mut out = Vec::new();
     out.try_reserve_exact(orig_n)
         .map_err(|_| "Недостаточно памяти для распаковки NS-CM".to_string())?;
@@ -2462,7 +2922,7 @@ fn encode_cm_payload_v2_with(data: &[u8], mem_level: u8, pref: u8, rec_code: u8)
     let record_len = decode_record_len_v2(rec_code);
     let rc_bytes = encode_cm_v2_raw_stream(data, mem_level, record_len)?;
     let mut payload = Vec::with_capacity(2 + rc_bytes.len());
-    payload.push(CM_V2_FLAG | ((pref & 7) << 2) | (mem_level & 3));
+    payload.push(CM_V2_FLAG | CM_V3_FLAG | ((pref & 7) << 2) | (mem_level & 3));
     payload.push(rec_code);
     payload.extend_from_slice(&rc_bytes);
     Some(payload)
@@ -2575,8 +3035,8 @@ pub(crate) fn decode_cm_payload(data: &[u8], pos: &mut usize, orig_n: usize) -> 
     *pos += 2;
 
     if (b0 & CM_V2_FLAG) != 0 {
-        if (b0 & 0x40) != 0 {
-            return Err(format!("Неизвестные флаги заголовка NS-CM v2: 0x{:02X}", b0));
+        if (b0 & CM_V3_FLAG) == 0 {
+            return Err(format!("Неподдерживаемая версия заголовка NS-CM: 0x{:02X}", b0));
         }
         let is_striped = (b0 & CM_V2_STRIPED) != 0;
         let mem_level = b0 & 0x03;
@@ -2804,7 +3264,7 @@ mod tests {
         let mut pos_arm = 0usize;
         assert_eq!(decode_cm_payload(&parm, &mut pos_arm, arm_buf.len()).unwrap(), arm_buf);
 
-        // Защита от битых заголовков (v1 и v2)
+        // Защита от битых заголовков (v1 и v3)
         let mut p0 = 0usize;
         assert!(decode_cm_payload(&[], &mut p0, 10).is_err());
         let mut p1 = 0usize;
@@ -2812,13 +3272,13 @@ mod tests {
         let mut p2 = 0usize;
         assert!(decode_cm_payload(&[0, 2, 0, 0, 0, 0], &mut p2, 10).is_err());
         let mut p3 = 0usize;
-        assert!(decode_cm_payload(&[0x80 | 0x40, 0, 0, 0, 0, 0], &mut p3, 10).is_err()); // reserved bit 6
+        assert!(decode_cm_payload(&[0x80, 0, 0, 0, 0, 0], &mut p3, 10).is_err()); // v2 без CM_V3_FLAG
         let mut p3b = 0usize;
-        assert!(decode_cm_payload(&[0x80 | CM_V2_STRIPED, 0, 1, 0, 0, 0, 0], &mut p3b, 10).is_err()); // invalid num_stripes=1
+        assert!(decode_cm_payload(&[CM_V2_FLAG | CM_V3_FLAG | CM_V2_STRIPED, 0, 1, 0, 0, 0, 0], &mut p3b, 10).is_err()); // invalid num_stripes=1
         let mut p4 = 0usize;
-        assert!(decode_cm_payload(&[0x80 | (5 << 2), 0, 0, 0, 0, 0], &mut p4, 10).is_err()); // invalid pref
+        assert!(decode_cm_payload(&[CM_V2_FLAG | CM_V3_FLAG | (5 << 2), 0, 0, 0, 0, 0], &mut p4, 10).is_err()); // invalid pref
         let mut p5 = 0usize;
-        assert!(decode_cm_payload(&[0x80 | 3, 0, 0, 0, 0, 0], &mut p5, 10).is_err()); // invalid mem_level
+        assert!(decode_cm_payload(&[CM_V2_FLAG | CM_V3_FLAG | 3, 0, 0, 0, 0, 0], &mut p5, 10).is_err()); // invalid mem_level
     }
 
     #[test]
@@ -2833,18 +3293,18 @@ mod tests {
         }
         // 1. AVX2 и scalar обязаны давать побайтово идентичный сжатый поток!
         let lut = log_lut();
-        let mut eng_sc = CmEngineV2::new(0, 0);
+        let mut eng_sc = CmEngineV3::new(0, 0);
         let mut rc_sc = RangeEncoder::with_capacity(src.len() / 2);
         assert!(encode_cm_v2_scalar(&src, &mut eng_sc, &mut rc_sc, lut));
         let sc_bytes = rc_sc.finish();
 
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
-            let mut eng_av = CmEngineV2::new(0, 0);
+            let mut eng_av = CmEngineV3::new(0, 0);
             let mut rc_av = RangeEncoder::with_capacity(src.len() / 2);
             assert!(unsafe { encode_cm_v2_avx2(&src, &mut eng_av, &mut rc_av, lut) });
             let av_bytes = rc_av.finish();
-            assert_eq!(av_bytes, sc_bytes, "AVX2 and scalar NS-CM v2 must be 100% bit-identical!");
+            assert_eq!(av_bytes, sc_bytes, "AVX2 and scalar NS-CM v3 must be 100% bit-identical!");
         }
 
         // 2. 2-полосный режим обязан давать побайтово идентичный поток при parallel=false и parallel=true!

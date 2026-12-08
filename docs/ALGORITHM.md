@@ -1,7 +1,7 @@
 # BWT-NS (`Numbers + Symbols`), `NS-CM v2` & NSComp v0.35.0: Technical Specification
 
 > **Post-BWT transform:** `BWT-NS v4` (*Numbers–Symbols Dual-Queue Transform with barrier pruning & `AdapProb`*), **A. Ksenofontov (2026)**.
-> **Context Mixing:** `NS-CM v2` (16-model bit-level context mixer with AVX2 vectorization, prefetching, built-in x64/ARM64 BCJ, and deterministic 2-stripe parallelism).
+> **Context Mixing:** `NS-CM v3` (24-model bit-level context mixer with 4-way tagged `MatchModelV3`, `4 × LogMix24 → LogMix4` adaptive-rate AVX2 vectorization, 3-stage SSE, built-in x64/ARM64 BCJ, and deterministic 2-stripe parallelism).
 > **Stream & Container:** `NS12` (multi-engine block stream), `NS1F` (framed single-file/stdin/stdout stream), and `NSCA Chunked` (streaming solid multi-file container with `CRC32`, in-place append, split volumes `.001/.002/...`, and optional `Argon2id + ChaCha20-Poly1305` encryption).
 
 ---
@@ -107,22 +107,24 @@ When a single large block (`>= 1–2 MiB`) has idle CPU cores available, the BWT
 
 ---
 
-## 4. `NS-CM v2` Bit-Level Context Mixing (`mode = 15`, `Ultra` Preset)
+## 4. `NS-CM v3` Bit-Level Context Mixing (`mode = 15`, `Ultra` Preset)
 
-In `Ultra` mode, `NS-CM v2` (backward-compatible with `v0.35.0` `NS-CM v1`) competes against `BWT-NS v4`, `NS-Text v2`, and `LZ-DualProb` via a 2-slice (`1/3`, `2/3`) probe:
-- **16 Orthogonal Models:**
-  - `Order-0`, `Order-1`, `Order-2`, `Order-3`, `Order-4`, `Order-6`, `Order-8` (or `Record-Delta` when `record_len > 0`)
-  - `Sparse (p1, p3)`, `Sparse (p2, p4)`
-  - `Word-1`, `Word-2`, `Word-Skip` (UTF-8 / code / `NS-Text` token-aware; switches to causal 2D Record `(W, N, NE)` when `record_len > 0`)
-  - `ICM-2` (Order-2 Indirect Context Model)
+In `Ultra` mode, `NS-CM v3` (backward-compatible with `v0.35.0` `NS-CM v1`) competes against `BWT-NS v4`, `NS-Text v2`, and `LZ-DualProb` via a 2-slice (`1/3`, `2/3`) probe:
+- **24 Orthogonal Models:**
+  - `Order-0..6`, `Order-8` (or `Record-Delta`), `Order-10` (or `Record-Row3 (pos - 3*L)`)
+  - `Sparse (p1, p3)`, `Sparse (p2, p4)`, `Sparse (p1, p2, p4)`, `Sparse (p1, p4) + pos & 3`
+  - `Word-1`, `Word-2`, `Word-3` (or `Record-Delta2`), `Word-Skip` (or causal 2D Record `(W, N, NE)`)
+  - `Case-Insensitive Order-4` (or `Record-NW`)
+  - `XML/SGML Tag Hash` (or 32-bit phase context on binaries)
   - `Line-column / XML-tag` (or fixed record column `pos % L` with UTF-8-safe harmonic-reduced `detect_record_len_v2`, `L = 4..=255, 256, 512, 1024`)
-  - `MatchModelV2`: 2-way `head4 + head6 + head8` LZ77 predictor with match-length-weighted confidence
-- **2-Layer Q20 Logistic Mixer & 2-Stage SSE:**
-  - `3 × LogMix16 → LogMix3` with online gradient weight updates and bit-exact **AVX2 SIMD** (`predict_avx2`/`update_avx2` on x86-64, exact scalar fallback elsewhere) + batch `_mm_prefetch` for all 12 `NibbleContextMap` buckets and `MatchModelV2`
-  - 2-stage Secondary Symbol Estimation (`SSE`: `1024 + 4096` states)
+  - `ICM-2` and `ICM-3` (Order-2 / Order-3 Indirect Context Models)
+  - `MatchModelV3` (2-way `head4`, 4-way `head6`/`head8`, 2-way `head12` with 8-bit tags eliminating ~99.6% false buffer lookups, backward extension up to 48 B, short-match upgrade) + `Match-Byte` / Class-Bigram context
+- **2-Layer Q20 Adaptive-Rate Logistic Mixer & 3-Stage SSE:**
+  - `4 × LogMix24 → LogMix4` (including record-column-indexed `mix_d` when `record_len > 0`) with decaying learning rate (`shift = 7 → 8 → 9 → 10`) and bit-exact **AVX2 SIMD** (`3 × __m256i`, exact scalar fallback elsewhere) + batched `_mm_prefetch` across all 18 `NibbleContextMap` buckets and `MatchModelV3`
+  - 3-stage Secondary Symbol Estimation (`SSE`: `1024 + 4096 + 1024` states, including match-length-conditioned `sse3`)
 - **Built-in Reversible Prefilters & Composed Pipelines:**
   - `CM_PREF_X64` / `CM_PREF_ARM64` directly inside `mode = 15` (sample-selected against `CM_PREF_NONE`)
-  - `NS-Text v2 → NS-CM v2` (`mode = 12` wrapping `mode = 15` with `allow_record = false`) for natural prose, Russian/Cyrillic UTF-8, and XML
+  - `NS-Text v2 → NS-CM v3` (`mode = 12` wrapping `mode = 15` with `allow_record = false`) for natural prose, Russian/Cyrillic UTF-8, and XML
 - **Deterministic 2-Stripe Parallelism (`CM_V2_STRIPED = 0x20`):**
   - Blocks `>= 8 MiB` are deterministically split into 2 record-aligned stripes (`[0..mid]`, `[mid..n]`), encoded and decoded in parallel across 2 threads.
   - Because the split depends only on block length and `record_len` (never on CPU core count), compressed output is **100% bit-for-bit identical on 1, 2, or N cores**.

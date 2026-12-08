@@ -1131,9 +1131,9 @@ fn decompress_block_ns_text(data: &[u8], pos: &mut usize, orig_n: usize) -> Resu
     crate::ns_text::decode_ns_text(&dict, &transformed, orig_n)
 }
 
-/// Выбор лучшего 2D-предиктора (`MED` / `AVG` / `W`) и ширины `width` для 16-битного изображения
-/// по 3 равномерным срезам кадра (`1/4`, `1/2`, `3/4`). Если второй кандидат близок (< 4%) на блоке <= 16 МБ,
-/// возвращает пару `(best, Some(runner_up))` для точного сравнения на полном блоке.
+/// Выбор лучшего 2D-кодека (`NS-Img2D v2` 2D-контекстный Range Coder или `v1` BWT-NS),
+/// предиктора (`ADAP`/`AVG`/`MED`/`W`) и ширины `width` для 16-битного изображения
+/// по 3 равномерным срезам кадра (`1/4`, `1/2`, `3/4`).
 fn choose_img16_2d_plan(data: &[u8]) -> Option<(Img16Candidate, Option<Img16Candidate>)> {
     let cands = detect_img16_2d_candidates(data);
     if cands.is_empty() || is_cancelled() {
@@ -1141,7 +1141,13 @@ fn choose_img16_2d_plan(data: &[u8]) -> Option<(Img16Candidate, Option<Img16Cand
     }
     let n = data.len();
     let mut slices: Vec<&[u8]> = Vec::with_capacity(3);
-    if n >= 262_144 {
+    if n >= 524_288 {
+        let sl = 131_072usize; // 64K пикселей >= 32 строки даже при w = 2048
+        for frac in [1usize, 2, 3] {
+            let off = ((n * frac / 4).saturating_sub(sl / 2).min(n - sl)) & !1;
+            slices.push(&data[off..off + sl]);
+        }
+    } else if n >= 262_144 {
         let sl = 65_536usize;
         for frac in [1usize, 2, 3] {
             let off = ((n * frac / 4).saturating_sub(sl / 2).min(n - sl)) & !1;
@@ -1153,27 +1159,59 @@ fn choose_img16_2d_plan(data: &[u8]) -> Option<(Img16Candidate, Option<Img16Cand
         slices.push(&data[off..off + sl]);
     }
 
-    let mut scored: Vec<(usize, Img16Candidate)> = Vec::with_capacity(cands.len());
-    for cand in cands {
+    let score_cand = |cand: Img16Candidate| -> Option<usize> {
         let mut total_sz = 0usize;
         for &sample in &slices {
             if is_cancelled() {
                 return None;
             }
-            let enc = img16_2d_planar_encode(sample, cand.is_be, cand.predictor, cand.width);
-            let (bwt, primary) = bwt_encode(&enc);
-            if is_cancelled() {
-                return None;
+            if cand.is_v2 {
+                let p = crate::ns_img2d::encode_img16_v2_payload(
+                    sample,
+                    cand.is_be,
+                    cand.predictor,
+                    cand.width,
+                    cand.phase_shift,
+                )?;
+                total_sz += p.len();
+            } else {
+                let enc = img16_2d_planar_encode(sample, cand.is_be, cand.predictor, cand.width);
+                let (bwt, primary) = bwt_encode(&enc);
+                if is_cancelled() {
+                    return None;
+                }
+                total_sz += encode_bwt_ns_v32_payload(&bwt, primary, &[], 2).len();
             }
-            total_sz += encode_bwt_ns_v32_payload(&bwt, primary, &[], 2).len();
         }
-        scored.push((total_sz, cand));
+        Some(total_sz)
+    };
+
+    // 1. Быстро оцениваем все v2-кандидаты (10–15 мс каждый) и находим лучшую ширину
+    let mut scored: Vec<(usize, Img16Candidate)> = Vec::with_capacity(cands.len());
+    for &cand in &cands {
+        if cand.is_v2 {
+            let sz = score_cand(cand)?;
+            scored.push((sz, cand));
+        }
+    }
+    scored.sort_by_key(|&(sz, _)| sz);
+    let best_v2_width = scored.first().map(|&(_, c)| c.width).unwrap_or(1);
+
+    // 2. Оцениваем v1 (BWT-NS) только для лучшей ширины (и 1D W) как страховку от регрессий на таблицах
+    for &cand in &cands {
+        if !cand.is_v2 && (cand.width == best_v2_width || cand.width == 1) {
+            let sz = score_cand(cand)?;
+            scored.push((sz, cand));
+        }
+    }
+    if scored.is_empty() {
+        return None;
     }
     scored.sort_by_key(|&(sz, _)| sz);
     let (best_sz, best_cand) = scored[0];
     let runner_up = if scored.len() >= 2
         && n <= 16 * 1024 * 1024
-        && scored[1].0.saturating_mul(100) <= best_sz.saturating_mul(104)
+        && scored[1].0.saturating_mul(1000) <= best_sz.saturating_mul(1025)
     {
         Some(scored[1].1)
     } else {
@@ -1182,11 +1220,21 @@ fn choose_img16_2d_plan(data: &[u8]) -> Option<(Img16Candidate, Option<Img16Cand
     Some((best_cand, runner_up))
 }
 
-/// Кодирует блок 16-битного изображения (`mode = 16`, `NS-Img2D`):
-/// `[flags: u8] [width: u16 LE] [вложенный BWT-NS блок]`.
+/// Кодирует блок 16-битного изображения (`mode = 16`, `NS-Img2D` v1 или v2):
+/// - v1 (`flags & 0x08 == 0`): `[flags: u8] [width: u16 LE] [вложенный BWT-NS блок]`.
+/// - v2 (`flags & 0x08 != 0`): `[flags: u8] [width: u16 LE] [opt phase/tail] [2D RangeCoder]`.
 fn encode_img16_2d_payload(data: &[u8], cand: Img16Candidate, num_rays: usize) -> Option<Vec<u8>> {
     if is_cancelled() {
         return None;
+    }
+    if cand.is_v2 {
+        return crate::ns_img2d::encode_img16_v2_payload(
+            data,
+            cand.is_be,
+            cand.predictor,
+            cand.width,
+            cand.phase_shift,
+        );
     }
     let transformed = img16_2d_planar_encode(data, cand.is_be, cand.predictor, cand.width);
     let (bwt, primary, anchors) = bwt_encode_anchors(&transformed);
@@ -1212,6 +1260,9 @@ fn decompress_block_img16_2d(data: &[u8], pos: &mut usize, orig_n: usize) -> Res
     let flags = data[*pos];
     let width = u16::from_le_bytes([data[*pos + 1], data[*pos + 2]]);
     *pos += 3;
+    if (flags & crate::ns_img2d::IMG16_V2_FLAG) != 0 {
+        return crate::ns_img2d::decode_img16_v2_payload(flags, width, data, pos, orig_n);
+    }
     if (flags & !0x07) != 0 {
         return Err(format!("Неизвестные флаги NS-Img2D: 0x{:02x}", flags));
     }
@@ -1532,16 +1583,39 @@ fn compress_block_mode(
                     }
                 }
 
-                // NS-Img2D (mode = 16): 2D-префильтр для 16-битных изображений (LE/BE + MED/AVG/W + ZigZag + Planar)
+                // NS-Img2D (mode = 16): v2 2D-контекстный кодер (ADAP/AVG/MED) или v1 BWT-NS fallback
                 let mut skip_regular_bwt = false;
                 if let Some((img_primary, img_alt)) = img16_plan {
-                    for img_cand in [Some(img_primary), img_alt].into_iter().flatten() {
-                        if let Some(p_img) = encode_img16_2d_payload(data, img_cand, num_rays) {
+                    let is_2d_pred = |c: Img16Candidate| -> bool {
+                        if c.is_v2 {
+                            c.predictor != crate::ns_img2d::IMG16_V2_PRED_W
+                        } else {
+                            c.predictor != IMG16_PRED_W
+                        }
+                    };
+                    let results: Vec<(Img16Candidate, Option<Vec<u8>>)> = match (img_alt, allow_inner_par) {
+                        (Some(alt), true) => {
+                            let par_rays = (num_rays / 2).max(1);
+                            std::thread::scope(|sc| {
+                                let h_alt = sc.spawn(move || encode_img16_2d_payload(data, alt, par_rays));
+                                let r_prim = encode_img16_2d_payload(data, img_primary, par_rays);
+                                let r_alt = h_alt.join().unwrap_or(None);
+                                vec![(img_primary, r_prim), (alt, r_alt)]
+                            })
+                        }
+                        _ => [Some(img_primary), img_alt]
+                            .into_iter()
+                            .flatten()
+                            .map(|c| (c, encode_img16_2d_payload(data, c, num_rays)))
+                            .collect(),
+                    };
+                    for (img_cand, p_opt) in results {
+                        if let Some(p_img) = p_opt {
                             if p_img.len() < best_len {
                                 best_mode = 16;
                                 best_len = p_img.len();
                                 best_owned = Some(p_img);
-                                if img_cand.predictor != IMG16_PRED_W {
+                                if is_2d_pred(img_cand) {
                                     skip_regular_bwt = true;
                                 }
                             }
@@ -3810,16 +3884,27 @@ mod bwt_ns_v3_tests {
         let (plan, _) = choose_img16_2d_plan(&mr_sim).expect("should detect 16-bit 2D BE image");
         assert!(plan.is_be, "expected BE detection");
         assert_eq!(plan.width as usize, w_mr, "expected width=512, got {}", plan.width);
-        assert_ne!(plan.predictor, IMG16_PRED_W, "expected 2D predictor (MED/AVG)");
+        let is_2d = if plan.is_v2 {
+            plan.predictor != crate::ns_img2d::IMG16_V2_PRED_W
+        } else {
+            plan.predictor != IMG16_PRED_W
+        };
+        assert!(is_2d, "expected 2D predictor (ADAP/MED/AVG), got {:?}", plan);
 
         let (comp_norm, _) = compress_bytes_with_progress(&mr_sim, CompressMode::Auto, 4 * 1024 * 1024, |_, _, _, _| {});
         let dec_norm = decompress_bytes_with_progress(&comp_norm, |_, _, _, _| {}).expect("normal decompress failed");
         assert_eq!(dec_norm, mr_sim);
 
-        // Проверяем, что mode=16 реально использован и сильно лучше 1D W-дельты
+        // Проверяем, что mode=16 реально использован и сильно лучше 1D W-дельты (v1)
         let p_1d = encode_img16_2d_payload(
             &mr_sim,
-            Img16Candidate { is_be: true, predictor: IMG16_PRED_W, width: 1 },
+            Img16Candidate {
+                is_be: true,
+                predictor: IMG16_PRED_W,
+                width: 1,
+                is_v2: false,
+                phase_shift: false,
+            },
             1,
         )
         .unwrap();

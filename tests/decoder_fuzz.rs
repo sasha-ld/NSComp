@@ -121,6 +121,14 @@ fn fuzz_mutated_valid_ns12_payloads_all_modes() {
         sample_records.extend_from_slice(b"RECORD_FIELD_FIXED20");
     }
 
+    let mut sample_img16 = Vec::with_capacity(128 * 160 * 2);
+    for y in 0..160u32 {
+        for x in 0..128u32 {
+            let v = ((4000 + x * 17 + y * 23 + ((x ^ y) & 15)) & 0xFFFF) as u16;
+            sample_img16.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
     let corpora: &[(&[u8], CompressMode)] = &[
         (&sample_ascii, CompressMode::Fast),
         (&sample_ascii, CompressMode::Auto),
@@ -130,6 +138,7 @@ fn fuzz_mutated_valid_ns12_payloads_all_modes() {
         (&sample_records, CompressMode::Auto),
         (&sample_records, CompressMode::Ultra),
         (&sample_records, CompressMode::Lzp),
+        (&sample_img16, CompressMode::Auto),
     ];
 
     for (src, mode) in corpora {

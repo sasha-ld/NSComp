@@ -243,6 +243,8 @@ pub(crate) struct Img16Candidate {
     pub is_be: bool,
     pub predictor: u8,
     pub width: u16,
+    pub is_v2: bool,
+    pub phase_shift: bool,
 }
 
 #[inline(always)]
@@ -383,49 +385,72 @@ pub(crate) fn img16_2d_planar_decode(data: &[u8], is_be: bool, predictor: u8, wi
     out
 }
 
-/// Детектирует 16-битное изображение (LE или BE) и возвращает короткий список кандидатов `(is_be, predictor, width)`
-/// для окончательного выбора на выборке через `BWT-NS`.
+/// Детектирует 16-битное изображение (LE или BE, с опциональным 1-байтовым сдвигом фазы)
+/// и возвращает короткий список кандидатов для окончательного выбора на срезах.
 pub(crate) fn detect_img16_2d_candidates(data: &[u8]) -> Vec<Img16Candidate> {
+    use crate::ns_img2d::{IMG16_V2_PRED_ADAP, IMG16_V2_PRED_AVG, IMG16_V2_PRED_MED, IMG16_V2_PRED_W};
+
     let n = data.len();
     if n < 32_768 {
         return Vec::new();
     }
-    // 1. Быстрая проверка 16-битной плавности для LE и BE на 64 КиБ выборке
-    let sl0 = n.min(65_536) & !1;
-    let off0 = ((n - sl0) / 2) & !1;
-    let s0 = &data[off0..off0 + sl0];
-    let h_raw = byte_order0_entropy(s0);
-    let h_s2 = stride_delta_entropy(s0, 2);
-    let pairs0 = sl0 / 2;
-
-    let mut best_endian: Option<(bool, f64)> = None;
-    for &is_be in &[false, true] {
-        let enc = img16_2d_planar_encode(s0, is_be, IMG16_PRED_W, 1);
-        let h_d16 = byte_order0_entropy(&enc);
-        let h_hi = byte_order0_entropy(&enc[..pairs0]);
-        let h_lo = byte_order0_entropy(&enc[pairs0..]);
-        if h_d16 + 0.55 < h_raw && h_d16 <= h_s2 + 0.15 && h_hi + 0.90 < h_lo {
-            if best_endian.is_none_or(|(_, bh)| h_d16 < bh) {
-                best_endian = Some((is_be, h_d16));
+    // 1. Быстрая проверка 16-битной плавности для LE/BE и phase_shift (0 или 1 байт) на 64 КиБ выборке
+    let mut best_endian: Option<(bool, bool, f64)> = None;
+    for &phase_shift in &[false, true] {
+        let shift = usize::from(phase_shift);
+        let body = &data[shift..];
+        let sl0 = body.len().min(65_536) & !1;
+        if sl0 < 16_384 {
+            continue;
+        }
+        let off0 = ((body.len() - sl0) / 2) & !1;
+        let s0 = &body[off0..off0 + sl0];
+        let h_raw = byte_order0_entropy(s0);
+        let h_s2 = stride_delta_entropy(s0, 2);
+        let pairs0 = sl0 / 2;
+        for &is_be in &[false, true] {
+            let enc = img16_2d_planar_encode(s0, is_be, IMG16_PRED_W, 1);
+            let h_d16 = byte_order0_entropy(&enc);
+            let h_hi = byte_order0_entropy(&enc[..pairs0]);
+            let h_lo = byte_order0_entropy(&enc[pairs0..]);
+            // Небольшой штраф (+0.08) на phase_shift=true, чтобы при равной энтропии всегда выбирать phase_shift=false
+            let score = h_d16 + if phase_shift { 0.08 } else { 0.0 };
+            if h_d16 + 0.55 < h_raw && h_d16 <= h_s2 + 0.15 && h_hi + 0.90 < h_lo {
+                if best_endian.is_none_or(|(_, _, bh)| score < bh) {
+                    best_endian = Some((is_be, phase_shift, score));
+                }
             }
         }
     }
-    let Some((is_be, _)) = best_endian else {
+    let Some((is_be, phase_shift, _)) = best_endian else {
         return Vec::new();
     };
 
+    let body = &data[usize::from(phase_shift)..];
     // 2. Поиск ширины строки W (64..=4096) автокорреляцией SAD на непрерывном фрагменте до 256 КиБ
-    let sl = n.min(262_144) & !1;
-    let off = ((n - sl) / 2) & !1;
-    let sample = &data[off..off + sl];
+    let sl = body.len().min(262_144) & !1;
+    let off = ((body.len() - sl) / 2) & !1;
+    let sample = &body[off..off + sl];
     let num_pix = sl / 2;
     let max_w = (num_pix / 8).min(4096);
     if max_w < 64 {
-        return vec![Img16Candidate {
+        let mut out = vec![Img16Candidate {
             is_be,
-            predictor: IMG16_PRED_W,
+            predictor: IMG16_V2_PRED_W,
             width: 1,
+            is_v2: true,
+            phase_shift,
         }];
+        if !phase_shift {
+            out.push(Img16Candidate {
+                is_be,
+                predictor: IMG16_PRED_W,
+                width: 1,
+                is_v2: false,
+                phase_shift: false,
+            });
+        }
+        return out;
     }
 
     let mut pix = Vec::with_capacity(num_pix);
@@ -442,11 +467,23 @@ pub(crate) fn detect_img16_2d_candidates(data: &[u8]) -> Vec<Img16Candidate> {
     // Выбираем до 2048 равномерных опорных позиций >= max_w + 1
     let start_p = max_w + 1;
     if num_pix <= start_p + 64 {
-        return vec![Img16Candidate {
+        let mut out = vec![Img16Candidate {
             is_be,
-            predictor: IMG16_PRED_W,
+            predictor: IMG16_V2_PRED_W,
             width: 1,
+            is_v2: true,
+            phase_shift,
         }];
+        if !phase_shift {
+            out.push(Img16Candidate {
+                is_be,
+                predictor: IMG16_PRED_W,
+                width: 1,
+                is_v2: false,
+                phase_shift: false,
+            });
+        }
+        return out;
     }
     let usable = num_pix - start_p;
     let n_pts = usable.min(2048);
@@ -477,14 +514,26 @@ pub(crate) fn detect_img16_2d_candidates(data: &[u8]) -> Vec<Img16Candidate> {
     }
     let avg_dx = (sum_dx / ((max_w - 64 + 1) as u64)).max(1);
 
-    // Ищем также самый острый локальный провал в sads_pix относительно соседей (w-6, w+6),
-    // что полностью инвариантно к монотонному 1D-тренду малых w.
+    // Ищем самый острый локальный провал в sads_pix относительно соседей (узкий ±6 и широкий ±24),
+    // что ловит и резкие 2D-кадры (mr), и широкие размытые рентгеновские снимки (x-ray).
+    let dip_ratio_at = |w: usize| -> u64 {
+        let mut best_r = 1000u64;
+        if w >= 70 && w + 6 <= max_w {
+            let bg6 = ((sads_pix[w - 6] + sads_pix[w + 6]) / 2).max(1);
+            best_r = best_r.min(sads_pix[w].saturating_mul(1000) / bg6);
+        }
+        if w >= 88 && w + 24 <= max_w {
+            let bg24 = ((sads_pix[w - 24] + sads_pix[w + 24]) / 2).max(1);
+            best_r = best_r.min(sads_pix[w].saturating_mul(1000) / bg24);
+        }
+        best_r
+    };
+
     let mut best_w_dip = 0usize;
     let mut best_dip_ratio = 1000u64;
     if max_w >= 80 {
         for w in 70..=(max_w - 6) {
-            let bg = ((sads_pix[w - 6] + sads_pix[w + 6]) / 2).max(1);
-            let ratio = sads_pix[w].saturating_mul(1000) / bg;
+            let ratio = dip_ratio_at(w);
             if ratio < best_dip_ratio {
                 best_dip_ratio = ratio;
                 best_w_dip = w;
@@ -495,7 +544,7 @@ pub(crate) fn detect_img16_2d_candidates(data: &[u8]) -> Vec<Img16Candidate> {
     let refine_div = |bw: usize, table: &[u64]| -> usize {
         let mut cw = bw;
         let base = table[bw];
-        for div in [4usize, 3, 2] {
+        for div in [5usize, 4, 3, 2] {
             if bw % div == 0 {
                 let sub = bw / div;
                 if sub >= 64 && table[sub] * 100 <= base * 105 {
@@ -513,14 +562,12 @@ pub(crate) fn detect_img16_2d_candidates(data: &[u8]) -> Vec<Img16Candidate> {
         chosen_widths.push(cw as u16);
     }
     if best_w_dip >= 70 && best_dip_ratio < 950 {
-        // Проверяем делители для dip по локальной глубине провала
         let mut cw = best_w_dip;
-        for div in [4usize, 3, 2] {
+        for div in [5usize, 4, 3, 2] {
             if best_w_dip % div == 0 {
                 let sub = best_w_dip / div;
                 if sub >= 70 && sub + 6 <= max_w {
-                    let bg = ((sads_pix[sub - 6] + sads_pix[sub + 6]) / 2).max(1);
-                    let r_sub = sads_pix[sub].saturating_mul(1000) / bg;
+                    let r_sub = dip_ratio_at(sub);
                     if r_sub <= best_dip_ratio + 25 {
                         cw = sub;
                         break;
@@ -535,24 +582,64 @@ pub(crate) fn detect_img16_2d_candidates(data: &[u8]) -> Vec<Img16Candidate> {
 
     let mut cands = Vec::new();
     for w in chosen_widths {
+        // v2: 2D-контекстный Range Coder (ADAP / AVG / MED)
         cands.push(Img16Candidate {
             is_be,
-            predictor: IMG16_PRED_MED,
+            predictor: IMG16_V2_PRED_ADAP,
             width: w,
+            is_v2: true,
+            phase_shift,
         });
         cands.push(Img16Candidate {
             is_be,
-            predictor: IMG16_PRED_AVG,
+            predictor: IMG16_V2_PRED_AVG,
             width: w,
+            is_v2: true,
+            phase_shift,
         });
+        cands.push(Img16Candidate {
+            is_be,
+            predictor: IMG16_V2_PRED_MED,
+            width: w,
+            is_v2: true,
+            phase_shift,
+        });
+        // v1: BWT-NS fallback для гарантии отсутствия регрессий на повторяющихся 16-битных таблицах
+        if !phase_shift {
+            cands.push(Img16Candidate {
+                is_be,
+                predictor: IMG16_PRED_MED,
+                width: w,
+                is_v2: false,
+                phase_shift: false,
+            });
+            cands.push(Img16Candidate {
+                is_be,
+                predictor: IMG16_PRED_AVG,
+                width: w,
+                is_v2: false,
+                phase_shift: false,
+            });
+        }
     }
 
-    // Всегда добавляем 1D W-дельту в выбранном endianness (важно, если BE лучше LE или 2D слабый)
+    // Всегда добавляем 1D W-дельту (v2 и v1)
     cands.push(Img16Candidate {
         is_be,
-        predictor: IMG16_PRED_W,
+        predictor: IMG16_V2_PRED_W,
         width: 1,
+        is_v2: true,
+        phase_shift,
     });
+    if !phase_shift {
+        cands.push(Img16Candidate {
+            is_be,
+            predictor: IMG16_PRED_W,
+            width: 1,
+            is_v2: false,
+            phase_shift: false,
+        });
+    }
     cands
 }
 

@@ -6,6 +6,7 @@ pub mod codec;
 pub(crate) mod entropy;
 pub(crate) mod lrm;
 pub(crate) mod lz_dp;
+pub(crate) mod ns_img2d;
 pub(crate) mod ns_text;
 pub(crate) mod precomp;
 pub(crate) mod prefilters;

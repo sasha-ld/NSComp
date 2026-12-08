@@ -134,7 +134,7 @@ In `Ultra` mode, `NS-CM v2` (backward-compatible with `v0.35.0` `NS-CM v1`) comp
 - **`NS-Text v2` (`mode = 12`):** bijective dynamic word prefilter supporting:
   - `MODE_ASCII (0)` & `MODE_ASCII_V2 (2)` (`64 Tier-1 + 7 560 Tier-2 + up to 31 752 Tier-3`, isolated from `0x00..=0x7F`),
   - `MODE_CYRILLIC (1)` & `MODE_CYRILLIC_V2 (3)` (`24 Tier-1 + 4 284 Tier-2 + up to 31 752 Tier-3` + Cyrillic `CAP_BYTE` TitleCase).
-- **`NS-Img2D` (`mode = 16`):** auto-detects 16-bit LE/BE imagery and row width (`64..=4096`), evaluates `MED(W,N,NW)`, `AVG(W,N)`, and `W` predictors + ZigZag + 2-plane layout before `BWT-NS`.
+- **`NS-Img2D v2` (`mode = 16`, backward-compatible with v1):** auto-detects 16-bit LE/BE imagery, optional 1-byte odd-header `phase_shift`, and row width (`64..=4096` via narrow `±6` and wide `±24` SAD dip ratios). Selects on 3 slices between `v2` direct 2D-context Range Coder (`ADAP` 7-subpredictor Gauss–Markov weighted predictor `W/N/AVG/Planar/MED/SmoothGrad/AVG4` + bias correction, `AVG`, `MED`, `W`, 24-bin 2D EMA noise-energy estimator, 5-bit hybrid magnitude tree + adaptive mantissa) and `v1` `Planar → BWT-NS` fallback.
 - **`NS-GGUF` (`mode = 9`):** self-detecting 3-point phase-verified block codec for quantized LLM weights across all multi-GB chunks without requiring a `"GGUF"` header:
   - `Q4_K` (144 B), `Q5_K` (176 B), `Q6_K` (210 B), `Q8_0` (34 B, sign+magnitude), `IQ4_XS` (136 B).
 - **Entropy Coding:** shared 64-bit adaptive binary Range Coder with `DualProb16`, `AdapProb` (count-adaptive 2-shift), `StateMap`, `Q20 LogMix`, and 17-point `SSE` (`0` bytes of frequency tables in file).
@@ -169,6 +169,6 @@ Block modes:
 - Header: `"NSCA"` (4 B) + `flags` (1 B: `FLAG_CHUNKED | FLAG_ENCRYPTED`) + optional `salt`/`nonce_base` (28 B) + `toc_offset` (`u64` LE) + `chunk_count` (`u32` LE).
 - Chunks: sequence of `[chunk_len: u32 LE][NS12 payload (or ChaCha20-Poly1305 ciphertext)]` enabling `< 1 ms` selective seek extraction.
 - Footer TOC: compressed (and optionally encrypted with nonce `u64::MAX`) entry table storing `path`, `is_dir`, `size`, `mtime`, `crc32`, and `(chunk_idx, chunk_offset)`.
-- **Append (`nscomp u`):** unencrypted archives append new chunks in-place at `old_toc_offset` with full rollback on error; encrypted archives re-encrypt existing compressed chunks under a fresh random `(salt, nonce_base)` atomically so nonces are never reused.
+- **Append (`nscomp u`):** unencrypted archives append new chunks in-place at `old_toc_offset` (`O(new data)`) with rollback on error/cancel (not crash-atomic under sudden `SIGKILL`/power loss mid-write); encrypted archives atomically re-encrypt existing compressed chunks under a fresh random `(salt, nonce_base)` without recompression (`O(total archive size)` I/O + ChaCha20) so nonces are never reused.
 - **Multi-Volume Split (`-v MB`):** byte-level split into `<out>.001`, `<out>.002`, ..., `<out>.999`, transparently readable with full random `Seek` across volumes by `l`, `x`, and `test`.
 - Integrity & safety: strict trailing-byte rejection, RangeDecoder EOF overrun protection, varint overflow rejection, path-traversal protection, and atomic transactional extraction with rollback.

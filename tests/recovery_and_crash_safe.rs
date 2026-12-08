@@ -416,3 +416,100 @@ fn multivolume_encrypted_archive_with_rr_repairs_in_place() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tiny_and_empty_archives_with_rr_repair_and_safe_append() {
+    let dir = temp_dir("rr_tiny_empty");
+    let empty_file = dir.join("empty.txt");
+    let tiny_file = dir.join("tiny.txt");
+    let extra_file = dir.join("extra.txt");
+    fs::write(&empty_file, b"").unwrap();
+    fs::write(&tiny_file, b"tiny-nsrr!").unwrap();
+    fs::write(&extra_file, b"hello").unwrap();
+
+    // 1. Архив из одного 0-байтного файла с -rr 3%
+    let arc_empty = dir.join("empty_rr.nsc");
+    create_nsc_archive_with_recovery(
+        &[empty_file.clone()],
+        &arc_empty,
+        CompressMode::Auto,
+        256 * 1024,
+        None,
+        Some(3),
+        |_, _, _, _| {},
+    )
+    .unwrap();
+    let orig_empty = fs::read(&arc_empty).unwrap();
+    let info_empty = list_any_archive(&arc_empty, None).unwrap();
+    assert!(info_empty.format.contains("RR 3%"), "unexpected format: {}", info_empty.format);
+    assert_eq!(info_empty.entries.len(), 1);
+    assert_eq!(info_empty.entries[0].size, 0);
+
+    // Портим заголовок NSCA и футер NSRR на крошечном архиве (сектор 256 Б, 1 полоса)
+    let mut dmg_empty = orig_empty.clone();
+    for b in &mut dmg_empty[0..16] {
+        *b ^= 0xFF;
+    }
+    let end_e = dmg_empty.len();
+    for b in &mut dmg_empty[end_e - 24..end_e] {
+        *b = 0x55;
+    }
+    fs::write(&arc_empty, &dmg_empty).unwrap();
+    assert!(list_any_archive(&arc_empty, None).is_err());
+
+    let rep_empty = repair_nsc_archive(&arc_empty).expect("empty-file RR repair must succeed");
+    assert!(rep_empty.had_recovery_record);
+    assert!(rep_empty.verified_ok);
+    assert!(rep_empty.repaired_data_sectors >= 1);
+    assert!(rep_empty.repaired_metadata);
+    assert_eq!(fs::read(&arc_empty).unwrap(), orig_empty);
+
+    let out_empty = dir.join("out_empty");
+    extract_any_archive(&arc_empty, &out_empty, None, |_, _, _, _| {}).unwrap();
+    assert_eq!(fs::read(out_empty.join("empty.txt")).unwrap(), b"");
+    test_any_archive(&arc_empty, None, |_, _, _, _| {}).unwrap();
+
+    // 2. Крошечный файл (10 байт) + -rr 5% + u --safe + повреждение + ремонт + проверка
+    let arc_tiny = dir.join("tiny_rr.nsc");
+    create_nsc_archive_with_recovery(
+        &[tiny_file.clone()],
+        &arc_tiny,
+        CompressMode::Auto,
+        256 * 1024,
+        None,
+        Some(5),
+        |_, _, _, _| {},
+    )
+    .unwrap();
+    append_to_nsc_archive_with_options(
+        &arc_tiny,
+        &[extra_file.clone()],
+        CompressMode::Auto,
+        256 * 1024,
+        None,
+        true,
+        |_, _, _, _| {},
+    )
+    .unwrap();
+    let orig_tiny = fs::read(&arc_tiny).unwrap();
+
+    let mut dmg_tiny = orig_tiny.clone();
+    dmg_tiny[0] ^= 0xAA;
+    let idx = 40.min(dmg_tiny.len() - 1);
+    dmg_tiny[idx] ^= 0x55;
+    fs::write(&arc_tiny, &dmg_tiny).unwrap();
+    assert!(test_any_archive(&arc_tiny, None, |_, _, _, _| {}).is_err());
+
+    let rep_tiny = repair_nsc_archive(&arc_tiny).expect("tiny+safe-append RR repair must succeed");
+    assert!(rep_tiny.verified_ok);
+    assert!(rep_tiny.repaired_data_sectors >= 1);
+    assert_eq!(fs::read(&arc_tiny).unwrap(), orig_tiny);
+
+    let out_tiny = dir.join("out_tiny");
+    extract_any_archive(&arc_tiny, &out_tiny, None, |_, _, _, _| {}).unwrap();
+    assert_eq!(fs::read(out_tiny.join("tiny.txt")).unwrap(), b"tiny-nsrr!");
+    assert_eq!(fs::read(out_tiny.join("extra.txt")).unwrap(), b"hello");
+    test_any_archive(&arc_tiny, None, |_, _, _, _| {}).unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
+}

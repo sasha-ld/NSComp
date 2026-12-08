@@ -158,8 +158,8 @@ In `Ultra` mode, `NS-CM v3` (backward-compatible with `v0.35.0` `NS-CM v1`) comp
 Block modes:
 - `0` = RAW, `2` = LZP, `4` = BT4 LZ-DualProb (`GetOptimum`), `5` = x86-64 BCJ-Planar, `6` = ARM64 BCJ-Planar,
 - `7` / `8` = BWT-NS v3.1 (1-Way / Multi-Ray), `10` / `11` = BWT-NS v3.2, `13` / `14` = BWT-NS v4 (1-Way / Multi-Ray),
-- `9` = NS-GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS`), `12` = NS-Text v2 (`→ BWT-NS` or `→ NS-CM v2`),
-- `15` = NS-CM v1/v2 (single or 2-stripe), `16` = NS-Img2D.
+- `9` = NS-GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS`), `12` = NS-Text v2 (`→ BWT-NS` or `→ NS-CM v2/v3`),
+- `15` = NS-CM v1/v2/v3 (single or 2-stripe), `16` = NS-Img2D v1/v2.
 
 ### `NS1F` Framed Single-File / Pipe Stream
 - Used automatically by `nscomp c`/`d` for `stdin`/`stdout` (`-`) and single files `> 256 MiB` to keep RAM bounded:
@@ -171,7 +171,7 @@ Block modes:
 - Header: `"NSCA"` (4 B) + `flags` (1 B: `FLAG_CHUNKED (2) | FLAG_ENCRYPTED (1) | FLAG_RECOVERY (4)`) + optional `salt`/`nonce_base` (28 B) + `toc_offset` (`u64` LE) + `chunk_count` (`u32` LE).
 - Chunks: sequence of `[chunk_len: u32 LE][NS12 payload (or ChaCha20-Poly1305 ciphertext)]` enabling `< 1 ms` selective seek extraction.
 - Footer TOC: compressed (and optionally encrypted with nonce `u64::MAX`) entry table storing `path`, `is_dir`, `size`, `mtime`, `crc32`, and `(chunk_idx, chunk_offset)`.
-- **Recovery Record (`-rr [1..10]`, `NSRR` trailer, `nscomp r`):** systematic **Cauchy Reed–Solomon over `GF(2^8)`** (`0x11D`, interleaved groups of up to 64 stripes, 256/1024/4096 B sectors, duplicated 48 B `NSRR` headers + duplicated per-sector CRC32 erasure tables + full-archive CRC32 verification). Repairs bit flips, bad sectors, and contiguous burst damage across the NSCA header, chunks, and TOC — including encrypted archives without requiring the password — while keeping RAM bounded (`<= 10 MiB`).
+- **Recovery Record (`-rr [1..10]`, `NSRR` trailer, `nscomp r`):** systematic **Cauchy Reed–Solomon over `GF(2^8)`** (`0x11D`, interleaved groups of up to `S <= 64` stripes, `m = ceil(223 * rr_pct / 100).clamp(2, 32)` parity sectors per stripe, 256/1024/4096 B sectors, duplicated 48 B `NSRR` headers + duplicated per-sector CRC32 erasure tables + full-archive CRC32 verification). Repairs bit flips, bad sectors, and contiguous burst damage (up to `m` sectors per stripe, i.e. `S × m` consecutive sectors per group) across the NSCA header, chunks, and TOC — including encrypted archives without requiring the password and split `.001/.002/...` volumes in-place — while keeping RAM bounded (`<= 10 MiB`). If only the `NSRR` tail is damaged, `l`/`x`/`t` remain readable while `nscomp r` repairs the metadata.
 - **Crash-Safe Append (`nscomp u`):** unencrypted archives write a durable `NSCJ` Write-Ahead Rollback Journal (`<archive>.nscomp-journal`, storing old header + old tail with CRC32 + `sync_all`) before appending in-place at `old_toc_offset` (`O(new data)`); if killed by `SIGKILL`/power loss at any point, `nscomp r` rolls back the archive bit-for-bit. Passing `--safe` uses atomic temp-file replacement without in-place writes. Encrypted archives atomically re-encrypt existing compressed chunks under a fresh random `(salt, nonce_base)` without recompression (`O(total archive size)` I/O + ChaCha20) so nonces are never reused. Existing `NSRR` Recovery Records are automatically regenerated after append.
-- **Multi-Volume Split (`-v MB`):** byte-level split into `<out>.001`, `<out>.002`, ..., `<out>.999`, transparently readable with full random `Seek` across volumes by `l`, `x`, and `test`.
+- **Multi-Volume Split (`-v MB`):** byte-level split into `<out>.001`, `<out>.002`, ..., `<out>.999`, transparently readable with full random `Seek` across volumes by `l`, `t`, `x`, and in-place `r` (when `-rr` is present).
 - Integrity & safety: strict trailing-byte rejection, RangeDecoder EOF overrun protection, varint overflow rejection, path-traversal protection, and atomic transactional extraction with rollback.

@@ -470,27 +470,69 @@ fn encode_bwt_ns_v3_wrapped_cap(
 const BCJ_SAMPLE_MARGIN_AUTO_PCT: usize = 112;
 const BCJ_SAMPLE_MARGIN_ULTRA_PCT: usize = 118;
 
-fn bcj_planar_candidate_promising(data: &[u8], is_arm64: bool, lz_level: u8, margin_pct: usize) -> bool {
-    let n = data.len();
-    if n < LZ_SAMPLE_MIN_BLOCK {
-        return true;
-    }
-    if is_cancelled() {
-        return false;
-    }
-    let mut sample = Vec::with_capacity(2 * LZ_SAMPLE_PART);
-    for k in [1usize, 2] {
-        let start = (((n / 3) * k) - LZ_SAMPLE_PART / 2) & !3;
-        sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
-    }
-    let lz_len = encode_lz_dp_payload_level(&sample, lz_level).len();
-    if is_cancelled() {
-        return false;
-    }
-    let bcj_len = if is_arm64 {
-        encode_arm64_bcj_planar_payload(&sample).len()
+#[inline]
+fn sample_part_len(n: usize, is_ultra: bool) -> Option<usize> {
+    if is_ultra {
+        if n >= LZ_SAMPLE_MIN_BLOCK { Some(LZ_SAMPLE_PART) } else { None }
+    } else if n >= LZ_SAMPLE_MIN_BLOCK {
+        Some(128 * 1024)
+    } else if n >= 512 * 1024 {
+        Some(64 * 1024)
     } else {
-        encode_bcj_planar_bwt_ns_payload(&sample).len()
+        None
+    }
+}
+
+fn build_two_slice_sample(data: &[u8], part: usize, align_mask: usize) -> Vec<u8> {
+    let n = data.len();
+    let mut sample = Vec::with_capacity(2 * part);
+    for k in [1usize, 2] {
+        let start = (((n / 3) * k).saturating_sub(part / 2).min(n - part)) & !align_mask;
+        sample.extend_from_slice(&data[start..start + part]);
+    }
+    sample
+}
+
+fn bcj_planar_candidate_promising(
+    data: &[u8],
+    is_arm64: bool,
+    lz_level: u8,
+    margin_pct: usize,
+    allow_inner_par: bool,
+) -> bool {
+    let is_ultra = lz_level >= 2;
+    let Some(part) = sample_part_len(data.len(), is_ultra) else {
+        return true;
+    };
+    if is_cancelled() {
+        return false;
+    }
+    let sample = build_two_slice_sample(data, part, 3);
+    let (lz_len, bcj_len) = if allow_inner_par {
+        std::thread::scope(|sc| {
+            let s_ref = sample.as_slice();
+            let h_bcj = sc.spawn(move || {
+                if is_arm64 {
+                    encode_arm64_bcj_planar_payload(s_ref).len()
+                } else {
+                    encode_bcj_planar_bwt_ns_payload(s_ref).len()
+                }
+            });
+            let lz_l = encode_lz_dp_payload_level(s_ref, lz_level).len();
+            let bcj_l = h_bcj.join().unwrap_or(usize::MAX);
+            (lz_l, bcj_l)
+        })
+    } else {
+        let lz_l = encode_lz_dp_payload_level(&sample, lz_level).len();
+        if is_cancelled() {
+            return false;
+        }
+        let bcj_l = if is_arm64 {
+            encode_arm64_bcj_planar_payload(&sample).len()
+        } else {
+            encode_bcj_planar_bwt_ns_payload(&sample).len()
+        };
+        (lz_l, bcj_l)
     };
     if is_cancelled() {
         return false;
@@ -857,57 +899,65 @@ const LZ_SAMPLE_MARGIN_AUTO_PCT: usize = 107;
 const LZ_SAMPLE_MARGIN_ULTRA_PCT: usize = 112;
 const LZ_SAMPLE_MARGIN_ULTRA_NSTEXT_PCT: usize = 108;
 
-fn lz_dp_candidate_promising(data: &[u8], lz_level: u8, margin_pct: usize, check_ns_text: bool) -> bool {
-    let n = data.len();
-    if n < LZ_SAMPLE_MIN_BLOCK {
+fn lz_dp_candidate_promising(
+    data: &[u8],
+    lz_level: u8,
+    margin_pct: usize,
+    check_ns_text: bool,
+    cached_sample_ns: Option<(usize, usize)>,
+) -> bool {
+    let is_ultra = lz_level >= 2;
+    let Some(part) = sample_part_len(data.len(), is_ultra) else {
         return true;
-    }
-    if is_cancelled() {
-        return false;
-    }
-    let mut sample = Vec::with_capacity(2 * LZ_SAMPLE_PART);
-    for k in [1usize, 2] {
-        let start = (n / 3) * k - LZ_SAMPLE_PART / 2;
-        sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
-    }
-    let (filtered, flags, _) = apply_bwt_prefilters(&sample);
-    if is_cancelled() {
-        return false;
-    }
-    let (bwt, primary) = bwt_encode(&filtered);
-    if is_cancelled() {
-        return false;
-    }
-    let num_cap = if (flags & 0x38) == 0 {
-        if (flags & 2) != 0 { 0usize } else { 2usize }
-    } else {
-        3usize
     };
-    let mut ns_len = encode_bwt_ns_v32_payload(&bwt, primary, &[], num_cap).len();
-    if (flags & 2) != 0 && (flags & 0x38) == 0 {
-        let (bwt0, prim0) = bwt_encode(&sample);
+    if is_cancelled() {
+        return false;
+    }
+    let sample = build_two_slice_sample(data, part, 0);
+    let ns_len = if let Some((c_part, c_len)) = cached_sample_ns.filter(|&(cp, _)| cp == part) {
+        let _ = c_part;
+        c_len
+    } else {
+        let (filtered, flags, _) = apply_bwt_prefilters(&sample);
         if is_cancelled() {
             return false;
         }
-        let ns0 = encode_bwt_ns_v32_payload(&bwt0, prim0, &[], 2).len();
-        if ns0 < ns_len {
-            ns_len = ns0;
+        let (bwt, primary) = bwt_encode(&filtered);
+        if is_cancelled() {
+            return false;
         }
-    }
-    if check_ns_text {
-        if let Some(enc) = crate::ns_text::encode_ns_text(&sample) {
+        let num_cap = if (flags & 0x38) == 0 {
+            if (flags & 2) != 0 { 0usize } else { 2usize }
+        } else {
+            3usize
+        };
+        let mut best_ns = encode_bwt_ns_v32_payload(&bwt, primary, &[], num_cap).len();
+        if (flags & 2) != 0 && (flags & 0x38) == 0 {
+            let (bwt0, prim0) = bwt_encode(&sample);
             if is_cancelled() {
                 return false;
             }
-            let (ft, flt, _) = apply_bwt_prefilters(&enc.data);
-            let (bt, pt) = bwt_encode(&ft);
-            let ct = if (flt & 0x38) == 0 { if (flt & 2) != 0 { 0 } else { 2 } } else { 3 };
-            let nst = encode_bwt_ns_v32_payload(&bt, pt, &[], ct).len() + enc.dict_bytes.len() / 4;
-            if nst < ns_len {
-                ns_len = nst;
+            let ns0 = encode_bwt_ns_v32_payload(&bwt0, prim0, &[], 2).len();
+            if ns0 < best_ns {
+                best_ns = ns0;
             }
         }
-    }
+        if check_ns_text {
+            if let Some(enc) = crate::ns_text::encode_ns_text(&sample) {
+                if is_cancelled() {
+                    return false;
+                }
+                let (ft, flt, _) = apply_bwt_prefilters(&enc.data);
+                let (bt, pt) = bwt_encode(&ft);
+                let ct = if (flt & 0x38) == 0 { if (flt & 2) != 0 { 0 } else { 2 } } else { 3 };
+                let nst = encode_bwt_ns_v32_payload(&bt, pt, &[], ct).len() + enc.dict_bytes.len() / 4;
+                if nst < best_ns {
+                    best_ns = nst;
+                }
+            }
+        }
+        best_ns
+    };
     if is_cancelled() {
         return false;
     }
@@ -918,7 +968,7 @@ fn lz_dp_candidate_promising(data: &[u8], lz_level: u8, margin_pct: usize, check
     lz_len.saturating_mul(100) <= ns_len.saturating_mul(margin_pct)
 }
 
-/// Результат быстрой оценки NS-Text на выборке 2 × 256 КиБ:
+/// Результат быстрой оценки NS-Text на 2-срезовой выборке:
 /// - `Skip`: не запускать NS-Text
 /// - `TryBoth`: запустить и NS-Text, и обычный BWT-NS, взять минимум
 /// - `PreferOnly`: NS-Text уверенно выигрывает на выборке — запускаем только его (в 2–3× быстрее!)
@@ -936,48 +986,44 @@ struct NsTextPlan {
     try_no_pre_lzp: bool,
     suffix_sort: bool,
     prefer_cap5: bool,
+    /// Кэшированный лучший размер BWT-NS / NS-Text на выборке `(part, bytes)` для повторного использования в `lz_dp_candidate_promising`.
+    sample_ns_len: Option<(usize, usize)>,
 }
 
-fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
+fn ns_text_sample_decision(data: &[u8], is_ultra: bool, allow_inner_par: bool) -> NsTextPlan {
     let skip = NsTextPlan {
         decision: NsTextDecision::Skip,
         try_pre_lzp: true,
         try_no_pre_lzp: true,
         suffix_sort: false,
         prefer_cap5: false,
+        sample_ns_len: None,
     };
     if !crate::ns_text::is_text_dict_candidate(data) {
         return skip;
     }
-    let n = data.len();
-    if n < LZ_SAMPLE_MIN_BLOCK {
+    let Some(part) = sample_part_len(data.len(), is_ultra) else {
         return NsTextPlan {
             decision: NsTextDecision::TryBoth,
             try_pre_lzp: true,
             try_no_pre_lzp: true,
             suffix_sort: false,
             prefer_cap5: false,
+            sample_ns_len: None,
         };
-    }
-    if is_cancelled() {
-        return skip;
-    }
-    let mut sample = Vec::with_capacity(2 * LZ_SAMPLE_PART);
-    for k in [1usize, 2] {
-        let start = (n / 3) * k - LZ_SAMPLE_PART / 2;
-        sample.extend_from_slice(&data[start..start + LZ_SAMPLE_PART]);
-    }
-    let enc_alpha = match crate::ns_text::encode_ns_text_with_order(&sample, false) {
-        Some(e) => e,
-        None => return skip,
     };
     if is_cancelled() {
         return skip;
     }
-    // Выбираем порядок Tier-2 (префиксный vs суффиксный) на выборке 512 КиБ:
-    // суффиксный выигрывает на прозе (enwik8/dickens/webster), префиксный — на XML/БД/коде (osdb/xml/samba).
-    // Для сравнения двух порядков смотрим на чистый BWT-NS поток без dict_est (словарь фиксирован и не масштабируется с размером блока).
-    let eval_enc = |enc: &crate::ns_text::NsTextEncoded| -> (usize, usize, bool, bool, bool) {
+    let sample = build_two_slice_sample(data, part, 0);
+
+    // Оцениваем порядок Tier-2 (префиксный vs суффиксный) и сырой BWT-NS на выборке (параллельно при allow_inner_par).
+    // Для сравнения двух порядков смотрим на чистый BWT-NS поток без dict_est; проверку cap5 делаем только для победителя.
+    let eval_enc_order = |s: &[u8], suf: bool| -> Option<(usize, usize, bool, bool, Vec<u8>, u32, bool)> {
+        let enc = crate::ns_text::encode_ns_text_with_order(s, suf)?;
+        if is_cancelled() {
+            return None;
+        }
         let dict_est = enc.dict_bytes.len() / 6;
         let (filt_t, flags_t, _) = apply_bwt_prefilters(&enc.data);
         let (bwt_t, prim_t) = bwt_encode(&filt_t);
@@ -986,49 +1032,79 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
         if (flags_t & 2) != 0 && (flags_t & 0x38) == 0 {
             let (bwt_t0, prim_t0) = bwt_encode(&enc.data);
             let bwt_raw = encode_bwt_ns_v32_payload(&bwt_t0, prim_t0, &[], 2).len();
-            let cap5_ok = encode_bwt_ns_v32_payload(&bwt_t0, prim_t0, &[], 5).len() < bwt_raw;
             if is_ultra {
                 let best_bwt = bwt_lzp.min(bwt_raw);
                 let close = bwt_lzp.abs_diff(bwt_raw).saturating_mul(100) <= best_bwt.saturating_mul(2);
-                (best_bwt + dict_est, best_bwt, close || bwt_lzp <= bwt_raw, close || bwt_raw < bwt_lzp, cap5_ok)
+                Some((best_bwt + dict_est, best_bwt, close || bwt_lzp <= bwt_raw, close || bwt_raw < bwt_lzp, bwt_t0, prim_t0, true))
             } else if bwt_raw <= bwt_lzp {
-                (bwt_raw + dict_est, bwt_raw, false, true, cap5_ok)
+                Some((bwt_raw + dict_est, bwt_raw, false, true, bwt_t0, prim_t0, true))
             } else {
-                (bwt_lzp + dict_est, bwt_lzp, true, false, cap5_ok)
+                Some((bwt_lzp + dict_est, bwt_lzp, true, false, bwt_t0, prim_t0, false))
             }
         } else {
-            let cap5_ok = cap_t == 2 && encode_bwt_ns_v32_payload(&bwt_t, prim_t, &[], 5).len() < bwt_lzp;
-            (bwt_lzp + dict_est, bwt_lzp, true, false, cap5_ok)
+            Some((bwt_lzp + dict_est, bwt_lzp, true, false, bwt_t, prim_t, cap_t == 2))
         }
     };
 
-    let (alpha_total, alpha_bwt, alpha_lzp, alpha_nolzp, alpha_cap5) = eval_enc(&enc_alpha);
+    let eval_raw = |s: &[u8]| -> usize {
+        if is_cancelled() {
+            return usize::MAX;
+        }
+        let (filt_r, flags_r, _) = apply_bwt_prefilters(s);
+        let (bwt_r, prim_r) = bwt_encode(&filt_r);
+        let cap_r = if (flags_r & 0x38) == 0 { if (flags_r & 2) != 0 { 0 } else { 2 } } else { 3 };
+        let mut raw_l = encode_bwt_ns_v32_payload(&bwt_r, prim_r, &[], cap_r).len();
+        if (flags_r & 2) != 0 && (flags_r & 0x38) == 0 {
+            let (bwt0, prim0) = bwt_encode(s);
+            let r0 = encode_bwt_ns_v32_payload(&bwt0, prim0, &[], 2).len();
+            if r0 < raw_l {
+                raw_l = r0;
+            }
+        }
+        raw_l
+    };
+
+    let (alpha_res, suf_res, raw_len) = if allow_inner_par {
+        std::thread::scope(|sc| {
+            let s_ref = sample.as_slice();
+            let h_suf = sc.spawn(move || eval_enc_order(s_ref, true));
+            let h_raw = sc.spawn(move || eval_raw(s_ref));
+            let a = eval_enc_order(s_ref, false);
+            let s = h_suf.join().ok().flatten();
+            let r = h_raw.join().unwrap_or(usize::MAX);
+            (a, s, r)
+        })
+    } else {
+        let a = eval_enc_order(&sample, false);
+        if a.is_none() || is_cancelled() {
+            return skip;
+        }
+        let s = eval_enc_order(&sample, true);
+        let r = eval_raw(&sample);
+        (a, s, r)
+    };
+
+    let Some(a_tuple) = alpha_res else {
+        return skip;
+    };
     if is_cancelled() {
         return skip;
     }
-    let (text_best, try_pre_lzp, try_no_pre_lzp, suffix_sort, prefer_cap5) =
-        if let Some(enc_suf) = crate::ns_text::encode_ns_text_with_order(&sample, true) {
-            let (suf_total, suf_bwt, suf_lzp, suf_nolzp, suf_cap5) = eval_enc(&enc_suf);
-            if suf_bwt < alpha_bwt {
-                (suf_total, suf_lzp, suf_nolzp, true, suf_cap5)
+    let (text_best, win_bwt_sz, try_pre_lzp, try_no_pre_lzp, suffix_sort, win_bwt, win_prim, can_cap5) =
+        if let Some(s_tuple) = suf_res {
+            if s_tuple.1 < a_tuple.1 {
+                (s_tuple.0, s_tuple.1, s_tuple.2, s_tuple.3, true, s_tuple.4, s_tuple.5, s_tuple.6)
             } else {
-                (alpha_total, alpha_lzp, alpha_nolzp, false, alpha_cap5)
+                (a_tuple.0, a_tuple.1, a_tuple.2, a_tuple.3, false, a_tuple.4, a_tuple.5, a_tuple.6)
             }
         } else {
-            (alpha_total, alpha_lzp, alpha_nolzp, false, alpha_cap5)
+            (a_tuple.0, a_tuple.1, a_tuple.2, a_tuple.3, false, a_tuple.4, a_tuple.5, a_tuple.6)
         };
 
-    let (filt_r, flags_r, _) = apply_bwt_prefilters(&sample);
-    let (bwt_r, prim_r) = bwt_encode(&filt_r);
-    let cap_r = if (flags_r & 0x38) == 0 { if (flags_r & 2) != 0 { 0 } else { 2 } } else { 3 };
-    let mut raw_len = encode_bwt_ns_v32_payload(&bwt_r, prim_r, &[], cap_r).len();
-    if (flags_r & 2) != 0 && (flags_r & 0x38) == 0 {
-        let (bwt0, prim0) = bwt_encode(&sample);
-        let r0 = encode_bwt_ns_v32_payload(&bwt0, prim0, &[], 2).len();
-        if r0 < raw_len {
-            raw_len = r0;
-        }
-    }
+    let prefer_cap5 = can_cap5
+        && !is_cancelled()
+        && encode_bwt_ns_v32_payload(&win_bwt, win_prim, &[], 5).len() < win_bwt_sz;
+
     let decision = if is_ultra {
         if text_best.saturating_mul(100) <= raw_len.saturating_mul(99) {
             NsTextDecision::PreferOnly
@@ -1044,7 +1120,15 @@ fn ns_text_sample_decision(data: &[u8], is_ultra: bool) -> NsTextPlan {
     } else {
         NsTextDecision::Skip
     };
-    NsTextPlan { decision, try_pre_lzp, try_no_pre_lzp, suffix_sort, prefer_cap5 }
+    let best_sample_ns = raw_len.min(text_best);
+    NsTextPlan {
+        decision,
+        try_pre_lzp,
+        try_no_pre_lzp,
+        suffix_sort,
+        prefer_cap5,
+        sample_ns_len: if best_sample_ns < usize::MAX { Some((part, best_sample_ns)) } else { None },
+    }
 }
 
 fn wrap_ns_text_dict(dict_bytes: &[u8]) -> Vec<u8> {
@@ -1488,8 +1572,8 @@ fn compress_block_mode(
             } else {
                 BCJ_SAMPLE_MARGIN_AUTO_PCT
             };
-            let run_bcj_x64 = is_x64 && bcj_planar_candidate_promising(data, false, lz_level, bcj_margin);
-            let run_bcj_arm = !run_bcj_x64 && is_arm64 && bcj_planar_candidate_promising(data, true, lz_level, bcj_margin);
+            let run_bcj_x64 = is_x64 && bcj_planar_candidate_promising(data, false, lz_level, bcj_margin, allow_inner_par);
+            let run_bcj_arm = !run_bcj_x64 && is_arm64 && bcj_planar_candidate_promising(data, true, lz_level, bcj_margin, allow_inner_par);
             let (p_lz_dp, p_bcj_ns) = if is_bin && (run_bcj_x64 || run_bcj_arm) && allow_inner_par {
                 std::thread::scope(|sc| {
                     let h_bcj = sc.spawn(move || {
@@ -1568,9 +1652,9 @@ fn compress_block_mode(
 
                 // NS-Text (mode = 12): обратимый словарный префильтр для натурального текста/XML перед BWT
                 let ns_text_plan = if !is_bin {
-                    ns_text_sample_decision(data, mode == CompressMode::Ultra)
+                    ns_text_sample_decision(data, mode == CompressMode::Ultra, allow_inner_par)
                 } else {
-                    NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true, suffix_sort: false, prefer_cap5: false }
+                    NsTextPlan { decision: NsTextDecision::Skip, try_pre_lzp: true, try_no_pre_lzp: true, suffix_sort: false, prefer_cap5: false, sample_ns_len: None }
                 };
                 ns_text_suffix_sort = ns_text_plan.suffix_sort;
                 if ns_text_plan.decision != NsTextDecision::Skip {
@@ -1707,7 +1791,7 @@ fn compress_block_mode(
                 if !is_bin
                     && (mode == CompressMode::Ultra || n <= 32 * 1024 * 1024)
                     && best_len * 100 >= n * 7
-                    && lz_dp_candidate_promising(data, lz_level, lz_margin, best_mode == 12)
+                    && lz_dp_candidate_promising(data, lz_level, lz_margin, best_mode == 12, ns_text_plan.sample_ns_len)
                 {
                     let p_lz = encode_lz_dp_payload_level(data, lz_level);
                     if p_lz.len() < best_len {
@@ -3747,8 +3831,8 @@ mod bwt_ns_v3_tests {
             json_tbl.len(),
             c_auto.len(), dt_a, st_auto.bwt_ns, st_auto.lz,
             c_ultra.len(), dt_u, st_ultra.bwt_ns, st_ultra.lz,
-            lz_dp_candidate_promising(&json_tbl, 1, LZ_SAMPLE_MARGIN_AUTO_PCT, false),
-            lz_dp_candidate_promising(&json_tbl, 2, LZ_SAMPLE_MARGIN_ULTRA_PCT, false),
+            lz_dp_candidate_promising(&json_tbl, 1, LZ_SAMPLE_MARGIN_AUTO_PCT, false, None),
+            lz_dp_candidate_promising(&json_tbl, 2, LZ_SAMPLE_MARGIN_ULTRA_PCT, false, None),
         );
         profile_dataset("tabular_json_3MB", &json_tbl, 2);
 
@@ -3778,7 +3862,7 @@ mod bwt_ns_v3_tests {
             println!(
                 "\n=== PE x86-64 target/release/nscomp.exe ({} B) | bcj_promising={} ===\n  LZ-DP(lvl1): {} B ({:.2}%) in {:.0}ms\n  BCJ-Planar:  {} B ({:.2}%) in {:.0}ms",
                 exe.len(),
-                bcj_planar_candidate_promising(&exe, false, 1, BCJ_SAMPLE_MARGIN_AUTO_PCT),
+                bcj_planar_candidate_promising(&exe, false, 1, BCJ_SAMPLE_MARGIN_AUTO_PCT, true),
                 p_lz.len(), p_lz.len() as f64 / exe.len() as f64 * 100.0, dt_lz,
                 p_bcj.len(), p_bcj.len() as f64 / exe.len() as f64 * 100.0, dt_bcj,
             );
@@ -3799,7 +3883,7 @@ mod bwt_ns_v3_tests {
         println!("precomp_encode(32M): {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
 
         let t = Instant::now();
-        let dec_nst = ns_text_sample_decision(blk, false);
+        let dec_nst = ns_text_sample_decision(blk, false, true);
         println!("ns_text_sample_decision: {:.1}ms (prefer_only={}, try_both={}, pre_lzp={}, no_pre_lzp={})",
             t.elapsed().as_secs_f64() * 1000.0,
             dec_nst.decision == NsTextDecision::PreferOnly,

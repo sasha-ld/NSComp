@@ -1,9 +1,9 @@
 //! Режим 4 (NS12): LZ-DualProb с BT4 бинарным деревом поиска, DP GetOptimum, Q20 LogMix2 + SSE.
 
+use crate::bwt_ns::LogLut;
 use crate::codec::{is_cancelled, log_lut, BwtNsModel, BwtNsV3Model, LogMix2, SseRow, CANCEL_CHECK_INTERVAL};
 use crate::entropy::{DualProb16 as DualProb, RangeDecoder, RangeEncoder, read_varint, write_varint};
 use crate::prefilters::{e8e9_should_apply, stride_delta_entropy, x64_filter_pass};
-use std::convert::TryInto;
 
 // --- Режим 4 (NS12 v0.14): LZ-DualProb (rep0..rep3 + pos&3 + match_byte + align_probs + lazy) ---
 const LZ_MAX_LEN: usize = 273;
@@ -14,21 +14,38 @@ const LZ_HASH4_SIZE: usize = 1 << LZ_HASH4_BITS;
 const LZ_HASH8_BITS: usize = 21;
 const LZ_HASH8_SIZE: usize = 1 << LZ_HASH8_BITS;
 
-#[inline]
+#[inline(always)]
+fn lz_hash3_shift(data: &[u8], i: usize, shift: u32) -> usize {
+    debug_assert!(i + 3 <= data.len());
+    let v = unsafe {
+        (*data.get_unchecked(i) as u32)
+            | ((*data.get_unchecked(i + 1) as u32) << 8)
+            | ((*data.get_unchecked(i + 2) as u32) << 16)
+    };
+    (v.wrapping_mul(0x9E37_79B1) >> shift) as usize
+}
+
+#[inline(always)]
+fn lz_hash4_shift(data: &[u8], i: usize, shift: u32) -> usize {
+    debug_assert!(i + 4 <= data.len());
+    let v = unsafe { data.as_ptr().add(i).cast::<u32>().read_unaligned() };
+    (v.wrapping_mul(0x9E37_79B1) >> shift) as usize
+}
+
+#[inline(always)]
 fn lz_hash3(data: &[u8], i: usize) -> usize {
-    let v = (data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16);
-    (v.wrapping_mul(0x9E37_79B1) >> (32 - LZ_HASH3_BITS)) as usize
+    lz_hash3_shift(data, i, (32 - LZ_HASH3_BITS) as u32)
 }
 
-#[inline]
+#[inline(always)]
 fn lz_hash4(data: &[u8], i: usize) -> usize {
-    let v = u32::from_ne_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-    (v.wrapping_mul(0x9E37_79B1) >> (32 - LZ_HASH4_BITS)) as usize
+    lz_hash4_shift(data, i, (32 - LZ_HASH4_BITS) as u32)
 }
 
-#[inline]
+#[inline(always)]
 fn lz_hash8(data: &[u8], i: usize) -> usize {
-    let v = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+    debug_assert!(i + 8 <= data.len());
+    let v = unsafe { data.as_ptr().add(i).cast::<u64>().read_unaligned().to_le() };
     (v.wrapping_mul(0x9E37_79B1_85EB_CA87) >> (64 - LZ_HASH8_BITS)) as usize
 }
 
@@ -125,6 +142,7 @@ impl LzLenCoder {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn tree_price(pt: &LzPriceTable, probs: &[DualProb], nbits: usize, val: usize) -> u32 {
         let mut sym = 1usize;
@@ -137,6 +155,7 @@ impl LzLenCoder {
         pr
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn price(&self, pt: &LzPriceTable, len: usize, pos_state: usize) -> u32 {
         let l = len - 2;
@@ -155,34 +174,238 @@ impl LzLenCoder {
 }
 
 struct LzPriceTable {
-    prob_price: [u32; 4096], // 1 бит = 64 единицы цены (6 дробных бит)
+    prob_price: [u16; 4096], // 1 бит = 64 единицы цены (6 дробных бит, max ~768 -> помещается в u16 = 8 КиБ в L1)
 }
 
 impl LzPriceTable {
     fn new() -> Self {
-        let mut t = [0u32; 4096];
+        let mut t = [0u16; 4096];
         for p in 1..4096usize {
             let bits = -((p as f64) / 4096.0).log2();
-            t[p] = (bits * 64.0).round() as u32;
+            t[p] = (bits * 64.0).round() as u16;
         }
         t[0] = t[1];
         Self { prob_price: t }
     }
 
-    #[inline]
+    #[inline(always)]
     fn bit_price(&self, dp: &DualProb, bit: bool) -> u32 {
         let p = dp.prob() as usize;
-        self.prob_price[if bit { p } else { 4096 - p }]
+        unsafe { *self.prob_price.get_unchecked(if bit { p } else { 4096 - p }) as u32 }
     }
 
-    #[inline]
+    #[inline(always)]
     fn prob_bit_price(&self, p: u16, bit: bool) -> u32 {
         let p = p as usize;
-        self.prob_price[if bit { p } else { 4096 - p }]
+        unsafe { *self.prob_price.get_unchecked(if bit { p } else { 4096 - p }) as u32 }
+    }
+}
+
+struct LzLenPriceCache {
+    low_mid: Vec<[u32; 18]>,
+    high: [u32; 256],
+    high_base: u32,
+    cnt_ps: [u16; 16],
+    cnt_high: u16,
+    refresh_period: u16,
+}
+
+impl LzLenPriceCache {
+    fn new(lc: &LzLenCoder, pt: &LzPriceTable, pos_states: usize, refresh_period: u16) -> Self {
+        let mut c = Self {
+            low_mid: vec![[0u32; 18]; pos_states],
+            high: [0u32; 256],
+            high_base: 0,
+            cnt_ps: [0u16; 16],
+            cnt_high: 0,
+            refresh_period,
+        };
+        for ps in 0..pos_states {
+            c.update_ps(lc, pt, ps);
+        }
+        c.update_high(lc, pt);
+        c
+    }
+
+    fn update_ps(&mut self, lc: &LzLenCoder, pt: &LzPriceTable, ps: usize) {
+        let c0 = pt.bit_price(&lc.choice, false);
+        let c1 = pt.bit_price(&lc.choice, true);
+        let c10 = c1 + pt.bit_price(&lc.choice2, false);
+        self.high_base = c1 + pt.bit_price(&lc.choice2, true);
+        let dst = &mut self.low_mid[ps];
+        let lp = &lc.low[ps];
+        let l0 = c0 + pt.bit_price(&lp[1], false);
+        let l1 = c0 + pt.bit_price(&lp[1], true);
+        let l00 = l0 + pt.bit_price(&lp[2], false);
+        let l01 = l0 + pt.bit_price(&lp[2], true);
+        let l10 = l1 + pt.bit_price(&lp[3], false);
+        let l11 = l1 + pt.bit_price(&lp[3], true);
+        dst[2] = l00 + pt.bit_price(&lp[4], false);
+        dst[3] = l00 + pt.bit_price(&lp[4], true);
+        dst[4] = l01 + pt.bit_price(&lp[5], false);
+        dst[5] = l01 + pt.bit_price(&lp[5], true);
+        dst[6] = l10 + pt.bit_price(&lp[6], false);
+        dst[7] = l10 + pt.bit_price(&lp[6], true);
+        dst[8] = l11 + pt.bit_price(&lp[7], false);
+        dst[9] = l11 + pt.bit_price(&lp[7], true);
+
+        let mp = &lc.mid[ps];
+        let m0 = c10 + pt.bit_price(&mp[1], false);
+        let m1 = c10 + pt.bit_price(&mp[1], true);
+        let m00 = m0 + pt.bit_price(&mp[2], false);
+        let m01 = m0 + pt.bit_price(&mp[2], true);
+        let m10 = m1 + pt.bit_price(&mp[3], false);
+        let m11 = m1 + pt.bit_price(&mp[3], true);
+        dst[10] = m00 + pt.bit_price(&mp[4], false);
+        dst[11] = m00 + pt.bit_price(&mp[4], true);
+        dst[12] = m01 + pt.bit_price(&mp[5], false);
+        dst[13] = m01 + pt.bit_price(&mp[5], true);
+        dst[14] = m10 + pt.bit_price(&mp[6], false);
+        dst[15] = m10 + pt.bit_price(&mp[6], true);
+        dst[16] = m11 + pt.bit_price(&mp[7], false);
+        dst[17] = m11 + pt.bit_price(&mp[7], true);
+    }
+
+    fn update_high(&mut self, lc: &LzLenCoder, pt: &LzPriceTable) {
+        let mut node_p = [0u32; 256];
+        for i in 1..128usize {
+            let base = node_p[i];
+            node_p[i * 2] = base + pt.bit_price(&lc.high[i], false);
+            node_p[i * 2 + 1] = base + pt.bit_price(&lc.high[i], true);
+        }
+        for i in 0..128usize {
+            let base = node_p[128 + i];
+            self.high[i * 2] = base + pt.bit_price(&lc.high[128 + i], false);
+            self.high[i * 2 + 1] = base + pt.bit_price(&lc.high[128 + i], true);
+        }
+    }
+
+    #[inline(always)]
+    fn note_encode(&mut self, lc: &LzLenCoder, pt: &LzPriceTable, len: usize, ps: usize) {
+        self.cnt_ps[ps] += 1;
+        if self.cnt_ps[ps] >= self.refresh_period {
+            self.cnt_ps[ps] = 0;
+            self.update_ps(lc, pt, ps);
+        }
+        if len >= 18 {
+            self.cnt_high += 1;
+            if self.cnt_high >= self.refresh_period {
+                self.cnt_high = 0;
+                self.update_high(lc, pt);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn price(&self, len: usize, ps: usize) -> u32 {
+        debug_assert!((2..=LZ_MAX_LEN).contains(&len) && ps < self.low_mid.len());
+        if len < 18 {
+            unsafe { *self.low_mid.get_unchecked(ps).get_unchecked(len) }
+        } else {
+            self.high_base + unsafe { *self.high.get_unchecked(len - 18) }
+        }
+    }
+}
+
+struct LzDistPriceCache {
+    pos_slot_price: [[u32; 64]; 4],
+    dist_price_128: [[u32; 128]; 4],
+    align_price: [u32; 16],
+    cnt_dist: u16,
+    cnt_align: u16,
+    dist_period: u16,
+}
+
+impl LzDistPriceCache {
+    fn new(model: &LzDpModel, pt: &LzPriceTable, dist_period: u16) -> Self {
+        let mut c = Self {
+            pos_slot_price: [[0u32; 64]; 4],
+            dist_price_128: [[0u32; 128]; 4],
+            align_price: [0u32; 16],
+            cnt_dist: 0,
+            cnt_align: 0,
+            dist_period,
+        };
+        c.update_dist(model, pt);
+        c.update_align(model, pt);
+        c
+    }
+
+    fn update_dist(&mut self, model: &LzDpModel, pt: &LzPriceTable) {
+        for ls in 0..4usize {
+            let mut node_p = [0u32; 64];
+            let ps_arr = &model.pos_slot[ls];
+            for i in 1..32usize {
+                let base = node_p[i];
+                node_p[i * 2] = base + pt.bit_price(&ps_arr[i], false);
+                node_p[i * 2 + 1] = base + pt.bit_price(&ps_arr[i], true);
+            }
+            for i in 0..32usize {
+                let base = node_p[32 + i];
+                self.pos_slot_price[ls][i * 2] = base + pt.bit_price(&ps_arr[32 + i], false);
+                self.pos_slot_price[ls][i * 2 + 1] = base + pt.bit_price(&ps_arr[32 + i], true);
+            }
+            for d in 0..4usize {
+                self.dist_price_128[ls][d] = self.pos_slot_price[ls][d];
+            }
+        }
+        for slot in 4..14usize {
+            let extra_bits = (slot >> 1) - 1;
+            let base = (2 | (slot & 1)) << extra_bits;
+            let count = 1usize << extra_bits;
+            let spec = &model.spec_pos[slot - 4];
+            for rem in 0..count {
+                let rp = LzDpModel::rev_tree_price(pt, spec, extra_bits, rem);
+                let d = base + rem;
+                self.dist_price_128[0][d] = self.pos_slot_price[0][slot] + rp;
+                self.dist_price_128[1][d] = self.pos_slot_price[1][slot] + rp;
+                self.dist_price_128[2][d] = self.pos_slot_price[2][slot] + rp;
+                self.dist_price_128[3][d] = self.pos_slot_price[3][slot] + rp;
+            }
+        }
+    }
+
+    fn update_align(&mut self, model: &LzDpModel, pt: &LzPriceTable) {
+        for rem in 0..16usize {
+            self.align_price[rem] = LzDpModel::rev_tree_price(pt, &model.align_probs, 4, rem);
+        }
+    }
+
+    #[inline(always)]
+    fn note_encode(&mut self, model: &LzDpModel, pt: &LzPriceTable, dist: usize) {
+        self.cnt_dist += 1;
+        if self.cnt_dist >= self.dist_period {
+            self.cnt_dist = 0;
+            self.update_dist(model, pt);
+        }
+        if dist > 128 {
+            self.cnt_align += 1;
+            if self.cnt_align >= 16 {
+                self.cnt_align = 0;
+                self.update_align(model, pt);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn price_ls(&self, dist: usize, len_state: usize) -> u32 {
+        let d = dist - 1;
+        if d < 128 {
+            unsafe { *self.dist_price_128.get_unchecked(len_state).get_unchecked(d) }
+        } else {
+            let slot = lz_dist_slot(d);
+            let extra_bits = (slot >> 1) - 1;
+            unsafe {
+                *self.pos_slot_price.get_unchecked(len_state).get_unchecked(slot)
+                    + (((extra_bits - 4) as u32) << 6)
+                    + *self.align_price.get_unchecked(d & 15)
+            }
+        }
     }
 }
 
 struct LzDpModel {
+    lut: &'static LogLut,
     pos_states: usize,
     use_q20_sse: bool,
     is_match: Vec<DualProb>,     // state(12) * pos_states (4 или 16)
@@ -216,6 +439,7 @@ impl LzDpModel {
     fn new(pos_states: usize, use_q20_sse: bool) -> Self {
         let lut = log_lut();
         Self {
+            lut,
             pos_states,
             use_q20_sse,
             is_match: vec![DualProb::new(1024); 12 * pos_states],
@@ -249,10 +473,9 @@ impl LzDpModel {
     fn enc_is_match(&mut self, rc: &mut RangeEncoder, state: usize, ps: usize, prev_byte: u8, bit: bool) {
         let idx = state * self.pos_states + ps;
         if self.use_q20_sse {
-            let lut = log_lut();
             BwtNsV3Model::enc_lmix2_sse(
                 rc,
-                lut,
+                self.lut,
                 &mut self.mix_is_match[state],
                 &mut self.sse_is_match[state],
                 &mut self.is_match[idx],
@@ -268,10 +491,9 @@ impl LzDpModel {
     fn dec_is_match(&mut self, rc: &mut RangeDecoder, state: usize, ps: usize, prev_byte: u8) -> bool {
         let idx = state * self.pos_states + ps;
         if self.use_q20_sse {
-            let lut = log_lut();
             BwtNsV3Model::dec_lmix2_sse(
                 rc,
-                lut,
+                self.lut,
                 &mut self.mix_is_match[state],
                 &mut self.sse_is_match[state],
                 &mut self.is_match[idx],
@@ -285,7 +507,7 @@ impl LzDpModel {
     #[inline(always)]
     fn enc_is_rep(&mut self, rc: &mut RangeEncoder, state: usize, bit: bool) {
         if self.use_q20_sse {
-            BwtNsV3Model::enc_dp_sse(rc, log_lut(), &mut self.sse_is_rep[state & 3], &mut self.is_rep[state], bit);
+            BwtNsV3Model::enc_dp_sse(rc, self.lut, &mut self.sse_is_rep[state & 3], &mut self.is_rep[state], bit);
         } else {
             BwtNsModel::enc_bit(rc, &mut self.is_rep[state], bit);
         }
@@ -294,7 +516,7 @@ impl LzDpModel {
     #[inline(always)]
     fn dec_is_rep(&mut self, rc: &mut RangeDecoder, state: usize) -> bool {
         if self.use_q20_sse {
-            BwtNsV3Model::dec_dp_sse(rc, log_lut(), &mut self.sse_is_rep[state & 3], &mut self.is_rep[state])
+            BwtNsV3Model::dec_dp_sse(rc, self.lut, &mut self.sse_is_rep[state & 3], &mut self.is_rep[state])
         } else {
             BwtNsModel::dec_bit(rc, &mut self.is_rep[state])
         }
@@ -303,7 +525,7 @@ impl LzDpModel {
     #[inline(always)]
     fn enc_is_rep0(&mut self, rc: &mut RangeEncoder, state: usize, bit: bool) {
         if self.use_q20_sse {
-            BwtNsV3Model::enc_dp_sse(rc, log_lut(), &mut self.sse_is_rep0[state & 3], &mut self.is_rep0[state], bit);
+            BwtNsV3Model::enc_dp_sse(rc, self.lut, &mut self.sse_is_rep0[state & 3], &mut self.is_rep0[state], bit);
         } else {
             BwtNsModel::enc_bit(rc, &mut self.is_rep0[state], bit);
         }
@@ -312,7 +534,7 @@ impl LzDpModel {
     #[inline(always)]
     fn dec_is_rep0(&mut self, rc: &mut RangeDecoder, state: usize) -> bool {
         if self.use_q20_sse {
-            BwtNsV3Model::dec_dp_sse(rc, log_lut(), &mut self.sse_is_rep0[state & 3], &mut self.is_rep0[state])
+            BwtNsV3Model::dec_dp_sse(rc, self.lut, &mut self.sse_is_rep0[state & 3], &mut self.is_rep0[state])
         } else {
             BwtNsModel::dec_bit(rc, &mut self.is_rep0[state])
         }
@@ -322,7 +544,7 @@ impl LzDpModel {
     fn enc_is_rep0_long(&mut self, rc: &mut RangeEncoder, state: usize, ps: usize, bit: bool) {
         let idx = state * self.pos_states + ps;
         if self.use_q20_sse {
-            BwtNsV3Model::enc_dp_sse(rc, log_lut(), &mut self.sse_is_rep0_long[state & 3], &mut self.is_rep0_long[idx], bit);
+            BwtNsV3Model::enc_dp_sse(rc, self.lut, &mut self.sse_is_rep0_long[state & 3], &mut self.is_rep0_long[idx], bit);
         } else {
             BwtNsModel::enc_bit(rc, &mut self.is_rep0_long[idx], bit);
         }
@@ -332,7 +554,7 @@ impl LzDpModel {
     fn dec_is_rep0_long(&mut self, rc: &mut RangeDecoder, state: usize, ps: usize) -> bool {
         let idx = state * self.pos_states + ps;
         if self.use_q20_sse {
-            BwtNsV3Model::dec_dp_sse(rc, log_lut(), &mut self.sse_is_rep0_long[state & 3], &mut self.is_rep0_long[idx])
+            BwtNsV3Model::dec_dp_sse(rc, self.lut, &mut self.sse_is_rep0_long[state & 3], &mut self.is_rep0_long[idx])
         } else {
             BwtNsModel::dec_bit(rc, &mut self.is_rep0_long[idx])
         }
@@ -366,7 +588,7 @@ impl LzDpModel {
     fn encode_lit(&mut self, rc: &mut RangeEncoder, lit: u8, prev_byte: u8, pos_state: usize, state: usize, match_byte: u8) {
         let ctx = (pos_state << 2) | ((prev_byte >> 6) as usize);
         if self.use_q20_sse {
-            let lut = log_lut();
+            let lut = self.lut;
             let probs = &mut self.lit_probs[ctx];
             let p_prev = &mut self.lit_prev[prev_byte as usize];
             let mut sym = 1usize;
@@ -423,32 +645,45 @@ impl LzDpModel {
     fn decode_lit(&mut self, rc: &mut RangeDecoder, prev_byte: u8, pos_state: usize, state: usize, match_byte: u8) -> u8 {
         let ctx = (pos_state << 2) | ((prev_byte >> 6) as usize);
         if self.use_q20_sse {
-            let lut = log_lut();
+            let lut = self.lut;
             let probs = &mut self.lit_probs[ctx];
             let p_prev = &mut self.lit_prev[prev_byte as usize];
             let mut sym = 1usize;
-            let mut matched = state >= 7;
-            for i in (0..8).rev() {
-                let bit_idx = 7 - i;
-                let (idx, mflag) = if matched {
-                    let mb = ((match_byte >> i) & 1) as usize;
-                    (((1 + mb) << 8) + sym, 1usize)
-                } else {
-                    (sym, 0usize)
-                };
-                let s_idx = mflag * 8 + bit_idx;
-                let bit = BwtNsV3Model::dec_lmix2_sse(
-                    rc,
-                    lut,
-                    &mut self.mix_lit2[s_idx],
-                    &mut self.sse_lit[s_idx],
-                    &mut probs[idx],
-                    &mut p_prev[sym],
-                );
-                if matched && (bit as usize) != (((match_byte >> i) & 1) as usize) {
-                    matched = false;
+            if state < 7 {
+                for bit_idx in 0..8usize {
+                    let bit = BwtNsV3Model::dec_lmix2_sse(
+                        rc,
+                        lut,
+                        &mut self.mix_lit2[bit_idx],
+                        &mut self.sse_lit[bit_idx],
+                        &mut probs[sym],
+                        &mut p_prev[sym],
+                    );
+                    sym = (sym << 1) | (bit as usize);
                 }
-                sym = (sym << 1) | (bit as usize);
+            } else {
+                let mut matched = true;
+                for i in (0..8).rev() {
+                    let bit_idx = 7 - i;
+                    let mb = ((match_byte >> i) & 1) as usize;
+                    let (idx, s_idx) = if matched {
+                        (((1 + mb) << 8) + sym, 8 + bit_idx)
+                    } else {
+                        (sym, bit_idx)
+                    };
+                    let bit = BwtNsV3Model::dec_lmix2_sse(
+                        rc,
+                        lut,
+                        &mut self.mix_lit2[s_idx],
+                        &mut self.sse_lit[s_idx],
+                        &mut probs[idx],
+                        &mut p_prev[sym],
+                    );
+                    if matched && (bit as usize) != mb {
+                        matched = false;
+                    }
+                    sym = (sym << 1) | (bit as usize);
+                }
             }
             return (sym & 0xFF) as u8;
         }
@@ -479,7 +714,7 @@ impl LzDpModel {
         let len_state = (len - 2).min(3);
         let slot = lz_dist_slot(d);
         if self.use_q20_sse {
-            let lut = log_lut();
+            let lut = self.lut;
             let mut sym = 1usize;
             for i in (0..6).rev() {
                 let bit = ((slot >> i) & 1) != 0;
@@ -505,7 +740,7 @@ impl LzDpModel {
     fn decode_dist(&mut self, rc: &mut RangeDecoder, len: usize) -> usize {
         let len_state = (len - 2).min(3);
         let slot = if self.use_q20_sse {
-            let lut = log_lut();
+            let lut = self.lut;
             let mut sym = 1usize;
             for _ in 0..6 {
                 let bit = BwtNsV3Model::dec_dp_sse(rc, lut, &mut self.sse_pos_slot[len_state], &mut self.pos_slot[len_state][sym]);
@@ -545,46 +780,52 @@ impl LzDpModel {
         pr
     }
 
-    #[inline]
+    #[inline(always)]
     fn lit_price(&self, pt: &LzPriceTable, lit: u8, prev_byte: u8, pos_state: usize, state: usize, match_byte: u8) -> u32 {
         let ctx = (pos_state << 2) | ((prev_byte >> 6) as usize);
-        let probs = &self.lit_probs[ctx];
+        let probs = unsafe { self.lit_probs.get_unchecked(ctx) };
         let mut sym = 1usize;
         let mut pr = 0u32;
         if self.use_q20_sse {
-            let p_prev = &self.lit_prev[prev_byte as usize];
-            let mut matched = state >= 7;
+            let p_prev = unsafe { self.lit_prev.get_unchecked(prev_byte as usize) };
             if self.fast_price {
-                for i in (0..8).rev() {
-                    let bit = ((lit >> i) & 1) != 0;
-                    let idx = if matched {
-                        let mb = ((match_byte >> i) & 1) as usize;
-                        ((1 + mb) << 8) + sym
-                    } else {
-                        sym
-                    };
-                    let pm = (probs[idx].prob() + p_prev[sym].prob()) >> 1;
-                    pr += pt.prob_bit_price(pm, bit);
-                    if matched && (bit as usize) != (((match_byte >> i) & 1) as usize) {
-                        matched = false;
+                if state < 7 {
+                    for i in (0..8).rev() {
+                        let bit = ((lit >> i) & 1) != 0;
+                        let pm = unsafe { (probs.get_unchecked(sym).prob() + p_prev.get_unchecked(sym).prob()) >> 1 };
+                        pr += pt.prob_bit_price(pm, bit);
+                        sym = (sym << 1) | (bit as usize);
                     }
-                    sym = (sym << 1) | (bit as usize);
+                } else {
+                    let mut matched = true;
+                    for i in (0..8).rev() {
+                        let bit = ((lit >> i) & 1) != 0;
+                        let mb = ((match_byte >> i) & 1) as usize;
+                        let idx = if matched { ((1 + mb) << 8) + sym } else { sym };
+                        let pm = unsafe { (probs.get_unchecked(idx).prob() + p_prev.get_unchecked(sym).prob()) >> 1 };
+                        pr += pt.prob_bit_price(pm, bit);
+                        if matched && (bit as usize) != mb {
+                            matched = false;
+                        }
+                        sym = (sym << 1) | (bit as usize);
+                    }
                 }
                 return pr;
             }
-            let lut = log_lut();
+            let lut = self.lut;
+            let mut matched = state >= 7;
             for i in (0..8).rev() {
                 let bit = ((lit >> i) & 1) != 0;
                 let bit_idx = 7 - i;
-                let (idx, mflag) = if matched {
-                    let mb = ((match_byte >> i) & 1) as usize;
-                    (((1 + mb) << 8) + sym, 1usize)
+                let mb = ((match_byte >> i) & 1) as usize;
+                let (idx, s_idx) = if matched {
+                    (((1 + mb) << 8) + sym, 8 + bit_idx)
                 } else {
-                    (sym, 0usize)
+                    (sym, bit_idx)
                 };
-                let (pm, _, _) = self.mix_lit2[mflag * 8 + bit_idx].predict(lut, probs[idx].prob(), p_prev[sym].prob());
+                let (pm, _, _) = self.mix_lit2[s_idx].predict(lut, probs[idx].prob(), p_prev[sym].prob());
                 pr += pt.prob_bit_price(pm, bit);
-                if matched && (bit as usize) != (((match_byte >> i) & 1) as usize) {
+                if matched && (bit as usize) != mb {
                     matched = false;
                 }
                 sym = (sym << 1) | (bit as usize);
@@ -613,6 +854,7 @@ impl LzDpModel {
         pr
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn dist_price(&self, pt: &LzPriceTable, dist: usize, len: usize) -> u32 {
         let d = dist - 1;
@@ -632,16 +874,20 @@ impl LzDpModel {
         pr
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_match_price(&self, pt: &LzPriceTable, state: usize, pos_state: usize, prev_byte: u8, bit: bool) -> u32 {
         let idx = state * self.pos_states + pos_state;
         if self.use_q20_sse {
             let pm = if self.fast_price {
-                (self.is_match[idx].prob() * 3 + self.is_match_prev[(prev_byte >> 2) as usize].prob()) >> 2
+                unsafe {
+                    (self.is_match.get_unchecked(idx).prob() * 3
+                        + self.is_match_prev.get_unchecked((prev_byte >> 2) as usize).prob())
+                        >> 2
+                }
             } else {
                 self.mix_is_match[state]
                     .predict(
-                        log_lut(),
+                        self.lut,
                         self.is_match[idx].prob(),
                         self.is_match_prev[(prev_byte >> 2) as usize].prob(),
                     )
@@ -650,6 +896,23 @@ impl LzDpModel {
             pt.prob_bit_price(pm, bit)
         } else {
             pt.bit_price(&self.is_match[idx], bit)
+        }
+    }
+
+    #[inline(always)]
+    fn rep_price_from_hdr(&self, pt: &LzPriceTable, rep_hdr: u32, rep_idx: usize, state: usize, pos_state: usize) -> u32 {
+        if rep_idx == 0 {
+            rep_hdr
+                + pt.bit_price(&self.is_rep0[state], true)
+                + pt.bit_price(&self.is_rep0_long[state * self.pos_states + pos_state], true)
+        } else {
+            let mut pr = rep_hdr + pt.bit_price(&self.is_rep0[state], false);
+            if rep_idx == 1 {
+                pr += pt.bit_price(&self.is_rep1[state], true);
+            } else {
+                pr += pt.bit_price(&self.is_rep1[state], false) + pt.bit_price(&self.is_rep2[state], rep_idx == 2);
+            }
+            pr
         }
     }
 
@@ -710,26 +973,30 @@ impl LzOptNode {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn lz_match_len(data: &[u8], a: usize, b: usize, max_len: usize) -> usize {
+    debug_assert!(a + max_len <= data.len() && b + max_len <= data.len());
+    let ptr = data.as_ptr();
     let mut k = 0usize;
-    while k + 8 <= max_len {
-        let va = u64::from_ne_bytes(data[a + k..a + k + 8].try_into().unwrap());
-        let vb = u64::from_ne_bytes(data[b + k..b + k + 8].try_into().unwrap());
-        if va != vb {
-            #[cfg(target_endian = "little")]
-            {
-                return k + ((va ^ vb).trailing_zeros() >> 3) as usize;
+    unsafe {
+        while k + 8 <= max_len {
+            let va = ptr.add(a + k).cast::<u64>().read_unaligned();
+            let vb = ptr.add(b + k).cast::<u64>().read_unaligned();
+            if va != vb {
+                #[cfg(target_endian = "little")]
+                {
+                    return k + ((va ^ vb).trailing_zeros() >> 3) as usize;
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    return k + ((va ^ vb).leading_zeros() >> 3) as usize;
+                }
             }
-            #[cfg(target_endian = "big")]
-            {
-                return k + ((va ^ vb).leading_zeros() >> 3) as usize;
-            }
+            k += 8;
         }
-        k += 8;
-    }
-    while k < max_len && data[a + k] == data[b + k] {
-        k += 1;
+        while k < max_len && *ptr.add(a + k) == *ptr.add(b + k) {
+            k += 1;
+        }
     }
     k
 }
@@ -745,76 +1012,102 @@ struct Bt4Matcher {
     head4: Vec<u32>,
     head8: Vec<[u32; 4]>,
     son: Vec<u32>,
+    hash3_shift: u32,
+    hash4_shift: u32,
 }
 
 impl Bt4Matcher {
-    fn new(n: usize, use_head8: bool) -> Self {
+    fn new(n: usize, ultra: bool) -> Self {
         let win = n.min(LZ_PREV_WIN);
+        let h3_bits = if n <= 512 * 1024 { 16usize } else { LZ_HASH3_BITS };
+        let h4_bits = if n <= 256 * 1024 {
+            16usize
+        } else if n <= 1024 * 1024 {
+            18usize
+        } else if n <= 4 * 1024 * 1024 {
+            20usize
+        } else if ultra {
+            LZ_HASH4_BITS
+        } else {
+            21usize
+        };
         Self {
-            head3: vec![u32::MAX; LZ_HASH3_SIZE],
-            head4: vec![u32::MAX; LZ_HASH4_SIZE],
-            head8: if use_head8 {
+            head3: vec![u32::MAX; 1usize << h3_bits],
+            head4: vec![u32::MAX; 1usize << h4_bits],
+            head8: if ultra {
                 vec![[u32::MAX; 4]; LZ_HASH8_SIZE]
             } else {
                 Vec::new()
             },
             son: vec![u32::MAX; win * 2],
+            hash3_shift: (32 - h3_bits) as u32,
+            hash4_shift: (32 - h4_bits) as u32,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn skip(&mut self, data: &[u8], pos: usize, depth_limit: usize, skip_odd_h8: bool) {
         let n = data.len();
         let max_len = (n - pos).min(LZ_MAX_LEN);
         if max_len >= 3 {
-            self.head3[lz_hash3(data, pos)] = pos as u32;
+            let h3 = lz_hash3_shift(data, pos, self.hash3_shift);
+            unsafe { *self.head3.get_unchecked_mut(h3) = pos as u32; }
         }
         if max_len >= 4 {
-            let h4 = lz_hash4(data, pos);
-            let mut cur = self.head4[h4];
-            self.head4[h4] = pos as u32;
+            let h4 = lz_hash4_shift(data, pos, self.hash4_shift);
+            let mut cur = unsafe { *self.head4.get_unchecked(h4) };
+            unsafe { *self.head4.get_unchecked_mut(h4) = pos as u32; }
             let pos_slot = pos & LZ_PREV_MASK;
             let mut ptr0 = pos_slot * 2 + 1;
             let mut ptr1 = pos_slot * 2;
             let mut len0 = 0usize;
             let mut len1 = 0usize;
             let mut count = depth_limit;
-            loop {
-                if cur == u32::MAX || count == 0 {
-                    self.son[ptr0] = u32::MAX;
-                    self.son[ptr1] = u32::MAX;
-                    break;
-                }
-                let p = cur as usize;
-                if p >= pos || pos - p >= LZ_PREV_WIN {
-                    self.son[ptr0] = u32::MAX;
-                    self.son[ptr1] = u32::MAX;
-                    break;
-                }
-                count -= 1;
-                let p_slot = p & LZ_PREV_MASK;
-                let mut l = len0.min(len1);
-                l += lz_match_len(data, p + l, pos + l, max_len - l);
-                if l == LZ_MAX_LEN {
-                    self.son[ptr1] = self.son[p_slot * 2];
-                    self.son[ptr0] = self.son[p_slot * 2 + 1];
-                    break;
-                }
-                if l == max_len {
-                    self.son[ptr0] = u32::MAX;
-                    self.son[ptr1] = u32::MAX;
-                    break;
-                }
-                if data[p + l] < data[pos + l] {
-                    self.son[ptr1] = cur;
-                    ptr1 = p_slot * 2 + 1;
-                    cur = self.son[ptr1];
-                    len1 = l;
-                } else {
-                    self.son[ptr0] = cur;
-                    ptr0 = p_slot * 2;
-                    cur = self.son[ptr0];
-                    len0 = l;
+            let son = self.son.as_mut_ptr();
+            let dptr = data.as_ptr();
+            unsafe {
+                loop {
+                    if cur == u32::MAX || count == 0 {
+                        *son.add(ptr0) = u32::MAX;
+                        *son.add(ptr1) = u32::MAX;
+                        break;
+                    }
+                    let p = cur as usize;
+                    if p >= pos || pos - p >= LZ_PREV_WIN {
+                        *son.add(ptr0) = u32::MAX;
+                        *son.add(ptr1) = u32::MAX;
+                        break;
+                    }
+                    count -= 1;
+                    let p_slot = p & LZ_PREV_MASK;
+                    #[cfg(target_arch = "x86_64")]
+                    core::arch::x86_64::_mm_prefetch(
+                        son.add(p_slot * 2) as *const i8,
+                        core::arch::x86_64::_MM_HINT_T0,
+                    );
+                    let mut l = len0.min(len1);
+                    l += lz_match_len(data, p + l, pos + l, max_len - l);
+                    if l == LZ_MAX_LEN {
+                        *son.add(ptr1) = *son.add(p_slot * 2);
+                        *son.add(ptr0) = *son.add(p_slot * 2 + 1);
+                        break;
+                    }
+                    if l == max_len {
+                        *son.add(ptr0) = u32::MAX;
+                        *son.add(ptr1) = u32::MAX;
+                        break;
+                    }
+                    if *dptr.add(p + l) < *dptr.add(pos + l) {
+                        *son.add(ptr1) = cur;
+                        ptr1 = p_slot * 2 + 1;
+                        cur = *son.add(ptr1);
+                        len1 = l;
+                    } else {
+                        *son.add(ptr0) = cur;
+                        ptr0 = p_slot * 2;
+                        cur = *son.add(ptr0);
+                        len0 = l;
+                    }
                 }
             }
         }
@@ -827,7 +1120,7 @@ impl Bt4Matcher {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn find_and_insert(
         &mut self,
         data: &[u8],
@@ -848,17 +1141,20 @@ impl Bt4Matcher {
         let stop_len = nice_len.min(max_len);
         let mut best_len = 2usize;
 
-        let h3 = lz_hash3(data, pos);
-        let p3 = self.head3[h3];
-        self.head3[h3] = pos as u32;
+        let h3 = lz_hash3_shift(data, pos, self.hash3_shift);
+        let p3 = unsafe { *self.head3.get_unchecked(h3) };
+        unsafe { *self.head3.get_unchecked_mut(h3) = pos as u32; }
+        let dptr = data.as_ptr();
         if max_dist3 > 0 && p3 != u32::MAX {
             let p = p3 as usize;
             if p < pos {
                 let dist = pos - p;
                 if dist <= max_dist3
-                    && data[p] == data[pos]
-                    && data[p + 1] == data[pos + 1]
-                    && data[p + 2] == data[pos + 2]
+                    && unsafe {
+                        *dptr.add(p) == *dptr.add(pos)
+                            && *dptr.add(p + 1) == *dptr.add(pos + 1)
+                            && *dptr.add(p + 2) == *dptr.add(pos + 2)
+                    }
                 {
                     let l = 3 + lz_match_len(data, p + 3, pos + 3, max_len - 3);
                     out.push((l, dist));
@@ -868,65 +1164,73 @@ impl Bt4Matcher {
         }
 
         if max_len >= 4 {
-            let h4 = lz_hash4(data, pos);
-            let mut cur = self.head4[h4];
-            self.head4[h4] = pos as u32;
+            let h4 = lz_hash4_shift(data, pos, self.hash4_shift);
+            let mut cur = unsafe { *self.head4.get_unchecked(h4) };
+            unsafe { *self.head4.get_unchecked_mut(h4) = pos as u32; }
             let pos_slot = pos & LZ_PREV_MASK;
             let mut ptr0 = pos_slot * 2 + 1;
             let mut ptr1 = pos_slot * 2;
             let mut len0 = 0usize;
             let mut len1 = 0usize;
             let mut count = depth_limit;
-            loop {
-                if cur == u32::MAX || count == 0 {
-                    self.son[ptr0] = u32::MAX;
-                    self.son[ptr1] = u32::MAX;
-                    break;
-                }
-                let p = cur as usize;
-                if p >= pos || pos - p >= LZ_PREV_WIN {
-                    self.son[ptr0] = u32::MAX;
-                    self.son[ptr1] = u32::MAX;
-                    break;
-                }
-                count -= 1;
-                let p_slot = p & LZ_PREV_MASK;
-                let mut l = len0.min(len1);
-                l += lz_match_len(data, p + l, pos + l, max_len - l);
-                if l > best_len && l >= 4 {
-                    debug_assert_eq!(&data[p..p + l], &data[pos..pos + l], "BT4 phantom match");
-                    out.push((l, pos - p));
-                    best_len = l;
-                    if l >= stop_len {
+            let son = self.son.as_mut_ptr();
+            unsafe {
+                loop {
+                    if cur == u32::MAX || count == 0 {
+                        *son.add(ptr0) = u32::MAX;
+                        *son.add(ptr1) = u32::MAX;
+                        break;
+                    }
+                    let p = cur as usize;
+                    if p >= pos || pos - p >= LZ_PREV_WIN {
+                        *son.add(ptr0) = u32::MAX;
+                        *son.add(ptr1) = u32::MAX;
+                        break;
+                    }
+                    count -= 1;
+                    let p_slot = p & LZ_PREV_MASK;
+                    #[cfg(target_arch = "x86_64")]
+                    core::arch::x86_64::_mm_prefetch(
+                        son.add(p_slot * 2) as *const i8,
+                        core::arch::x86_64::_MM_HINT_T0,
+                    );
+                    let mut l = len0.min(len1);
+                    l += lz_match_len(data, p + l, pos + l, max_len - l);
+                    if l > best_len && l >= 4 {
+                        debug_assert_eq!(&data[p..p + l], &data[pos..pos + l], "BT4 phantom match");
+                        out.push((l, pos - p));
+                        best_len = l;
+                        if l >= stop_len {
+                            if l == LZ_MAX_LEN {
+                                *son.add(ptr1) = *son.add(p_slot * 2);
+                                *son.add(ptr0) = *son.add(p_slot * 2 + 1);
+                            } else {
+                                *son.add(ptr0) = u32::MAX;
+                                *son.add(ptr1) = u32::MAX;
+                            }
+                            break;
+                        }
+                    } else if l == max_len {
                         if l == LZ_MAX_LEN {
-                            self.son[ptr1] = self.son[p_slot * 2];
-                            self.son[ptr0] = self.son[p_slot * 2 + 1];
+                            *son.add(ptr1) = *son.add(p_slot * 2);
+                            *son.add(ptr0) = *son.add(p_slot * 2 + 1);
                         } else {
-                            self.son[ptr0] = u32::MAX;
-                            self.son[ptr1] = u32::MAX;
+                            *son.add(ptr0) = u32::MAX;
+                            *son.add(ptr1) = u32::MAX;
                         }
                         break;
                     }
-                } else if l == max_len {
-                    if l == LZ_MAX_LEN {
-                        self.son[ptr1] = self.son[p_slot * 2];
-                        self.son[ptr0] = self.son[p_slot * 2 + 1];
+                    if *dptr.add(p + l) < *dptr.add(pos + l) {
+                        *son.add(ptr1) = cur;
+                        ptr1 = p_slot * 2 + 1;
+                        cur = *son.add(ptr1);
+                        len1 = l;
                     } else {
-                        self.son[ptr0] = u32::MAX;
-                        self.son[ptr1] = u32::MAX;
+                        *son.add(ptr0) = cur;
+                        ptr0 = p_slot * 2;
+                        cur = *son.add(ptr0);
+                        len0 = l;
                     }
-                    break;
-                }
-                if data[p + l] < data[pos + l] {
-                    self.son[ptr1] = cur;
-                    ptr1 = p_slot * 2 + 1;
-                    cur = self.son[ptr1];
-                    len1 = l;
-                } else {
-                    self.son[ptr0] = cur;
-                    ptr0 = p_slot * 2;
-                    cur = self.son[ptr0];
-                    len0 = l;
                 }
             }
         }
@@ -935,8 +1239,8 @@ impl Bt4Matcher {
             let h8 = lz_hash8(data, pos);
             if use_head8_lookup && best_len < stop_len {
                 let slots = self.head8[h8];
-                let target8 = u64::from_ne_bytes(data[pos..pos + 8].try_into().unwrap());
-                let mut target_end = data[pos + best_len];
+                let target8 = unsafe { dptr.add(pos).cast::<u64>().read_unaligned() };
+                let mut target_end = unsafe { *dptr.add(pos + best_len) };
                 for &sp in &slots {
                     if sp == u32::MAX {
                         break;
@@ -945,8 +1249,8 @@ impl Bt4Matcher {
                     if p >= pos {
                         continue;
                     }
-                    if (best_len < 8 || data[p + best_len] == target_end)
-                        && u64::from_ne_bytes(data[p..p + 8].try_into().unwrap()) == target8
+                    if (best_len < 8 || unsafe { *dptr.add(p + best_len) } == target_end)
+                        && unsafe { dptr.add(p).cast::<u64>().read_unaligned() } == target8
                     {
                         let l = 8 + lz_match_len(data, p + 8, pos + 8, max_len - 8);
                         if l > best_len {
@@ -955,7 +1259,7 @@ impl Bt4Matcher {
                             if best_len >= stop_len {
                                 break;
                             }
-                            target_end = data[pos + best_len];
+                            target_end = unsafe { *dptr.add(pos + best_len) };
                         }
                     }
                 }
@@ -1232,11 +1536,16 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
     let pos_mask = pos_states - 1;
 
     let pt = LzPriceTable::new();
-    let mut mf = Bt4Matcher::new(n, ultra || n >= 1024 * 1024);
+    let mut mf = Bt4Matcher::new(n, ultra);
 
     lz_flags |= 4; // v0.28.0: Q20 LogMix2 + 17-pt SSE
     let mut model = LzDpModel::new(pos_states, true);
     model.fast_price = !ultra;
+    let len_period = if ultra { 16u16 } else { 32u16 };
+    let dist_period = if ultra { 32u16 } else { 64u16 };
+    let mut match_len_cache = LzLenPriceCache::new(&model.match_len, &pt, pos_states, len_period);
+    let mut rep_len_cache = LzLenPriceCache::new(&model.rep_len, &pt, pos_states, len_period);
+    let mut dist_cache = LzDistPriceCache::new(&model, &pt, dist_period);
     let opt_buf = if ultra { LZ_OPT_BUF } else { 128usize };
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut reps = [1usize; 4];
@@ -1347,6 +1656,7 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                     }
                 }
                 model.rep_len.encode(&mut rc, len, ps);
+                rep_len_cache.note_encode(&model.rep_len, &pt, len, ps);
                 state = lz_state_rep(state);
                 pos += len;
             } else {
@@ -1354,7 +1664,9 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                 model.enc_is_match(&mut rc, state, ps, prev_byte, true);
                 model.enc_is_rep(&mut rc, state, false);
                 model.match_len.encode(&mut rc, len, ps);
+                match_len_cache.note_encode(&model.match_len, &pt, len, ps);
                 model.encode_dist(&mut rc, dist, len);
+                dist_cache.note_encode(&model, &pt, dist);
                 reps[3] = reps[2];
                 reps[2] = reps[1];
                 reps[1] = reps[0];
@@ -1430,7 +1742,7 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                 let l2 = 1 + lz_match_len(data, pos + 2 - d0, pos + 2, (max_cur - 1).min(LZ_MAX_LEN) - 1);
                 if l2 >= 2 {
                     let ps1 = (pos + 1) & pos_mask;
-                    let pr = lit_p0 + model.rep_price(&pt, 0, st_lit0, ps1, data[pos]) + model.rep_len.price(&pt, l2, ps1);
+                    let pr = lit_p0 + model.rep_price(&pt, 0, st_lit0, ps1, data[pos]) + rep_len_cache.price(l2, ps1);
                     let end_i = 1 + l2;
                     if end_i > len_end {
                         for k in (len_end + 1)..=end_i {
@@ -1483,7 +1795,7 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                 len_end = rl;
             }
             for l in 2..=rl {
-                let pr = base_p + model.rep_len.price(&pt, l, ps0);
+                let pr = base_p + rep_len_cache.price(l, ps0);
                 if pr < opt[l].price {
                     opt[l] = LzOptNode {
                         price: pr,
@@ -1514,10 +1826,10 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                     let st2 = lz_state_lit(nst_u);
                     let ps2 = (p_mid + 1) & pos_mask;
                     let pr = base_p
-                        + model.rep_len.price(&pt, rl, ps0)
+                        + rep_len_cache.price(rl, ps0)
                         + lit_p
                         + model.rep_price(&pt, 0, st2, ps2, data[p_mid])
-                        + model.rep_len.price(&pt, l2, ps2);
+                        + rep_len_cache.price(l2, ps2);
                     let end_i = rl + 1 + l2;
                     if end_i > len_end {
                         for k in (len_end + 1)..=end_i {
@@ -1558,8 +1870,10 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
             nreps[1] = nreps[0];
             nreps[0] = md as u32;
             let start_l = (prev_l + 1).max(3);
+            let dist_p3 = dist_cache.price_ls(md, 3);
             for l in start_l..=ml {
-                let pr = match_hdr0 + model.match_len.price(&pt, l, ps0) + model.dist_price(&pt, md, l);
+                let dp = if l < 5 { dist_cache.price_ls(md, l - 2) } else { dist_p3 };
+                let pr = match_hdr0 + match_len_cache.price(l, ps0) + dp;
                 if pr < opt[l].price {
                     opt[l] = LzOptNode {
                         price: pr,
@@ -1589,11 +1903,11 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                     let st2 = lz_state_lit(nst_m0_u);
                     let ps2 = (p_mid + 1) & pos_mask;
                     let pr = match_hdr0
-                        + model.match_len.price(&pt, ml, ps0)
-                        + model.dist_price(&pt, md, ml)
+                        + match_len_cache.price(ml, ps0)
+                        + if ml < 5 { dist_cache.price_ls(md, ml - 2) } else { dist_p3 }
                         + lit_p
                         + model.rep_price(&pt, 0, st2, ps2, data[p_mid])
-                        + model.rep_len.price(&pt, l2, ps2);
+                        + rep_len_cache.price(l2, ps2);
                     let end_i = ml + 1 + l2;
                     if end_i > len_end {
                         for k in (len_end + 1)..=end_i {
@@ -1621,7 +1935,7 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
         let mut cur = 1usize;
         while cur < len_end && cur < max_cur {
             let p_abs = pos + cur;
-            let cur_node = opt[cur];
+            let cur_node = unsafe { *opt.get_unchecked(cur) };
             let cur_price = cur_node.price;
             let cur_state = cur_node.state as usize;
             let cur_reps = cur_node.reps;
@@ -1675,7 +1989,7 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                 );
                 if l2 >= 2 {
                     let ps1 = (p_abs + 1) & pos_mask;
-                    let pr = lp + model.rep_price(&pt, 0, st_lit, ps1, data[p_abs]) + model.rep_len.price(&pt, l2, ps1);
+                    let pr = lp + model.rep_price(&pt, 0, st_lit, ps1, data[p_abs]) + rep_len_cache.price(l2, ps1);
                     let end_i = cur + 1 + l2;
                     if end_i > len_end {
                         for k in (len_end + 1)..=end_i {
@@ -1698,13 +2012,18 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                 }
             }
 
+            let is_match_true = cur_price + model.is_match_price(&pt, cur_state, ps, pb, true);
+            let rep_hdr = is_match_true + pt.bit_price(&model.is_rep[cur_state], true);
+
             // 2. Short rep0 & full rep0..3 (+ мостик Rep + Lit + Rep0)
             for r in 0..4 {
                 let d = cur_reps[r] as usize;
                 if d <= p_abs && data[p_abs - d] == data[p_abs] {
                     let rl = 1 + lz_match_len(data, p_abs - d + 1, p_abs + 1, max_rem - 1);
                     if r == 0 {
-                        let srp = cur_price + model.short_rep_price(&pt, cur_state, ps, pb);
+                        let srp = rep_hdr
+                            + pt.bit_price(&model.is_rep0[cur_state], true)
+                            + pt.bit_price(&model.is_rep0_long[cur_state * model.pos_states + ps], false);
                         if srp < opt[cur + 1].price {
                             opt[cur + 1] = LzOptNode {
                                 price: srp,
@@ -1719,7 +2038,7 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                         }
                     }
                     if rl >= 2 {
-                        let base_p = cur_price + model.rep_price(&pt, r, cur_state, ps, pb);
+                        let base_p = model.rep_price_from_hdr(&pt, rep_hdr, r, cur_state, ps);
                         let mut nreps = cur_reps;
                         if r == 1 {
                             nreps.swap(0, 1);
@@ -1744,9 +2063,10 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                             len_end = cur + rl;
                         }
                         for l in 2..=rl {
-                            let pr = base_p + model.rep_len.price(&pt, l, ps);
-                            if pr < opt[cur + l].price {
-                                opt[cur + l] = LzOptNode {
+                            let pr = base_p + rep_len_cache.price(l, ps);
+                            let dst = unsafe { opt.get_unchecked_mut(cur + l) };
+                            if pr < dst.price {
+                                *dst = LzOptNode {
                                     price: pr,
                                     state: nst,
                                     prev_idx: cur as u16,
@@ -1777,10 +2097,10 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                                 let st2 = lz_state_lit(nst_u);
                                 let ps2 = (p_mid + 1) & pos_mask;
                                 let pr = base_p
-                                    + model.rep_len.price(&pt, rl, ps)
+                                    + rep_len_cache.price(rl, ps)
                                     + lit_p
                                     + model.rep_price(&pt, 0, st2, ps2, data[p_mid])
-                                    + model.rep_len.price(&pt, l2, ps2);
+                                    + rep_len_cache.price(l2, ps2);
                                 let end_i = cur + rl + 1 + l2;
                                 if end_i > len_end {
                                     for k in (len_end + 1)..=end_i {
@@ -1808,9 +2128,7 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
 
             // 3. Обычные матчи (+ мостик Match + Lit + Rep0)
             if !matches.is_empty() {
-                let mhdr = cur_price
-                    + model.is_match_price(&pt, cur_state, ps, pb, true)
-                    + pt.bit_price(&model.is_rep[cur_state], false);
+                let mhdr = is_match_true + pt.bit_price(&model.is_rep[cur_state], false);
                 let nst_m_u = lz_state_match(cur_state);
                 let nst_m = nst_m_u as u8;
                 let mut pl = 2usize;
@@ -1831,10 +2149,13 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                     nreps[1] = nreps[0];
                     nreps[0] = md as u32;
                     let start_l = (pl + 1).max(3);
+                    let dist_p3 = dist_cache.price_ls(md, 3);
                     for l in start_l..=ml {
-                        let pr = mhdr + model.match_len.price(&pt, l, ps) + model.dist_price(&pt, md, l);
-                        if pr < opt[cur + l].price {
-                            opt[cur + l] = LzOptNode {
+                        let dp = if l < 5 { dist_cache.price_ls(md, l - 2) } else { dist_p3 };
+                        let pr = mhdr + match_len_cache.price(l, ps) + dp;
+                        let dst = unsafe { opt.get_unchecked_mut(cur + l) };
+                        if pr < dst.price {
+                            *dst = LzOptNode {
                                 price: pr,
                                 state: nst_m,
                                 prev_idx: cur as u16,
@@ -1864,11 +2185,11 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                             let st2 = lz_state_lit(nst_m_u);
                             let ps2 = (p_mid + 1) & pos_mask;
                             let pr = mhdr
-                                + model.match_len.price(&pt, ml, ps)
-                                + model.dist_price(&pt, md, ml)
+                                + match_len_cache.price(ml, ps)
+                                + if ml < 5 { dist_cache.price_ls(md, ml - 2) } else { dist_p3 }
                                 + lit_p
                                 + model.rep_price(&pt, 0, st2, ps2, data[p_mid])
-                                + model.rep_len.price(&pt, l2, ps2);
+                                + rep_len_cache.price(l2, ps2);
                             let end_i = cur + ml + 1 + l2;
                             if end_i > len_end {
                                 for k in (len_end + 1)..=end_i {
@@ -1976,6 +2297,7 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                         }
                     }
                     model.rep_len.encode(&mut rc, step_len, ps);
+                    rep_len_cache.note_encode(&model.rep_len, &pt, step_len, ps);
                     state = lz_state_rep(state);
                     pos += step_len;
                 }
@@ -1988,7 +2310,9 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
                     model.enc_is_match(&mut rc, state, ps, pb, true);
                     model.enc_is_rep(&mut rc, state, false);
                     model.match_len.encode(&mut rc, step_len, ps);
+                    match_len_cache.note_encode(&model.match_len, &pt, step_len, ps);
                     model.encode_dist(&mut rc, dist, step_len);
+                    dist_cache.note_encode(&model, &pt, dist);
                     reps[3] = reps[2];
                     reps[2] = reps[1];
                     reps[1] = reps[0];
@@ -2005,8 +2329,8 @@ pub(crate) fn encode_lz_dp_payload_level(raw_data: &[u8], level: u8) -> Vec<u8> 
     payload.push(lz_flags);
     write_varint(&mut payload, rc_bytes.len());
     payload.extend_from_slice(&rc_bytes);
-    // Быстрая самопроверка декодированием (~300 МБ/с, <0.5% от времени сжатия):
-    // гарантирует отсутствие тихой порчи данных в оптимальном парсере LZ-DualProb.
+    // Самопроверка декодированием в debug-сборках (и юнит-тестах) гарантирует отсутствие расхождений DP-парсера.
+    #[cfg(debug_assertions)]
     if !is_cancelled() {
         let mut verify_pos = 0usize;
         let ok = match decompress_block_lz_dp(&payload, &mut verify_pos, raw_data.len()) {

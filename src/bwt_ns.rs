@@ -1866,15 +1866,18 @@ impl SmallNumbers {
     }
 }
 
-/// SOA-таблица активных символов BWT-NS на стеке (0 аллокаций, 2.25 КиБ в L1-кэше).
+/// SOA-таблица активных символов BWT-NS на стеке (0 аллокаций, ~2.8 КиБ в L1-кэше).
 /// Инвариант: префикс `0..unseen` содержит только символы с `bar == -1`,
-/// суффикс `unseen..len` — только символы с `bar >= 0`.
+/// суффикс `unseen..len` — только символы с `bar >= 0`; `pos_of[ch]` хранит текущий индекс `ch` (или `u16::MAX`).
 struct SymTable {
     c: [u8; 256],
     bar: [i32; 256],
     base: [i32; 256],
+    pos_of: [u16; 256],
     len: usize,
     unseen: usize,
+    max_bar: i32,
+    bars_monotonic: bool,
 }
 
 impl SymTable {
@@ -1884,12 +1887,16 @@ impl SymTable {
             c: [0u8; 256],
             bar: [-1i32; 256],
             base: [0i32; 256],
+            pos_of: [u16::MAX; 256],
             len: 0,
             unseen: 0,
+            max_bar: -1,
+            bars_monotonic: true,
         };
         for b in 0..256usize {
             if (mask[b >> 3] & (1 << (b & 7))) != 0 {
                 t.c[t.len] = b as u8;
+                t.pos_of[b] = t.len as u16;
                 t.len += 1;
             }
         }
@@ -1903,17 +1910,30 @@ impl SymTable {
         self.c[idx] = c;
         self.bar[idx] = bar;
         self.base[idx] = base;
+        self.pos_of[c as usize] = idx as u16;
         self.len = idx + 1;
+        if bar < self.max_bar {
+            self.bars_monotonic = false;
+        } else {
+            self.max_bar = bar;
+        }
     }
 
     #[inline(always)]
     fn remove(&mut self, idx: usize) -> u8 {
         let ch = self.c[idx];
+        self.pos_of[ch as usize] = u16::MAX;
         let n = self.len;
         if idx + 1 < n {
             self.c.copy_within(idx + 1..n, idx);
             self.bar.copy_within(idx + 1..n, idx);
             self.base.copy_within(idx + 1..n, idx);
+            for k in idx..n - 1 {
+                unsafe {
+                    let sym = *self.c.get_unchecked(k) as usize;
+                    *self.pos_of.get_unchecked_mut(sym) = k as u16;
+                }
+            }
         }
         self.len = n - 1;
         if idx < self.unseen {
@@ -1921,6 +1941,165 @@ impl SymTable {
         }
         ch
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_min_base_rev_avx2(bases: &[i32]) -> Option<(i32, usize)> {
+    use core::arch::x86_64::*;
+    let len = bases.len();
+    if len == 0 {
+        return None;
+    }
+    let ptr = bases.as_ptr();
+    let mut vmin = _mm256_set1_epi32(i32::MAX);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        vmin = _mm256_min_epi32(vmin, v);
+        i += 8;
+    }
+    let lo128 = _mm256_castsi256_si128(vmin);
+    let hi128 = _mm256_extracti128_si256(vmin, 1);
+    let m128 = _mm_min_epi32(lo128, hi128);
+    let m64 = _mm_min_epi32(m128, _mm_shuffle_epi32(m128, 0x4E));
+    let m32 = _mm_min_epi32(m64, _mm_shuffle_epi32(m64, 0xB1));
+    let mut mv = _mm_cvtsi128_si32(m32);
+    while i < len {
+        let v = *ptr.add(i);
+        if v < mv {
+            mv = v;
+        }
+        i += 1;
+    }
+    if mv == i32::MAX {
+        return None;
+    }
+    let mut j = len;
+    let rem = len & 7;
+    if rem != 0 {
+        let start = len - rem;
+        while j > start {
+            j -= 1;
+            if *ptr.add(j) == mv {
+                return Some((mv, j));
+            }
+        }
+    }
+    let v_mv = _mm256_set1_epi32(mv);
+    while j >= 8 {
+        j -= 8;
+        let v = _mm256_loadu_si256(ptr.add(j) as *const __m256i);
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi32(v, v_mv)) as u32;
+        if mask != 0 {
+            let lane = (31 - mask.leading_zeros()) >> 2;
+            return Some((mv, j + lane as usize));
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_lt_i32_avx2(bases: &[i32], threshold: i32) -> usize {
+    use core::arch::x86_64::*;
+    let len = bases.len();
+    let ptr = bases.as_ptr();
+    let v_thr = _mm256_set1_epi32(threshold);
+    let mut vacc = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let cmp = _mm256_cmpgt_epi32(v_thr, v); // -1 where v < threshold
+        vacc = _mm256_sub_epi32(vacc, cmp);
+        i += 8;
+    }
+    let lo128 = _mm256_castsi256_si128(vacc);
+    let hi128 = _mm256_extracti128_si256(vacc, 1);
+    let s128 = _mm_add_epi32(lo128, hi128);
+    let s64 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
+    let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, 0xB1));
+    let mut cnt = _mm_cvtsi128_si32(s32) as usize;
+    while i < len {
+        cnt += (*ptr.add(i) < threshold) as usize;
+        i += 1;
+    }
+    cnt
+}
+
+#[inline(always)]
+fn find_min_base_rev(bases: &[i32], use_avx2: bool) -> Option<(i32, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && bases.len() >= 16 {
+        return unsafe { find_min_base_rev_avx2(bases) };
+    }
+    let _ = use_avx2;
+    let mut mv = i32::MAX;
+    let mut best_off = 0usize;
+    let mut k = bases.len();
+    while k > 0 {
+        k -= 1;
+        let v = unsafe { *bases.get_unchecked(k) };
+        if v < mv {
+            mv = v;
+            best_off = k;
+        }
+    }
+    if mv == i32::MAX { None } else { Some((mv, best_off)) }
+}
+
+#[inline(always)]
+fn count_lt_i32(bases: &[i32], threshold: i32, use_avx2: bool) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && bases.len() >= 16 {
+        return unsafe { count_lt_i32_avx2(bases, threshold) };
+    }
+    let _ = use_avx2;
+    let mut cnt = 0usize;
+    for &v in bases {
+        cnt += (v < threshold) as usize;
+    }
+    cnt
+}
+
+#[inline(always)]
+fn collect_boosted_indices(
+    pos_of: &[u16; 256],
+    unseen: usize,
+    elig_end: usize,
+    pos: usize,
+    la: [u8; 2],
+    la2: [u8; 2],
+    lb_opt: Option<[u8; 2]>,
+    out: &mut [usize; 6],
+) -> usize {
+    if pos == 0 {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut add = |b: u8| {
+        let idx = unsafe { *pos_of.get_unchecked(b as usize) } as usize;
+        if idx >= unseen && idx < elig_end {
+            for k in 0..n {
+                if out[k] == idx {
+                    return;
+                }
+            }
+            out[n] = idx;
+            n += 1;
+        }
+    };
+    add(la[0]);
+    add(la[1]);
+    if pos > 1 {
+        add(la2[0]);
+        add(la2[1]);
+    }
+    if let Some(lb) = lb_opt {
+        add(lb[0]);
+        add(lb[1]);
+    }
+    n
 }
 
 #[cold]
@@ -2049,6 +2228,10 @@ pub(crate) fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, con
     let mut keys = [0u64; 256];
 
     let lut = log_lut();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
     let mut mdl = BwtNsV3Model::<P>::new(Q20_SSE, V32, V4);
     let mut rc = RangeEncoder::with_capacity(n / 3 + 64);
     let mut r0_hist = 0usize;
@@ -2081,75 +2264,169 @@ pub(crate) fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, con
             } else {
                 None
             };
-            let mut smask = [0u64; 4];
-            if pos > 0 {
-                smask[(la[0] >> 6) as usize] |= 1u64 << (la[0] & 63);
-                smask[(la[1] >> 6) as usize] |= 1u64 << (la[1] & 63);
-                if pos > 1 {
-                    smask[(la2[0] >> 6) as usize] |= 1u64 << (la2[0] & 63);
-                    smask[(la2[1] >> 6) as usize] |= 1u64 << (la2[1] & 63);
-                }
-                if V32 {
-                    if let Some(lb) = lb_opt {
-                        smask[(lb[0] >> 6) as usize] |= 1u64 << (lb[0] & 63);
-                        smask[(lb[1] >> 6) as usize] |= 1u64 << (lb[1] & 63);
-                    }
-                }
-            }
+            let sym_len = symbols.len;
+            let unseen = symbols.unseen;
+            let has_pos2 = pos > 1;
             let mut el_len = 0usize;
             let mut target_sym_idx = 0usize;
             let mut target_key = 0u64;
             let mut found_target = false;
             let mut min_key = u64::MAX;
             let mut top_ch = 0u8;
-
-            let sym_len = symbols.len;
-            let unseen = symbols.unseen;
-            let has_pos2 = pos > 1;
-            let bars = &symbols.bar[..sym_len];
-            let cs = &symbols.c[..sym_len];
-            let bases = &symbols.base[..sym_len];
-            let mut i = sym_len;
-            while i > unseen {
-                i -= 1;
-                if bars[i] < pos_i32 {
-                    let c = cs[i];
-                    let base_sc = bases[i];
-                    let sc0 = (pos_i32 + base_sc) as u64;
-                    let (sc, src) = if (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
-                        apply_smask_boost::<V32>(c, sc0, has_pos2, la, la2, lb_opt)
-                    } else {
-                        (sc0, 0u64)
-                    };
-                    let k = (sc << 10) | ((3 - src) << 8) | (el_len as u64);
-                    keys[el_len & 255] = k;
-                    if k < min_key {
-                        min_key = k;
-                        top_ch = c;
-                    }
-                    if c == ch {
-                        target_sym_idx = i;
-                        target_key = k;
-                        found_target = true;
-                    }
-                    el_len += 1;
-                }
-            }
-            let seen_el_len = el_len;
-            el_len = seen_el_len + unseen;
-            if seen_el_len == 0 && unseen > 0 {
-                min_key = (1_000_000_000u64 << 10) | (3u64 << 8);
-                top_ch = symbols.c[unseen - 1];
-            }
+            let seen_el_len: usize;
             let mut unseen_rank = 0usize;
-            if !found_target {
-                let mut ui = unseen;
-                while ui > 0 {
-                    ui -= 1;
-                    if symbols.c[ui] == ch {
-                        target_sym_idx = ui;
-                        unseen_rank = seen_el_len + (unseen - 1 - ui);
-                        break;
+            let mut fast_rank: Option<usize> = None;
+
+            if symbols.bars_monotonic {
+                let mut elig_end = sym_len;
+                while elig_end > unseen && symbols.bar[elig_end - 1] >= pos_i32 {
+                    elig_end -= 1;
+                }
+                seen_el_len = elig_end - unseen;
+                el_len = seen_el_len + unseen;
+
+                let t_idx = symbols.pos_of[ch as usize] as usize;
+                debug_assert!(t_idx < elig_end);
+                target_sym_idx = t_idx;
+
+                if seen_el_len == 0 {
+                    if unseen > 0 {
+                        min_key = (1_000_000_000u64 << 10) | (3u64 << 8);
+                        top_ch = symbols.c[unseen - 1];
+                        unseen_rank = unseen - 1 - t_idx;
+                    }
+                } else {
+                    let mut boost_idx = [0usize; 6];
+                    let n_boost = collect_boosted_indices(
+                        &symbols.pos_of,
+                        unseen,
+                        elig_end,
+                        pos,
+                        la,
+                        la2,
+                        if V32 { lb_opt } else { None },
+                        &mut boost_idx,
+                    );
+                    let mut boost_saved = [(0usize, 0i32, 0u64); 6];
+                    for k in 0..n_boost {
+                        let idx = boost_idx[k];
+                        let old_base = symbols.base[idx];
+                        let c = symbols.c[idx];
+                        let sc0 = (pos_i32 + old_base) as u64;
+                        let (sc, src) = apply_smask_boost::<V32>(c, sc0, has_pos2, la, la2, lb_opt);
+                        let el_i = elig_end - 1 - idx;
+                        let key = (sc << 10) | ((3 - src) << 8) | (el_i as u64);
+                        boost_saved[k] = (idx, old_base, key);
+                        if key < min_key {
+                            min_key = key;
+                            top_ch = c;
+                        }
+                        if idx == t_idx {
+                            target_key = key;
+                            found_target = true;
+                        }
+                        symbols.base[idx] = i32::MAX;
+                    }
+                    if t_idx >= unseen && !found_target {
+                        let sc0 = (pos_i32 + symbols.base[t_idx]) as u64;
+                        let el_i = elig_end - 1 - t_idx;
+                        target_key = (sc0 << 10) | (3u64 << 8) | (el_i as u64);
+                        found_target = true;
+                    } else if t_idx < unseen {
+                        unseen_rank = seen_el_len + (unseen - 1 - t_idx);
+                    }
+                    if let Some((mv, off)) = find_min_base_rev(&symbols.base[unseen..elig_end], use_avx2) {
+                        let idx = unseen + off;
+                        let sc0 = (pos_i32 + mv) as u64;
+                        let el_i = elig_end - 1 - idx;
+                        let key = (sc0 << 10) | (3u64 << 8) | (el_i as u64);
+                        if key < min_key {
+                            min_key = key;
+                            top_ch = symbols.c[idx];
+                        }
+                    }
+                    if el_len > 1 && found_target && target_key != min_key {
+                        let t_sc = (target_key >> 10) as i64;
+                        let t_src_inv = (target_key >> 8) & 3;
+                        let t_el = (target_key & 255) as usize;
+                        let t_base = (t_sc - pos_i32 as i64) as i32;
+                        let bases_sl = &symbols.base[unseen..elig_end];
+                        let mut r = count_lt_i32(bases_sl, t_base, use_avx2);
+                        if t_src_inv == 3 {
+                            let start_tie = seen_el_len - t_el;
+                            for &v in &bases_sl[start_tie..] {
+                                r += (v == t_base) as usize;
+                            }
+                        }
+                        for k in 0..n_boost {
+                            r += (boost_saved[k].2 < target_key) as usize;
+                        }
+                        fast_rank = Some(r);
+                    }
+                    for k in 0..n_boost {
+                        symbols.base[boost_saved[k].0] = boost_saved[k].1;
+                    }
+                }
+            } else {
+                let mut smask = [0u64; 4];
+                if pos > 0 {
+                    smask[(la[0] >> 6) as usize] |= 1u64 << (la[0] & 63);
+                    smask[(la[1] >> 6) as usize] |= 1u64 << (la[1] & 63);
+                    if pos > 1 {
+                        smask[(la2[0] >> 6) as usize] |= 1u64 << (la2[0] & 63);
+                        smask[(la2[1] >> 6) as usize] |= 1u64 << (la2[1] & 63);
+                    }
+                    if V32 {
+                        if let Some(lb) = lb_opt {
+                            smask[(lb[0] >> 6) as usize] |= 1u64 << (lb[0] & 63);
+                            smask[(lb[1] >> 6) as usize] |= 1u64 << (lb[1] & 63);
+                        }
+                    }
+                }
+                let bars = &symbols.bar[..sym_len];
+                let cs = &symbols.c[..sym_len];
+                let bases = &symbols.base[..sym_len];
+                let mut i = sym_len;
+                while i > unseen {
+                    i -= 1;
+                    if bars[i] < pos_i32 {
+                        let c = cs[i];
+                        let base_sc = bases[i];
+                        let sc0 = (pos_i32 + base_sc) as u64;
+                        let (sc, src) = if (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
+                            apply_smask_boost::<V32>(c, sc0, has_pos2, la, la2, lb_opt)
+                        } else {
+                            (sc0, 0u64)
+                        };
+                        let k = (sc << 10) | ((3 - src) << 8) | (el_len as u64);
+                        keys[el_len & 255] = k;
+                        if k < min_key {
+                            min_key = k;
+                            top_ch = c;
+                        }
+                        if c == ch {
+                            target_sym_idx = i;
+                            target_key = k;
+                            found_target = true;
+                        }
+                        el_len += 1;
+                    }
+                }
+                seen_el_len = el_len;
+                el_len = seen_el_len + unseen;
+                if seen_el_len == 0 && unseen > 0 {
+                    min_key = (1_000_000_000u64 << 10) | (3u64 << 8);
+                    top_ch = symbols.c[unseen - 1];
+                }
+                if !found_target {
+                    let mut ui = unseen;
+                    while ui > 0 {
+                        ui -= 1;
+                        if symbols.c[ui] == ch {
+                            target_sym_idx = ui;
+                            unseen_rank = seen_el_len + (unseen - 1 - ui);
+                            break;
+                        }
                     }
                 }
             }
@@ -2159,6 +2436,8 @@ pub(crate) fn encode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, con
                     unseen_rank
                 } else if target_key == min_key {
                     0
+                } else if let Some(r) = fast_rank {
+                    r
                 } else {
                     let mut r = 0usize;
                     for j in 0..seen_el_len {
@@ -2986,6 +3265,10 @@ pub(crate) fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, con
     let mut items = [0u64; 256];
 
     let lut = log_lut();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
     let mut mdl = BwtNsV3Model::<P>::new(Q20_SSE, V32, V4);
     let mut r0_hist = 0usize;
     let mut run_hist = 0usize;
@@ -3019,58 +3302,116 @@ pub(crate) fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, con
             } else {
                 None
             };
-            let mut smask = [0u64; 4];
-            if cur_pos > 0 {
-                smask[(la[0] >> 6) as usize] |= 1u64 << (la[0] & 63);
-                smask[(la[1] >> 6) as usize] |= 1u64 << (la[1] & 63);
-                if cur_pos > 1 {
-                    smask[(la2[0] >> 6) as usize] |= 1u64 << (la2[0] & 63);
-                    smask[(la2[1] >> 6) as usize] |= 1u64 << (la2[1] & 63);
-                }
-                if V32 {
-                    if let Some(lb) = lb_opt {
-                        smask[(lb[0] >> 6) as usize] |= 1u64 << (lb[0] & 63);
-                        smask[(lb[1] >> 6) as usize] |= 1u64 << (lb[1] & 63);
-                    }
-                }
-            }
-            let mut el_len = 0usize;
-            let mut min_item = u64::MAX;
-            let mut min_item1 = u64::MAX;
-
             let sym_len = symbols.len;
             let unseen = symbols.unseen;
             let has_pos2 = cur_pos > 1;
-            let bars = &symbols.bar[..sym_len];
-            let cs = &symbols.c[..sym_len];
-            let bases = &symbols.base[..sym_len];
-            let mut i = sym_len;
-            while i > unseen {
-                i -= 1;
-                if bars[i] < pos_i32 {
-                    let c = cs[i];
-                    let base_sc = bases[i];
-                    let sc0 = (pos_i32 + base_sc) as u64;
-                    let (sc, src) = if (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
-                        apply_smask_boost::<V32>(c, sc0, has_pos2, la, la2, lb_opt)
-                    } else {
-                        (sc0, 0u64)
-                    };
-                    let it = (sc << 18) | ((3 - src) << 16) | ((el_len as u64) << 8) | (i as u64);
-                    items[el_len & 255] = it;
-                    if it < min_item1 {
+            let mut min_item = u64::MAX;
+            let mut min_item1 = u64::MAX;
+            let seen_el_len: usize;
+            let el_len: usize;
+            let mut fast_elig_end = 0usize;
+            let mut fast_n_boost = 0usize;
+            let mut fast_boost_saved = [(0usize, 0i32, 0u64); 6];
+            let mut fast_top0_boost: Option<usize> = None;
+            let mut fast_nb0: Option<(u64, usize, i32)> = None;
+            let fast_path_used = symbols.bars_monotonic;
+
+            if fast_path_used {
+                let mut elig_end = sym_len;
+                while elig_end > unseen && symbols.bar[elig_end - 1] >= pos_i32 {
+                    elig_end -= 1;
+                }
+                fast_elig_end = elig_end;
+                seen_el_len = elig_end - unseen;
+                el_len = seen_el_len + unseen;
+                if seen_el_len > 0 {
+                    let mut boost_idx = [0usize; 6];
+                    let n_boost = collect_boosted_indices(
+                        &symbols.pos_of,
+                        unseen,
+                        elig_end,
+                        cur_pos,
+                        la,
+                        la2,
+                        if V32 { lb_opt } else { None },
+                        &mut boost_idx,
+                    );
+                    fast_n_boost = n_boost;
+                    for k in 0..n_boost {
+                        let idx = boost_idx[k];
+                        let old_base = symbols.base[idx];
+                        let c = symbols.c[idx];
+                        let sc0 = (pos_i32 + old_base) as u64;
+                        let (sc, src) = apply_smask_boost::<V32>(c, sc0, has_pos2, la, la2, lb_opt);
+                        let el_i = elig_end - 1 - idx;
+                        let it = (sc << 18) | ((3 - src) << 16) | ((el_i as u64) << 8) | (idx as u64);
+                        fast_boost_saved[k] = (idx, old_base, it);
                         if it < min_item {
-                            min_item1 = min_item;
                             min_item = it;
-                        } else {
-                            min_item1 = it;
+                            fast_top0_boost = Some(k);
+                        }
+                        symbols.base[idx] = i32::MAX;
+                    }
+                    if let Some((mv0, off0)) = find_min_base_rev(&symbols.base[unseen..elig_end], use_avx2) {
+                        let idx0 = unseen + off0;
+                        let sc0 = (pos_i32 + mv0) as u64;
+                        let el_i0 = elig_end - 1 - idx0;
+                        let it0 = (sc0 << 18) | (3u64 << 16) | ((el_i0 as u64) << 8) | (idx0 as u64);
+                        fast_nb0 = Some((it0, idx0, mv0));
+                        if it0 < min_item {
+                            min_item = it0;
+                            fast_top0_boost = None;
                         }
                     }
-                    el_len += 1;
                 }
+            } else {
+                let mut smask = [0u64; 4];
+                if cur_pos > 0 {
+                    smask[(la[0] >> 6) as usize] |= 1u64 << (la[0] & 63);
+                    smask[(la[1] >> 6) as usize] |= 1u64 << (la[1] & 63);
+                    if cur_pos > 1 {
+                        smask[(la2[0] >> 6) as usize] |= 1u64 << (la2[0] & 63);
+                        smask[(la2[1] >> 6) as usize] |= 1u64 << (la2[1] & 63);
+                    }
+                    if V32 {
+                        if let Some(lb) = lb_opt {
+                            smask[(lb[0] >> 6) as usize] |= 1u64 << (lb[0] & 63);
+                            smask[(lb[1] >> 6) as usize] |= 1u64 << (lb[1] & 63);
+                        }
+                    }
+                }
+                let mut el_c = 0usize;
+                let bars = &symbols.bar[..sym_len];
+                let cs = &symbols.c[..sym_len];
+                let bases = &symbols.base[..sym_len];
+                let mut i = sym_len;
+                while i > unseen {
+                    i -= 1;
+                    if bars[i] < pos_i32 {
+                        let c = cs[i];
+                        let base_sc = bases[i];
+                        let sc0 = (pos_i32 + base_sc) as u64;
+                        let (sc, src) = if (smask[(c >> 6) as usize] & (1u64 << (c & 63))) != 0 {
+                            apply_smask_boost::<V32>(c, sc0, has_pos2, la, la2, lb_opt)
+                        } else {
+                            (sc0, 0u64)
+                        };
+                        let it = (sc << 18) | ((3 - src) << 16) | ((el_c as u64) << 8) | (i as u64);
+                        items[el_c & 255] = it;
+                        if it < min_item1 {
+                            if it < min_item {
+                                min_item1 = min_item;
+                                min_item = it;
+                            } else {
+                                min_item1 = it;
+                            }
+                        }
+                        el_c += 1;
+                    }
+                }
+                seen_el_len = el_c;
+                el_len = seen_el_len + unseen;
             }
-            let seen_el_len = el_len;
-            el_len = seen_el_len + unseen;
             if unseen > 0 && seen_el_len < 2 {
                 if seen_el_len == 0 {
                     min_item = (1_000_000_000u64 << 18) | (3u64 << 16) | ((unseen - 1) as u64);
@@ -3087,8 +3428,13 @@ pub(crate) fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, con
             }
 
             let chosen_sym_idx = if el_len == 1 {
+                if fast_path_used {
+                    for k in 0..fast_n_boost {
+                        symbols.base[fast_boost_saved[k].0] = fast_boost_saved[k].1;
+                    }
+                }
                 if seen_el_len == 1 {
-                    (items[0] & 0xFF) as usize
+                    (min_item & 0xFF) as usize
                 } else {
                     unseen - 1
                 }
@@ -3281,7 +3627,97 @@ pub(crate) fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, con
                 }
 
                 if rank >= seen_el_len {
+                    if fast_path_used {
+                        for k in 0..fast_n_boost {
+                            symbols.base[fast_boost_saved[k].0] = fast_boost_saved[k].1;
+                        }
+                    }
                     unseen - 1 - (rank - seen_el_len)
+                } else if fast_path_used {
+                    let chosen_item = if rank == 0 {
+                        min_item
+                    } else if rank <= 7 {
+                        let mut boost_used = 0u8;
+                        let mut masked_nb = [(0usize, 0i32); 8];
+                        let mut n_masked = 0usize;
+                        let mut cur_nb = fast_nb0;
+                        if let Some(bk) = fast_top0_boost {
+                            boost_used |= 1u8 << bk;
+                        } else if let Some((_, idx0, mv0)) = cur_nb {
+                            masked_nb[0] = (idx0, mv0);
+                            n_masked = 1;
+                            symbols.base[idx0] = i32::MAX;
+                            cur_nb = None;
+                        }
+                        let mut res_item = min_item;
+                        for step in 1..=rank {
+                            if cur_nb.is_none() {
+                                if let Some((mv, off)) = find_min_base_rev(&symbols.base[unseen..fast_elig_end], use_avx2) {
+                                    let idx = unseen + off;
+                                    let el_i = fast_elig_end - 1 - idx;
+                                    let it = (((pos_i32 + mv) as u64) << 18) | (3u64 << 16) | ((el_i as u64) << 8) | (idx as u64);
+                                    cur_nb = Some((it, idx, mv));
+                                }
+                            }
+                            let mut best_b_item = u64::MAX;
+                            let mut best_b_k = 0usize;
+                            for k in 0..fast_n_boost {
+                                if (boost_used & (1u8 << k)) == 0 && fast_boost_saved[k].2 < best_b_item {
+                                    best_b_item = fast_boost_saved[k].2;
+                                    best_b_k = k;
+                                }
+                            }
+                            let nb_it = cur_nb.map_or(u64::MAX, |x| x.0);
+                            if best_b_item < nb_it {
+                                if step == rank {
+                                    res_item = best_b_item;
+                                    break;
+                                }
+                                boost_used |= 1u8 << best_b_k;
+                            } else {
+                                let (it, idx, mv) = cur_nb.unwrap();
+                                if step == rank {
+                                    res_item = it;
+                                    break;
+                                }
+                                masked_nb[n_masked] = (idx, mv);
+                                n_masked += 1;
+                                symbols.base[idx] = i32::MAX;
+                                cur_nb = None;
+                            }
+                        }
+                        for k in 0..n_masked {
+                            symbols.base[masked_nb[k].0] = masked_nb[k].1;
+                        }
+                        res_item
+                    } else {
+                        for k in 0..fast_n_boost {
+                            symbols.base[fast_boost_saved[k].0] = fast_boost_saved[k].1;
+                        }
+                        let bases_sl = &symbols.base[unseen..fast_elig_end];
+                        for off in 0..seen_el_len {
+                            let idx = unseen + off;
+                            let el_i = seen_el_len - 1 - off;
+                            let sc0 = (pos_i32 + unsafe { *bases_sl.get_unchecked(off) }) as u64;
+                            unsafe {
+                                *items.get_unchecked_mut(el_i) =
+                                    (sc0 << 18) | (3u64 << 16) | ((el_i as u64) << 8) | (idx as u64);
+                            }
+                        }
+                        for k in 0..fast_n_boost {
+                            let (idx, _, b_item) = fast_boost_saved[k];
+                            let el_i = fast_elig_end - 1 - idx;
+                            unsafe { *items.get_unchecked_mut(el_i) = b_item; }
+                        }
+                        let (_, nth, _) = items[..seen_el_len].select_nth_unstable(rank);
+                        *nth
+                    };
+                    if rank <= 7 {
+                        for k in 0..fast_n_boost {
+                            symbols.base[fast_boost_saved[k].0] = fast_boost_saved[k].1;
+                        }
+                    }
+                    (chosen_item & 0xFF) as usize
                 } else {
                     let chosen_item = match rank {
                         0 => min_item,
@@ -3291,7 +3727,7 @@ pub(crate) fn decode_bwt_ns_v3_stream_impl<P: ProbCell, const Q20_SSE: bool, con
                             let mut m1 = u64::MAX;
                             let mut m2 = u64::MAX;
                             for j in 0..seen_el_len {
-                                let v = items[j];
+                                let v = unsafe { *items.get_unchecked(j) };
                                 if v < m0 { m2 = m1; m1 = m0; m0 = v; }
                                 else if v < m1 { m2 = m1; m1 = v; }
                                 else if v < m2 { m2 = v; }

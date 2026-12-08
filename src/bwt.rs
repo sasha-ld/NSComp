@@ -154,7 +154,7 @@ fn suffix_u64_be(data: &[u8], p: usize, off: usize) -> u64 {
     let start = p + off;
     let n = data.len();
     if start + 8 <= n {
-        u64::from_be_bytes(data[start..start + 8].try_into().unwrap())
+        unsafe { u64::from_be(data.as_ptr().add(start).cast::<u64>().read_unaligned()) }
     } else {
         let mut buf = [0u8; 8];
         if start < n {
@@ -165,24 +165,27 @@ fn suffix_u64_be(data: &[u8], p: usize, off: usize) -> u64 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn cmp_suffix_exact(data: &[u8], a: usize, b: usize, mut off: usize) -> std::cmp::Ordering {
     let n = data.len();
-    while a + off + 8 <= n && b + off + 8 <= n {
-        let va = u64::from_be_bytes(data[a + off..a + off + 8].try_into().unwrap());
-        let vb = u64::from_be_bytes(data[b + off..b + off + 8].try_into().unwrap());
-        if va != vb {
-            return va.cmp(&vb);
+    let ptr = data.as_ptr();
+    unsafe {
+        while a + off + 8 <= n && b + off + 8 <= n {
+            let va = u64::from_be(ptr.add(a + off).cast::<u64>().read_unaligned());
+            let vb = u64::from_be(ptr.add(b + off).cast::<u64>().read_unaligned());
+            if va != vb {
+                return va.cmp(&vb);
+            }
+            off += 8;
         }
-        off += 8;
-    }
-    while a + off < n && b + off < n {
-        let ca = data[a + off];
-        let cb = data[b + off];
-        if ca != cb {
-            return ca.cmp(&cb);
+        while a + off < n && b + off < n {
+            let ca = *ptr.add(a + off);
+            let cb = *ptr.add(b + off);
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            off += 1;
         }
-        off += 1;
     }
     // Суффикс, раньше достигший конца (виртуальный стоп-символ 0), строго меньше
     b.cmp(&a)
@@ -287,8 +290,8 @@ fn try_sort_lms_parallel_2byte(data: &[u8], is_s_bits: &[u64]) -> Option<Vec<u32
         .unwrap_or(1)
         .min(8);
     // На 1 ядре используем линейный SA-IS; на 2–3 ядрах 2-байтная параллельная сортировка
-    // выгодна на крупных блоках (>= 1 МиБ), а на 4+ ядрах — уже от 128 КиБ.
-    if num_threads < 2 || (num_threads < 4 && raw_n < 1_048_576) {
+    // выгодна уже от 256 КиБ, а на 4+ ядрах — от 128 КиБ.
+    if num_threads < 2 || (num_threads < 4 && raw_n < 262_144) {
         return None;
     }
 
@@ -471,27 +474,35 @@ pub(crate) fn sais_u8(data: &[u8]) -> Vec<u32> {
     };
 
     let induce = |sa: &mut [u32], bits: &[u64]| {
+        debug_assert_eq!(sa.len(), n);
+        let sa_ptr = sa.as_mut_ptr();
+        let d_ptr = data.as_ptr();
+        let b_ptr = bits.as_ptr();
         let mut heads = get_heads(&bucket_sizes);
-        for i in 0..n {
-            let p = sa[i];
-            if p != u32::MAX && p > 0 {
-                let prev = (p - 1) as usize;
-                if !get_s(bits, prev) {
-                    let c = (data[prev] as usize) + 1;
-                    sa[heads[c] as usize] = prev as u32;
-                    heads[c] += 1;
+        unsafe {
+            for i in 0..n {
+                let p = *sa_ptr.add(i);
+                if p != u32::MAX && p > 0 {
+                    let prev = (p - 1) as usize;
+                    if ((*b_ptr.add(prev >> 6) >> (prev & 63)) & 1) == 0 {
+                        let c = (*d_ptr.add(prev) as usize) + 1;
+                        let dst = *heads.get_unchecked(c) as usize;
+                        *sa_ptr.add(dst) = prev as u32;
+                        *heads.get_unchecked_mut(c) = (dst + 1) as u32;
+                    }
                 }
             }
-        }
-        let mut tails = get_tails(&bucket_sizes);
-        for i in (0..n).rev() {
-            let p = sa[i];
-            if p != u32::MAX && p > 0 {
-                let prev = (p - 1) as usize;
-                if get_s(bits, prev) {
-                    let c = (data[prev] as usize) + 1;
-                    tails[c] -= 1;
-                    sa[tails[c] as usize] = prev as u32;
+            let mut tails = get_tails(&bucket_sizes);
+            for i in (0..n).rev() {
+                let p = *sa_ptr.add(i);
+                if p != u32::MAX && p > 0 {
+                    let prev = (p - 1) as usize;
+                    if ((*b_ptr.add(prev >> 6) >> (prev & 63)) & 1) != 0 {
+                        let c = (*d_ptr.add(prev) as usize) + 1;
+                        let dst = (*tails.get_unchecked(c) - 1) as usize;
+                        *tails.get_unchecked_mut(c) = dst as u32;
+                        *sa_ptr.add(dst) = prev as u32;
+                    }
                 }
             }
         }

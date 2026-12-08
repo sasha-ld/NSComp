@@ -108,6 +108,7 @@ struct GuiPackResult {
     speed_mb_s: f64,
     blocks_summary: String,
     encrypted: bool,
+    volumes_count: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -215,9 +216,11 @@ async fn pack_archive(
     algo: String,
     block_mb: usize,
     password: Option<String>,
+    volume_mb: Option<u64>,
 ) -> Result<GuiPackResult, String> {
     let mode = parse_mode(&algo);
     let block_size = block_mb.clamp(1, 64) * 1_048_576;
+    let vol_mb_opt = volume_mb.filter(|&v| v > 0).map(|v| v.clamp(1, 65536));
     let op_guard = ActiveOpGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _op_guard = op_guard;
@@ -227,14 +230,105 @@ async fn pack_archive(
         emit_progress(&app, "Сбор файлов и сжатие...", 0, 0, 0, 1, t0);
 
         let app_c = app.clone();
-        let summary = archive::create_nsc_archive(
+        let (summary, final_output_path, volumes_count) = if let Some(v_mb) = vol_mb_opt {
+            let (s, vols) = archive::create_nsc_archive_volumes(
+                &paths,
+                &out,
+                mode,
+                block_size,
+                password.as_deref(),
+                v_mb * 1_048_576,
+                move |db, tb, dbytes, tbytes| {
+                    emit_progress(&app_c, "Сжатие и нарезка томов (NS12)...", db, tb, dbytes, tbytes, t0);
+                },
+            )?;
+            let first = vols
+                .first()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or(output_path);
+            (s, first, vols.len())
+        } else {
+            let s = archive::create_nsc_archive(
+                &paths,
+                &out,
+                mode,
+                block_size,
+                password.as_deref(),
+                move |db, tb, dbytes, tbytes| {
+                    emit_progress(&app_c, "Сжатие блоков (NS12)...", db, tb, dbytes, tbytes, t0);
+                },
+            )?;
+            (s, output_path, 1usize)
+        };
+
+        let dt = t0.elapsed().as_secs_f64();
+        let ratio = if summary.total_input_bytes == 0 {
+            100.0
+        } else {
+            (summary.archive_bytes as f64 / summary.total_input_bytes as f64) * 100.0
+        };
+        let speed = (summary.total_input_bytes as f64 / 1_048_576.0) / dt.max(0.0001);
+
+        emit_progress(
+            &app,
+            if volumes_count > 1 {
+                "Многотомный архив создан"
+            } else {
+                "Архив успешно создан"
+            },
+            1,
+            1,
+            summary.total_input_bytes as usize,
+            summary.total_input_bytes.max(1) as usize,
+            t0,
+        );
+
+        Ok(GuiPackResult {
+            output_path: final_output_path,
+            files_count: summary.files_count,
+            dirs_count: summary.dirs_count,
+            input_size: summary.total_input_bytes,
+            output_size: summary.archive_bytes,
+            ratio_percent: ratio,
+            elapsed_ms: dt * 1000.0,
+            speed_mb_s: speed,
+            blocks_summary: format_blocks(summary.stats),
+            encrypted: summary.encrypted,
+            volumes_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока: {}", e))?
+}
+
+#[tauri::command]
+async fn append_archive(
+    app: AppHandle,
+    archive_path: String,
+    inputs: Vec<String>,
+    algo: String,
+    block_mb: usize,
+    password: Option<String>,
+) -> Result<GuiPackResult, String> {
+    let mode = parse_mode(&algo);
+    let block_size = block_mb.clamp(1, 64) * 1_048_576;
+    let op_guard = ActiveOpGuard::acquire()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _op_guard = op_guard;
+        let arc = PathBuf::from(&archive_path);
+        let paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
+        let t0 = Instant::now();
+        emit_progress(&app, "Дописывание в архив NSCA...", 0, 0, 0, 1, t0);
+
+        let app_c = app.clone();
+        let summary = archive::append_to_nsc_archive(
+            &arc,
             &paths,
-            &out,
             mode,
             block_size,
             password.as_deref(),
             move |db, tb, dbytes, tbytes| {
-                emit_progress(&app_c, "Сжатие блоков (NS12)...", db, tb, dbytes, tbytes, t0);
+                emit_progress(&app_c, "Дописывание новых блоков...", db, tb, dbytes, tbytes, t0);
             },
         )?;
 
@@ -248,7 +342,7 @@ async fn pack_archive(
 
         emit_progress(
             &app,
-            "Архив успешно создан",
+            "Файлы дописаны в архив",
             1,
             1,
             summary.total_input_bytes as usize,
@@ -257,7 +351,7 @@ async fn pack_archive(
         );
 
         Ok(GuiPackResult {
-            output_path,
+            output_path: archive_path,
             files_count: summary.files_count,
             dirs_count: summary.dirs_count,
             input_size: summary.total_input_bytes,
@@ -267,6 +361,7 @@ async fn pack_archive(
             speed_mb_s: speed,
             blocks_summary: format_blocks(summary.stats),
             encrypted: summary.encrypted,
+            volumes_count: 1,
         })
     })
     .await
@@ -492,11 +587,20 @@ fn build_extract_dest(src: &str, into_subfolder: bool) -> String {
     if !into_subfolder {
         return parent.to_string_lossy().to_string();
     }
-    let stem = p
-        .file_stem()
+    let fname = p
+        .file_name()
         .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "extracted".to_string());
+        .unwrap_or_default();
+    let trimmed = if fname.to_ascii_lowercase().ends_with(".nsc.001") {
+        fname[..fname.len() - 8].to_string()
+    } else if fname.to_ascii_lowercase().ends_with(".001") {
+        fname[..fname.len() - 4].to_string()
+    } else {
+        p.file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+    let stem = if trimmed.is_empty() { "extracted".to_string() } else { trimmed };
     parent.join(stem).to_string_lossy().to_string()
 }
 
@@ -662,6 +766,7 @@ fn main() {
             open_archive_info,
             is_directory_path,
             pack_archive,
+            append_archive,
             extract_archive,
             extract_selected,
             test_archive,

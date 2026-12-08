@@ -1,4 +1,4 @@
-# BWT-NS (`Numbers + Symbols`), `NS-CM v2` & NSComp v0.35.0: Technical Specification
+# BWT-NS (`Numbers + Symbols`), `NS-CM v3`, `NS-Img2D v2` & NSComp v0.36.0: Technical Specification
 
 > **Post-BWT transform:** `BWT-NS v4` (*Numbers–Symbols Dual-Queue Transform with barrier pruning & `AdapProb`*), **A. Ksenofontov (2026)**.
 > **Context Mixing:** `NS-CM v3` (24-model bit-level context mixer with 4-way tagged `MatchModelV3`, `4 × LogMix24 → LogMix4` adaptive-rate AVX2 vectorization, 3-stage SSE, built-in x64/ARM64 BCJ, and deterministic 2-stripe parallelism).

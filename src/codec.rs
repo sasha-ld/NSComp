@@ -1541,9 +1541,10 @@ fn compress_block_mode(
             };
             if let Some(ref probe) = early_cm_probe {
                 let best_cm_sample = probe.cm_txt_len.map_or(probe.cm_raw_len, |t| probe.cm_raw_len.min(t));
+                let early_cm_pct = if n <= 16 * 1024 * 1024 { 90 } else { 95 };
                 if best_cm_sample * 100 >= probe.sample_len * 5
                     && best_cm_sample * 100 <= probe.sample_len * 92
-                    && best_cm_sample.saturating_mul(100) <= probe.ref_len.saturating_mul(95)
+                    && best_cm_sample.saturating_mul(100) <= probe.ref_len.saturating_mul(early_cm_pct)
                 {
                     let use_nstext = probe
                         .cm_txt_len
@@ -1708,7 +1709,10 @@ fn compress_block_mode(
                 }
 
                 // Префильтры (x86-64 / Byte-Shuffle + Pre-LZP(12)) + SA-IS BWT + BWT-NS v4 (AdapProb + Anchors)
-                if !skip_regular_bwt && (ns_text_plan.decision != NsTextDecision::PreferOnly || best_mode != 12) {
+                let allow_prefer_only_skip = mode != CompressMode::Ultra || n > 16 * 1024 * 1024;
+                if !skip_regular_bwt
+                    && (!allow_prefer_only_skip || ns_text_plan.decision != NsTextDecision::PreferOnly || best_mode != 12)
+                {
                     let (filtered, flags, esc) = apply_bwt_prefilters(data);
                     let also_no_pre_lzp = (flags & 2) != 0
                         && (flags & 0x38) == 0
@@ -1857,7 +1861,7 @@ fn compress_block_mode(
                         }
                     }
                     CmPlan::NsText => {
-                        if let Some(p_txt_cm) = encode_ns_text_cm_payload(data, ns_text_suffix_sort, allow_inner_par) {
+                        if let Some(p_txt_cm) = encode_ns_text_cm_payload(data, false, allow_inner_par) {
                             if p_txt_cm.len() < best_len {
                                 best_mode = 12;
                                 best_len = p_txt_cm.len();
@@ -1868,13 +1872,13 @@ fn compress_block_mode(
                     CmPlan::BothRawAndNsText => {
                         let (r_txt, r_raw) = if allow_inner_par {
                             std::thread::scope(|sc| {
-                                let h = sc.spawn(move || encode_ns_text_cm_payload(data, ns_text_suffix_sort, false));
+                                let h = sc.spawn(move || encode_ns_text_cm_payload(data, false, false));
                                 let raw = crate::cm::encode_cm_payload_pref_par(data, crate::cm::CM_PREF_NONE, true, false);
                                 (h.join().ok().flatten(), raw)
                             })
                         } else {
                             (
-                                encode_ns_text_cm_payload(data, ns_text_suffix_sort, false),
+                                encode_ns_text_cm_payload(data, false, false),
                                 crate::cm::encode_cm_payload_pref_par(data, crate::cm::CM_PREF_NONE, true, false),
                             )
                         };
@@ -2380,7 +2384,7 @@ where
         };
         // Детерминированный Multi-Ray BWT-NS v3.2 (mode = 11): число лучей зависит только от числа
         // блоков и размера потока (не от числа ядер CPU!), поэтому архив побайтово воспроизводим на любой машине.
-        let rays_per_block = if variant_mode == CompressMode::Ultra {
+        let rays_per_block = if variant_mode == CompressMode::Ultra && total_bytes > 16 * 1024 * 1024 {
             1usize
         } else if total_blocks == 1 && total_bytes >= 2 * 1024 * 1024 {
             4usize

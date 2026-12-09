@@ -622,6 +622,7 @@ struct StartupArgs {
     paths: Vec<String>,
     output_path: Option<String>,
     compact: bool,
+    version: String,
 }
 
 fn build_default_nsc_path(srcs: &[String]) -> String {
@@ -681,6 +682,7 @@ fn build_extract_dest(src: &str, into_subfolder: bool) -> String {
 }
 
 fn parse_startup_args() -> StartupArgs {
+    let ver = env!("CARGO_PKG_VERSION").to_string();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() >= 2 {
         match args[0].as_str() {
@@ -693,6 +695,7 @@ fn parse_startup_args() -> StartupArgs {
                     paths,
                     output_path: Some(out),
                     compact: true,
+                    version: ver,
                 };
             }
             "--queue" => {
@@ -703,6 +706,7 @@ fn parse_startup_args() -> StartupArgs {
                     paths,
                     output_path: None,
                     compact: false,
+                    version: ver,
                 };
             }
             "--extract-here" => {
@@ -714,6 +718,7 @@ fn parse_startup_args() -> StartupArgs {
                     paths: vec![src],
                     output_path: Some(dest),
                     compact: true,
+                    version: ver,
                 };
             }
             "--extract-folder" => {
@@ -725,6 +730,7 @@ fn parse_startup_args() -> StartupArgs {
                     paths: vec![src],
                     output_path: Some(dest),
                     compact: true,
+                    version: ver,
                 };
             }
             _ => {}
@@ -738,6 +744,7 @@ fn parse_startup_args() -> StartupArgs {
                 paths: vec![first.clone()],
                 output_path: None,
                 compact: false,
+                version: ver,
             };
         }
     }
@@ -747,6 +754,7 @@ fn parse_startup_args() -> StartupArgs {
         paths: Vec::new(),
         output_path: None,
         compact: false,
+        version: ver,
     }
 }
 

@@ -2286,6 +2286,7 @@ where
     }
 
     let encode_variant = |lrm_opt: Option<&LrmEncoding>,
+                          variant_mode: CompressMode,
                           progress_cb: &(dyn Fn(usize, usize, usize, usize) + Sync)|
      -> EncodedStream {
         let mut v_out = Vec::with_capacity(input.len() / 2 + 32);
@@ -2379,7 +2380,7 @@ where
         };
         // Детерминированный Multi-Ray BWT-NS v3.2 (mode = 11): число лучей зависит только от числа
         // блоков и размера потока (не от числа ядер CPU!), поэтому архив побайтово воспроизводим на любой машине.
-        let rays_per_block = if mode == CompressMode::Ultra {
+        let rays_per_block = if variant_mode == CompressMode::Ultra {
             1usize
         } else if total_blocks == 1 && total_bytes >= 2 * 1024 * 1024 {
             4usize
@@ -2391,7 +2392,7 @@ where
 
         if total_blocks == 1 {
             let (b_start, c) = chunks[0];
-            let b = compress_block_mode(c, mode, block_has_precomp(b_start, c.len()), rays_per_block, max_threads >= 2);
+            let b = compress_block_mode(c, variant_mode, block_has_precomp(b_start, c.len()), rays_per_block, max_threads >= 2);
             if is_cancelled() {
                 return finish(Vec::new(), stats, false);
             }
@@ -2436,7 +2437,7 @@ where
                             let r = if c.len() >= 1024 * 1024 { rays_per_block } else { 1usize };
                             let res = compress_block_mode(
                                 c,
-                                mode,
+                                variant_mode,
                                 block_has_precomp_ref(b_start, c.len()),
                                 r,
                                 inner_par_per_block,
@@ -2483,10 +2484,63 @@ where
     let has_xor = lrm_prepared.as_ref().is_some_and(|lrm| !lrm.xor.is_empty());
     let first_borderline = lrm_prepared.as_ref().is_some_and(ultra_borderline);
     let possible_plain = first_borderline || (has_xor && mode == CompressMode::Ultra);
+
+    // В Ultra на крупных потоках (>= 16 МиБ) не гоняем тяжёлый NS-CM v3 2–3 раза подряд ради выбора
+    // между lrm_xor / lrm_exact / plain: сначала дёшево выбираем лучший вариант LRM через Fast,
+    // а затем делаем один-единственный полный проход Ultra на победителе!
+    if mode == CompressMode::Ultra
+        && (has_xor || possible_plain)
+        && after_precomp.len() >= 16 * 1024 * 1024
+    {
+        let noop_progress = |_: usize, _: usize, _: usize, _: usize| {};
+        let mut best_fast_len = encode_variant(lrm_prepared.as_ref(), CompressMode::Fast, &noop_progress)
+            .bytes
+            .len();
+        if is_cancelled() {
+            return (Vec::new(), BlockStats::default());
+        }
+        let mut chosen_lrm = lrm_prepared;
+
+        if has_xor {
+            let exact = lrm_encode(after_precomp, None, is_cancelled).and_then(prepare_lrm);
+            if is_cancelled() {
+                return (Vec::new(), BlockStats::default());
+            }
+            if exact.is_some() {
+                let exact_len = encode_variant(exact.as_ref(), CompressMode::Fast, &noop_progress)
+                    .bytes
+                    .len();
+                if is_cancelled() {
+                    return (Vec::new(), BlockStats::default());
+                }
+                if exact_len <= best_fast_len {
+                    best_fast_len = exact_len;
+                    chosen_lrm = exact;
+                }
+            }
+        }
+        if possible_plain {
+            let plain_len = encode_variant(None, CompressMode::Fast, &noop_progress)
+                .bytes
+                .len();
+            if is_cancelled() {
+                return (Vec::new(), BlockStats::default());
+            }
+            if plain_len <= best_fast_len {
+                chosen_lrm = None;
+            }
+        }
+        let best = encode_variant(chosen_lrm.as_ref(), CompressMode::Ultra, &on_progress);
+        if is_cancelled() {
+            return (Vec::new(), best.stats);
+        }
+        return (best.bytes, best.stats);
+    }
+
     let total_passes = 1 + usize::from(has_xor) + usize::from(possible_plain);
     let encode_pass = |lrm: Option<&LrmEncoding>, completed: usize| {
         if total_passes == 1 {
-            return encode_variant(lrm, &on_progress);
+            return encode_variant(lrm, mode, &on_progress);
         }
         let progress = |done_blocks, total_blocks, done_bytes, total_bytes| {
             // Each pass occupies the same fraction even if its block count or byte count changes.
@@ -2503,7 +2557,7 @@ where
             let (dbytes, tbytes) = scale(done_bytes, total_bytes);
             on_progress(db, tb, dbytes, tbytes);
         };
-        encode_variant(lrm, &progress)
+        encode_variant(lrm, mode, &progress)
     };
 
     let mut best = encode_pass(lrm_prepared.as_ref(), 0);

@@ -1,6 +1,9 @@
 use nscomp::archive::{
-    create_nsc_archive, extract_any_archive, list_any_archive, test_any_archive,
+    archive_journal_path, create_nsc_archive, create_nsc_archive_with_recovery,
+    extract_any_archive, list_any_archive, recover_nsc_journal, repair_nsc_archive,
+    test_any_archive,
 };
+use nscomp::ecc::{repair_stream_with_recovery_record, NSRR_HEADER_LEN, NSRR_MAGIC};
 use nscomp::codec::{
     compress_bytes_with_progress, compress_stream_framed, decompress_bytes_with_progress,
     decompress_stream_auto, CompressMode, MAGIC, MAGIC_FRAMED, MAGIC_V11,
@@ -285,5 +288,88 @@ fn fuzz_nsca_archive_container_corruption() {
         let _ = test_any_archive(&junk_arc, Some("pw"), |_, _, _, _| {});
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fuzz_recovery_record_and_wal_journal_corruption() {
+    let mut rng = Rng::new(0x9988_7766_5544_3322);
+    let dir = make_temp_dir("rr_wal");
+
+    // 1. Adversarial / random NSRR streams (huge sector counts, invalid rr_pct, truncated footers)
+    for iter in 0..250 {
+        let len = rng.next_usize(4096);
+        let mut buf = vec![0u8; len];
+        rng.fill(&mut buf);
+        if len >= NSRR_HEADER_LEN && iter % 2 == 0 {
+            let fstart = len - NSRR_HEADER_LEN;
+            buf[fstart..fstart + 4].copy_from_slice(NSRR_MAGIC);
+            if iter % 4 == 0 {
+                // Подделываем огромные data_len / rr_offset в хвосте
+                buf[fstart + 8..fstart + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+            }
+        }
+        let mut cur = Cursor::new(buf);
+        let _ = repair_stream_with_recovery_record(&mut cur, len as u64);
+    }
+
+    // 2. Реальный архив с -rr 5%: случайные тяжёлые повреждения, обрезки и мутации хвоста NSRR
+    let src = dir.join("payload.bin");
+    let mut data = Vec::with_capacity(96 * 1024);
+    for i in 0..96 * 1024usize {
+        data.push(((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF) as u8);
+    }
+    fs::write(&src, &data).unwrap();
+
+    let orig_arc = dir.join("orig_rr.nsc");
+    create_nsc_archive_with_recovery(
+        &[src.clone()],
+        &orig_arc,
+        CompressMode::Fast,
+        1_048_576,
+        None,
+        Some(5),
+        |_, _, _, _| {},
+    )
+    .unwrap();
+    let valid_rr = fs::read(&orig_arc).unwrap();
+    let work_arc = dir.join("work_rr.nsc");
+
+    for iter in 0..80 {
+        let mut m = valid_rr.clone();
+        if iter % 5 == 0 {
+            // Обрезка в случайной точке
+            let cut = rng.next_usize(m.len());
+            m.truncate(cut);
+        } else {
+            // 1..16 случайных порч (включая превышение ёмкости RR и порчу NSRR-хвоста)
+            let flips = 1 + rng.next_usize(16);
+            for _ in 0..flips {
+                let pos = rng.next_usize(m.len());
+                m[pos] ^= 1u8 << rng.next_usize(8);
+            }
+        }
+        fs::write(&work_arc, &m).unwrap();
+        let _ = repair_nsc_archive(&work_arc);
+    }
+
+    // 3. Adversarial / truncated NSCJ WAL-журналы: recover_nsc_journal не должен паниковать
+    fs::write(&work_arc, &valid_rr).unwrap();
+    let jpath = archive_journal_path(&work_arc);
+    for iter in 0..150 {
+        let len = rng.next_usize(256);
+        let mut jbuf = vec![0u8; len];
+        rng.fill(&mut jbuf);
+        if len >= 4 && iter % 2 == 0 {
+            jbuf[0..4].copy_from_slice(b"NSCJ");
+        }
+        if len >= 16 && iter % 4 == 0 {
+            // Огромный orig_len / tail_len
+            jbuf[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        }
+        fs::write(&jpath, &jbuf).unwrap();
+        let _ = recover_nsc_journal(&work_arc);
+    }
+    let _ = fs::remove_file(&jpath);
     let _ = fs::remove_dir_all(&dir);
 }

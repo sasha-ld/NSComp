@@ -4,6 +4,19 @@
 
 A fast, lossless file archiver in pure Rust combining the **`BWT-NS` (*Numbers–Symbols Dual-Queue Transform*)** post-BWT scheme with barrier pruning (**A. Ksenofontov, 2026**), the **`LZ-DualProb`** binary engine, **`Precomp → BCJ(x64) → LRM`** (with XOR-bridged near-duplicate matching), and reversible container **`Precomp`**.
 
+## At-a-Glance Comparison (`Silesia`, 12 files, 211.9 MB — Intel Core i5-12400, 6C/12T)
+
+| Archiver / Preset | Compressed Size | vs `7-Zip -mx=9` | Compress | Decompress | Best For |
+|---|---:|---:|---:|---:|---|
+| `gzip -9` | 67 631 990 B | +38.7% | 15.9 s | 1.3 s | Baseline |
+| **`NSComp v0.37 -m fast`** | **58 363 700 B** | +19.7% *(−13.7% vs gzip)* | **13.8 s** | **1.8 s** | Fast everyday compression |
+| `7-Zip -mx=9` | 48 758 631 B | 0.0% | 42.4 s | 1.8 s | Mainstream LZMA2 baseline |
+| `xz -9e -T0` | 48 456 100 B | −0.6% | 93.5 s | 2.1 s | Extreme LZMA2 |
+| **`NSComp v0.37 -m normal`** | **41 595 192 B** | **−14.7%** | **60.5 s** | **11.3 s** | **Daily default (faster than `xz -9e`)** |
+| **`NSComp v0.37 -m ultra`** | **37 733 175 B** | **−22.6%** | **258.9 s** | **121.4 s** | **Cold / long-term archival (max density)** |
+
+> **Incompressible data (16 MiB random bytes, i5-12400):** `fast` — `+49 B` (`0.067s` / `0.027s`), `normal` — `+22 B` (`0.059s` / `0.028s`), `ultra` — `+22 B` (`0.054s` / `0.028s`, ~300 MiB/s).
+
 ## Key Features
 - **Hybrid `NS12` Compression Engine (`v0.37.0`, 100% backward-compatible with `v0.18–v0.36` and `NS11`):**
   - **`NS-CM v3` Bit-Level Context-Mixing Codec (`mode = 15`, `Ultra` preset):** 24 orthogonal models (`Order-0..6/8/10`, `Sparse (p1,p3)/(p2,p4)/(p1,p2,p4)/(p1,p4)`, UTF-8/code/`NS-Text`-aware `Word-1/2/3/Skip`, `Case-Insensitive Order-4`, `XML/SGML Tag Hash` / 32-bit phase, `ICM-2/3`, auto-detected fixed record stride `L = 4..=255, 256, 512, 1024` with `Record-Delta/Delta2/Row3/2D/NW`, 4-way tagged `MatchModelV3` `head4/6/8/12` + `Match-Byte`) + 2-layer adaptive-rate Q20 mixer (`4 × LogMix24 → LogMix4`, bit-exact **AVX2 SIMD** + batched `_mm_prefetch`) + 3-stage SSE (`1024 + 4096 + 1024`) + built-in **x86-64/ARM64 BCJ**, composed **`NS-Text → NS-CM v3`**, and deterministic 2-stripe parallelism on blocks `>= 8 MiB`!

@@ -45,23 +45,7 @@ jobs:
           curl -fSL https://sun.aei.polsl.pl//~sdeor/corpus/silesia.zip -o /tmp/silesia/silesia.zip
           unzip -o /tmp/silesia/silesia.zip -d /tmp/silesia/files
           rm -f /tmp/silesia/silesia.zip
-      - name: Run Silesia roundtrip (normal & ultra)
+      - name: Run Silesia roundtrip & size regression guard (normal & ultra)
         run: |
-          set -euo pipefail
-          BIN="./target/release/nscomp"
-          for mode in normal ultra; do
-            total=0
-            for f in /tmp/silesia/files/*; do
-              name=$(basename "$f")
-              arc="/tmp/${name}.${mode}.nsc"
-              dec="/tmp/${name}.${mode}.dec"
-              "$BIN" c -m "$mode" "$f" "$arc"
-              "$BIN" d "$arc" "$dec"
-              cmp -s "$f" "$dec"
-              sz=$(stat -c%s "$arc")
-              total=$((total + sz))
-              echo "$mode $name: $sz B (OK)"
-              rm -f "$arc" "$dec"
-            done
-            echo "=== Silesia $mode total: $total B ==="
-          done
+          chmod +x scripts/bench_silesia.sh
+          ./scripts/bench_silesia.sh /tmp/silesia/files ./target/release/nscomp

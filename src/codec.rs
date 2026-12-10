@@ -2405,13 +2405,19 @@ where
         } else {
             let ram_gb = total_system_ram_bytes() / (1024 * 1024 * 1024);
             let ram_worker_cap = if eff_block_size >= 16 * 1024 * 1024 {
-                if ram_gb < 12 {
+                if ram_gb <= 4 {
+                    1
+                } else if ram_gb <= 8 {
+                    2
+                } else if ram_gb < 12 {
                     4
                 } else if ram_gb < 20 {
                     8
                 } else {
                     max_threads
                 }
+            } else if ram_gb <= 4 {
+                max_threads.min(2)
             } else {
                 max_threads
             };

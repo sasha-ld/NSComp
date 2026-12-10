@@ -584,6 +584,115 @@ fn read_crc_table_copy<S: Read + Seek>(
     Ok(out)
 }
 
+/// Строгая проверка целостности архива и всей записи восстановления `NSRR` (без модификации):
+/// проверяет обе копии заголовка NSRR, обе копии таблиц CRC32, посекторный CRC32 всех секторов данных
+/// и ВСЕХ секторов чётности, а также полный `protected_crc`.
+pub fn verify_recovery_record_stream_strict<S: Read + Seek>(
+    file: &mut S,
+    file_len: u64,
+    expected_protected_len: u64,
+) -> Result<(), String> {
+    if crate::codec::is_cancelled() {
+        return Err("Операция отменена пользователем".into());
+    }
+    if expected_protected_len
+        .checked_add(NSRR_HEADER_LEN as u64)
+        .is_none_or(|e| e > file_len)
+    {
+        return Err("Некорректная длина защищённой области NSRR".into());
+    }
+    let mut hdr1_bytes = [0u8; NSRR_HEADER_LEN];
+    file.seek(SeekFrom::Start(expected_protected_len))
+        .map_err(|e| e.to_string())?;
+    file.read_exact(&mut hdr1_bytes)
+        .map_err(|_| "Не удалось прочитать заголовок NSRR".to_string())?;
+    let hdr = RecoveryHeader::from_bytes(&hdr1_bytes)?;
+    if hdr.protected_len != expected_protected_len {
+        return Err("Несовпадение protected_len в заголовке NSRR".into());
+    }
+    if expected_protected_len.checked_add(hdr.total_rr_len) != Some(file_len) {
+        return Err("Размер потока не совпадает с total_rr_len в NSRR".into());
+    }
+
+    let footer_pos = file_len
+        .checked_sub(NSRR_HEADER_LEN as u64)
+        .ok_or("Некорректный размер потока NSRR")?;
+    let mut hdr2_bytes = [0u8; NSRR_HEADER_LEN];
+    file.seek(SeekFrom::Start(footer_pos))
+        .map_err(|e| e.to_string())?;
+    file.read_exact(&mut hdr2_bytes)
+        .map_err(|_| "Не удалось прочитать хвост NSRR".to_string())?;
+    if hdr2_bytes != hdr1_bytes {
+        return Err("Хвост NSRR не совпадает с заголовком NSRR".into());
+    }
+
+    let sector_size = hdr.sector_size as usize;
+    let num_data = hdr.num_data as usize;
+    let num_stripes = hdr.num_stripes as usize;
+    let m = hdr.parity_per_stripe as usize;
+    let num_parity = num_stripes
+        .checked_mul(m)
+        .ok_or("Переполнение числа секторов чётности NSRR")?;
+    let total_sectors = num_data
+        .checked_add(num_parity)
+        .ok_or("Переполнение числа секторов NSRR")?;
+    let crc_section_len = (total_sectors as u64)
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(4))
+        .ok_or("Переполнение размера таблицы CRC NSRR")?;
+    let crc1_off = hdr.protected_len + NSRR_HEADER_LEN as u64;
+    let parity_off = crc1_off + crc_section_len;
+    let parity_bytes = (num_parity as u64)
+        .checked_mul(sector_size as u64)
+        .ok_or("Переполнение размера области чётности NSRR")?;
+    let crc2_off = parity_off + parity_bytes;
+
+    let crc1 = read_crc_table_copy(file, crc1_off, total_sectors)?;
+    let crc2 = read_crc_table_copy(file, crc2_off, total_sectors)?;
+    if crc1 != crc2 {
+        return Err("Копии таблиц CRC32 в NSRR не совпадают".into());
+    }
+
+    // Проверяем каждый сектор данных и одновременно считаем общий protected_crc
+    let mut sec_buf = vec![0u8; sector_size];
+    let mut full_crc = Crc32::new();
+    for sec_idx in 0..num_data {
+        if crate::codec::is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
+        read_padded_sector(file, hdr.protected_len, sec_idx, sector_size, &mut sec_buf)?;
+        let mut h = Crc32::new();
+        h.update(&sec_buf);
+        if h.finalize() != crc1[sec_idx] {
+            return Err(format!("Повреждён сектор данных #{} в NSRR", sec_idx));
+        }
+        let off = (sec_idx as u64) * (sector_size as u64);
+        let valid_len = ((hdr.protected_len - off).min(sector_size as u64)) as usize;
+        full_crc.update(&sec_buf[..valid_len]);
+    }
+    if full_crc.finalize() != hdr.protected_crc {
+        return Err("Несовпадение общего CRC32 защищённой области NSRR".into());
+    }
+
+    // Проверяем КАЖДЫЙ сектор чётности против таблицы CRC32 (ловит подмену тома, содержащего только чётность!)
+    file.seek(SeekFrom::Start(parity_off))
+        .map_err(|e| e.to_string())?;
+    for p_idx in 0..num_parity {
+        if crate::codec::is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
+        file.read_exact(&mut sec_buf)
+            .map_err(|_| format!("Не удалось прочитать сектор чётности #{} NSRR", p_idx))?;
+        let mut h = Crc32::new();
+        h.update(&sec_buf);
+        if h.finalize() != crc1[num_data + p_idx] {
+            return Err(format!("Повреждён или подменён сектор чётности #{} в NSRR", p_idx));
+        }
+    }
+
+    Ok(())
+}
+
 /// Проверяет и при необходимости восстанавливает файл архива на месте по его записи восстановления `NSRR`.
 /// Исправляет повреждённые сектора данных (заголовок NSCA, чанки, TOC), а также повреждённые
 /// копии заголовка/CRC-таблиц/чётности внутри самой `NSRR`.

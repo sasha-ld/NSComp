@@ -666,20 +666,29 @@ fn write_append_journal(
     buf.extend_from_slice(&h.finalize().to_le_bytes());
 
     let jpath = archive_journal_path(archive_path);
-    let (tmp_j, mut jf) = create_exclusive_temp_sibling(&jpath)
-        .map_err(|e| format!("Не удалось создать журнал отката {}: {}", jpath.display(), e))?;
+    let jlp = win_long_path(&jpath);
+    let mut jf = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&jlp)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!(
+                    "Путь журнала отката {} уже занят (удалите чужой файл или выполните 'nscomp r')",
+                    jpath.display()
+                )
+            } else {
+                format!("Не удалось создать журнал отката {}: {}", jpath.display(), e)
+            }
+        })?;
     let write_ok = jf
         .write_all(&buf)
         .and_then(|_| jf.flush())
         .and_then(|_| jf.sync_all());
     drop(jf);
     if let Err(e) = write_ok {
-        let _ = fs::remove_file(win_long_path(&tmp_j));
+        let _ = fs::remove_file(&jlp);
         return Err(format!("Ошибка записи журнала отката: {}", e));
-    }
-    if let Err(e) = replace_file_atomic(&tmp_j, &jpath) {
-        let _ = fs::remove_file(win_long_path(&tmp_j));
-        return Err(format!("Не удалось сохранить журнал отката {}: {}", jpath.display(), e));
     }
     Ok(jpath)
 }
@@ -716,18 +725,27 @@ fn parse_append_journal(raw: &[u8]) -> Result<(u8, u64, u64, u32, &[u8]), String
 pub fn recover_nsc_journal(archive_path: &Path) -> Result<bool, String> {
     let jpath = archive_journal_path(archive_path);
     let jlp = win_long_path(&jpath);
-    if !jlp.is_file() {
+    if !jlp.exists() {
         return Ok(false);
+    }
+    if !jlp.is_file() {
+        return Err(format!(
+            "Путь журнала отката {} занят не файлом — операция прервана",
+            jpath.display()
+        ));
     }
     let raw = fs::read(&jlp)
         .map_err(|e| format!("Не удалось прочитать журнал отката {}: {}", jpath.display(), e))?;
     let (old_flags, old_archive_size, old_toc_offset, old_chunk_count, old_tail) =
         match parse_append_journal(&raw) {
             Ok(v) => v,
-            Err(_) => {
-                // Журнал не был дописан до конца -> сам архив ещё не модифицировался; удаляем мусор.
-                let _ = fs::remove_file(&jlp);
-                return Ok(false);
+            Err(e) => {
+                // Не удаляем и не перезаписываем существующий файл, если он не распознан как валидный NSCJ!
+                return Err(format!(
+                    "Файл {} уже существует, но не является валидным журналом отката NSCJ ({}) — удалите его вручную перед дозаписью",
+                    jpath.display(),
+                    e
+                ));
             }
         };
 
@@ -1648,8 +1666,7 @@ fn create_dir_all_tracked_path(path: &Path, created: &mut Vec<PathBuf>) -> Resul
 
 struct Extraction<'a> {
     dest_dir: &'a Path,
-    source_key: String,
-    source_id: Option<FileIdentity>,
+    protected_sources: Vec<(String, Option<FileIdentity>)>,
     seen_files: ExtractedFileTracker,
     created_dest_dirs: Vec<PathBuf>,
     committed_any: bool,
@@ -1700,10 +1717,22 @@ impl<'a> Extraction<'a> {
             }
             return Err(append_rollback_errors(e, cleanup_errs));
         }
+        let mut protected_sources = Vec::new();
+        let mut add_source = |p: &Path| {
+            let key = canonical_compare_key(&win_long_path(p));
+            if !protected_sources.iter().any(|(k, _): &(String, Option<FileIdentity>)| canonical_paths_equal(k, &key)) {
+                protected_sources.push((key, extraction_file_id(p)));
+            }
+        };
+        add_source(archive_path);
+        if let Some(vols) = detect_split_volumes(archive_path) {
+            for v in &vols {
+                add_source(v);
+            }
+        }
         Ok(Self {
             dest_dir,
-            source_key: canonical_compare_key(&win_long_path(archive_path)),
-            source_id: extraction_file_id(archive_path),
+            protected_sources,
             seen_files: ExtractedFileTracker::new(),
             created_dest_dirs,
             committed_any: false,
@@ -1752,10 +1781,13 @@ impl<'a> Extraction<'a> {
         let candidate = extraction_file_id(&long_target);
         if candidate.is_some() || long_target.exists() {
             let key = canonical_compare_key(&long_target);
-            let is_source = key == self.source_key || match (self.source_id, candidate) {
-                (Some(source), Some(candidate)) => source == candidate,
-                _ => canonical_paths_equal(&self.source_key, &key),
-            };
+            let is_source = self.protected_sources.iter().any(|(src_key, src_id)| {
+                key == *src_key
+                    || match (src_id, candidate) {
+                        (Some(source), Some(cand)) => *source == cand,
+                        _ => canonical_paths_equal(src_key, &key),
+                    }
+            });
             if is_source {
                 return Err(format!("Целевой файл совпадает с исходным архивом: {}", target.display()));
             }
@@ -2364,7 +2396,11 @@ where
     // сохраняя полные 1.5–2.25 ГиБ на машинах >= 24 ГБ ОЗУ!
     let (solid_soft_target, solid_hard_target): (usize, usize) = if usize::BITS >= 64 {
         let ram_gb = codec::total_system_ram_bytes() / (1024 * 1024 * 1024);
-        if ram_gb < 12 {
+        if ram_gb <= 4 {
+            (128 * 1024 * 1024, 192 * 1024 * 1024)
+        } else if ram_gb <= 8 {
+            (256 * 1024 * 1024, 384 * 1024 * 1024)
+        } else if ram_gb < 12 {
             (512 * 1024 * 1024, 768 * 1024 * 1024)
         } else if ram_gb < 24 {
             (1024 * 1024 * 1024, 1536 * 1024 * 1024)
@@ -2967,6 +3003,190 @@ where
     )
 }
 
+fn collect_input_path_keys(inputs: &[PathBuf]) -> Result<Vec<(String, Option<FileIdentity>)>, String> {
+    fn visit(p: &Path, out: &mut Vec<(String, Option<FileIdentity>)>) -> Result<(), String> {
+        let lp = win_long_path(p);
+        let key = canonical_compare_key(&lp);
+        out.push((key, extraction_file_id(p)));
+        let meta = match fs::symlink_metadata(&lp) {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            if let Ok(rd) = fs::read_dir(&lp) {
+                for ent in rd.flatten() {
+                    visit(&ent.path(), out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut keys = Vec::new();
+    for inp in inputs {
+        visit(inp, &mut keys)?;
+    }
+    Ok(keys)
+}
+
+fn check_target_not_in_inputs(
+    target: &Path,
+    input_keys: &[(String, Option<FileIdentity>)],
+) -> Result<(), String> {
+    let lp = win_long_path(target);
+    let tkey = canonical_compare_key(&lp);
+    let tid = extraction_file_id(target);
+    let clashes = input_keys.iter().any(|(ikey, iid)| {
+        tkey == *ikey
+            || match (iid, tid) {
+                (Some(a), Some(b)) => *a == b,
+                _ => canonical_paths_equal(ikey, &tkey),
+            }
+    });
+    if clashes {
+        return Err(format!(
+            "Целевой том архива совпадает с исходным файлом или папкой: {}",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Подтверждает, какие из существующих последовательных файлов `<base>.001, .002, ...`
+/// действительно образуют **целостный** старый многотомный (или однотомный) архив `NSCA`.
+/// Возвращает только подтверждённые тома, покрывающие реальную длину `NSCA` (TOC + опц. NSRR)
+/// и прошедшие полную проверку целостности (CRC32 всего контейнера по NSRR или полная проверка
+/// чанков/CRC32/AEAD через `verify_chunked_nsca_stream`).
+/// При смешении томов разных архивов даже одинакового размера возвращает пустой список.
+fn confirmed_old_nsca_volumes(base_str: &str, password: Option<&str>) -> Vec<PathBuf> {
+    let mut contiguous = Vec::new();
+    let mut sizes = Vec::new();
+    for idx in 1..=999u32 {
+        let p = PathBuf::from(format!("{}.{:03}", base_str, idx));
+        let lp = win_long_path(&p);
+        let meta = match fs::symlink_metadata(&lp) {
+            Ok(m) if m.is_file() && !is_symlink_or_reparse(&m) => m,
+            _ => break,
+        };
+        contiguous.push(p);
+        sizes.push(meta.len());
+    }
+    if contiguous.is_empty() {
+        return Vec::new();
+    }
+    let total_len: u64 = sizes.iter().copied().sum();
+    let mut reader = match MultiVolumeReader::open(&contiguous) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let mut head = [0u8; 5];
+    if reader.read_exact(&mut head).is_err() || &head[0..4] != ARCHIVE_MAGIC {
+        return Vec::new();
+    }
+    let flags = match checked_nsca_flags(head[4]) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    if (flags & FLAG_CHUNKED) == 0 {
+        return Vec::new();
+    }
+    let encrypted = (flags & FLAG_ENCRYPTED) != 0;
+    let has_rr = (flags & FLAG_RECOVERY) != 0;
+    let toc_meta_off: u64 = if encrypted { 5 + 16 + 12 } else { 5 };
+    if reader.seek(SeekFrom::Start(toc_meta_off)).is_err() {
+        return Vec::new();
+    }
+    let mut meta_buf = [0u8; 12];
+    if reader.read_exact(&mut meta_buf).is_err() {
+        return Vec::new();
+    }
+    let toc_offset = u64::from_le_bytes(meta_buf[0..8].try_into().unwrap());
+    let min_toc_off = toc_meta_off + 12;
+    if toc_offset < min_toc_off || toc_offset.checked_add(4).is_none_or(|e| e > total_len) {
+        return Vec::new();
+    }
+    if reader.seek(SeekFrom::Start(toc_offset)).is_err() {
+        return Vec::new();
+    }
+    let mut tlen_buf = [0u8; 4];
+    if reader.read_exact(&mut tlen_buf).is_err() {
+        return Vec::new();
+    }
+    let toc_len = u32::from_le_bytes(tlen_buf) as u64;
+    let payload_end = match toc_offset.checked_add(4).and_then(|v| v.checked_add(toc_len)) {
+        Some(v) if v <= total_len => v,
+        _ => return Vec::new(),
+    };
+
+    let (expected_end, rr_hdr_opt) = if has_rr {
+        if payload_end.checked_add(crate::ecc::NSRR_HEADER_LEN as u64).is_none_or(|e| e > total_len) {
+            return Vec::new();
+        }
+        if reader.seek(SeekFrom::Start(payload_end)).is_err() {
+            return Vec::new();
+        }
+        let mut rr_hdr_buf = [0u8; crate::ecc::NSRR_HEADER_LEN];
+        if reader.read_exact(&mut rr_hdr_buf).is_err() {
+            return Vec::new();
+        }
+        match crate::ecc::RecoveryHeader::from_bytes(&rr_hdr_buf) {
+            Ok(hdr) if hdr.protected_len == payload_end => {
+                match payload_end.checked_add(hdr.total_rr_len) {
+                    Some(v) if v <= total_len => (v, Some((hdr, rr_hdr_buf))),
+                    _ => return Vec::new(),
+                }
+            }
+            _ => return Vec::new(),
+        }
+    } else {
+        (payload_end, None)
+    };
+
+    // Находим точную границу томов, на которой заканчивается старый архив NSCA
+    let mut acc = 0u64;
+    let mut matched_end_idx = None;
+    for (i, sz) in sizes.iter().enumerate() {
+        acc += *sz;
+        if acc == expected_end {
+            matched_end_idx = Some(i);
+            break;
+        }
+        if acc > expected_end {
+            return Vec::new();
+        }
+    }
+    let Some(end_idx) = matched_end_idx else {
+        return Vec::new();
+    };
+    let candidate = contiguous[..=end_idx].to_vec();
+
+    // Обязательная проверка целостности найденного комплекта:
+    // защищает от удаления чужого тома из другого архива того же размера (включая тома с чётностью NSRR)!
+    let Ok(mut cand_reader) = MultiVolumeReader::open(&candidate) else {
+        return Vec::new();
+    };
+    if rr_hdr_opt.is_some() {
+        if crate::ecc::verify_recovery_record_stream_strict(&mut cand_reader, expected_end, payload_end).is_ok() {
+            return candidate;
+        }
+        return Vec::new();
+    }
+
+    if verify_chunked_nsca_stream(
+        cand_reader,
+        expected_end,
+        encrypted,
+        false,
+        password,
+        |_, _, _, _| {},
+    )
+    .is_ok()
+    {
+        candidate
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn create_nsc_archive_volumes_with_recovery<F>(
     inputs: &[PathBuf],
     output_base_path: &Path,
@@ -2983,6 +3203,16 @@ where
     if volume_bytes < 64 * 1024 {
         return Err("Размер тома должен быть не меньше 64 КиБ".into());
     }
+    let base_str = output_base_path.to_string_lossy().to_string();
+    let input_keys = collect_input_path_keys(inputs)?;
+    let confirmed_pre = confirmed_old_nsca_volumes(&base_str, password);
+    check_cancelled()?;
+    // Проверяем первый том и все подтверждённые старые тома ещё до тяжёлого сжатия
+    check_target_not_in_inputs(&PathBuf::from(format!("{}.001", base_str)), &input_keys)?;
+    for ev in &confirmed_pre {
+        check_target_not_in_inputs(ev, &input_keys)?;
+    }
+
     let (tmp_full_path, tmp_file) = create_exclusive_temp_sibling(output_base_path)
         .map_err(|e| format!("Не удалось создать временный архив: {}", e))?;
     drop(tmp_file);
@@ -3011,32 +3241,154 @@ where
         if num_vols > 999 {
             return Err(format!("Слишком много томов ({} > 999): увеличьте размер тома -v", num_vols));
         }
-        let base_str = output_base_path.to_string_lossy();
-        let mut buf = vec![0u8; STREAM_BUF_SIZE];
-        let mut created: Vec<PathBuf> = Vec::with_capacity(num_vols as usize);
-        let mut remaining = total;
-        for vol_idx in 1..=num_vols {
-            let vol_path = PathBuf::from(format!("{}.{:03}", base_str, vol_idx));
-            let to_copy = remaining.min(volume_bytes);
-            if let Err(e) = write_atomic_distinct_with(None, &vol_path, |bw| {
-                let mut left = to_copy;
-                while left > 0 {
-                    let want = (left as usize).min(buf.len());
-                    src.read_exact(&mut buf[..want]).map_err(|e| e.to_string())?;
-                    bw.write_all(&buf[..want]).map_err(|e| e.to_string())?;
-                    left -= want as u64;
-                }
-                Ok(())
-            }) {
-                for p in &created {
-                    let _ = fs::remove_file(win_long_path(p));
-                }
-                return Err(e);
+
+        // 1. Проверяем ВСЕ целевые пути томов и подтверждаем принадлежность хвостовых томов (> num_vols)
+        //    к старому комплекту NSCA. Если за пределами нового комплекта (на позиции num_vols + 1)
+        //    лежит посторонний/неподтверждённый файл (или каталог), отказываем ДО первого переименования!
+        let target_vols: Vec<PathBuf> = (1..=num_vols)
+            .map(|vol_idx| PathBuf::from(format!("{}.{:03}", base_str, vol_idx)))
+            .collect();
+        let confirmed_old = confirmed_old_nsca_volumes(&base_str, password);
+        check_cancelled()?;
+
+        if num_vols < 999 {
+            let next_after = PathBuf::from(format!("{}.{:03}", base_str, num_vols + 1));
+            if win_long_path(&next_after).exists() && !confirmed_old.iter().any(|p| p == &next_after) {
+                return Err(format!(
+                    "Путь следующего тома {} занят посторонним или неподтверждённым файлом — удалите его вручную перед перепаковкой",
+                    next_after.display()
+                ));
             }
-            created.push(vol_path);
-            remaining -= to_copy;
         }
-        Ok(created)
+
+        let mut to_backup: Vec<PathBuf> = Vec::new();
+        for vp in &target_vols {
+            if win_long_path(vp).exists() {
+                if !confirmed_old.iter().any(|p| p == vp) {
+                    return Err(format!(
+                        "Путь тома {} занят посторонним или неподтверждённым файлом — удалите его вручную перед созданием томов",
+                        vp.display()
+                    ));
+                }
+                to_backup.push(vp.clone());
+            }
+        }
+        // Добавляем только подтверждённые хвостовые тома старого комплекта NSCA (индексы > num_vols)
+        for old_v in confirmed_old.iter().skip(num_vols as usize) {
+            if win_long_path(old_v).exists() && !to_backup.iter().any(|x| x == old_v) {
+                to_backup.push(old_v.clone());
+            }
+        }
+
+        for vp in target_vols.iter().chain(to_backup.iter()) {
+            check_target_not_in_inputs(vp, &input_keys)?;
+            if let Ok(meta) = fs::symlink_metadata(win_long_path(vp)) {
+                if meta.is_dir() || is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Целевой путь тома занят каталогом или ссылкой: {}",
+                        vp.display()
+                    ));
+                }
+            }
+        }
+
+        // 2. Пишем ВСЕ новые тома сначала во временные файлы (не трогая старый комплект!)
+        let mut buf = vec![0u8; STREAM_BUF_SIZE];
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(num_vols as usize);
+        let mut remaining = total;
+        let stage_res: Result<(), String> = (|| {
+            for vol_path in &target_vols {
+                check_cancelled()?;
+                let to_copy = remaining.min(volume_bytes);
+                let (tmp_vol, f) = create_exclusive_temp_sibling(vol_path)
+                    .map_err(|e| format!("Не удалось создать временный том {}: {}", vol_path.display(), e))?;
+                let write_one = (|| -> Result<(), String> {
+                    let mut bw = BufWriter::with_capacity(STREAM_BUF_SIZE, f);
+                    let mut left = to_copy;
+                    while left > 0 {
+                        let want = (left as usize).min(buf.len());
+                        src.read_exact(&mut buf[..want]).map_err(|e| e.to_string())?;
+                        bw.write_all(&buf[..want]).map_err(|e| e.to_string())?;
+                        left -= want as u64;
+                    }
+                    bw.flush().map_err(|e| e.to_string())?;
+                    let inner = bw.into_inner().map_err(|e| e.error().to_string())?;
+                    inner.sync_all().map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+                if let Err(e) = write_one {
+                    let _ = fs::remove_file(win_long_path(&tmp_vol));
+                    return Err(e);
+                }
+                staged.push((tmp_vol, vol_path.clone()));
+                remaining -= to_copy;
+            }
+            Ok(())
+        })();
+        if let Err(e) = stage_res {
+            for (tmp_vol, _) in &staged {
+                let _ = fs::remove_file(win_long_path(tmp_vol));
+            }
+            return Err(e);
+        }
+
+        // 3. Транзакционная публикация всего комплекта:
+        //    сначала переносим ВСЕ старые тома (включая лишние хвосты, если томов стало меньше) в бэкапы,
+        //    затем публикуем все новые тома; при любом сбое откатываем всё назад!
+        let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut published: Vec<PathBuf> = Vec::new();
+
+        let rollback_all = |published: &[PathBuf], staged: &[(PathBuf, PathBuf)], backups: &[(PathBuf, PathBuf)]| {
+            for p in published.iter().rev() {
+                let _ = fs::remove_file(win_long_path(p));
+            }
+            for (tmp_vol, _) in staged {
+                let _ = fs::remove_file(win_long_path(tmp_vol));
+            }
+            for (orig, bak) in backups.iter().rev() {
+                let _ = fs::rename(win_long_path(bak), win_long_path(orig));
+            }
+        };
+
+        for orig in &to_backup {
+            let (bak_path, bak_file) = match create_exclusive_temp_sibling(orig) {
+                Ok(v) => v,
+                Err(e) => {
+                    rollback_all(&published, &staged, &backups);
+                    return Err(format!("Не удалось создать бэкап тома {}: {}", orig.display(), e));
+                }
+            };
+            drop(bak_file);
+            let _ = fs::remove_file(win_long_path(&bak_path));
+            if let Err(e) = fs::rename(win_long_path(orig), win_long_path(&bak_path)) {
+                rollback_all(&published, &staged, &backups);
+                return Err(format!("Не удалось зарезервировать старый том {}: {}", orig.display(), e));
+            }
+            backups.push((orig.clone(), bak_path));
+        }
+
+        for (tmp_vol, final_vol) in &staged {
+            if let Err(e) = fs::rename(win_long_path(tmp_vol), win_long_path(final_vol)) {
+                rollback_all(&published, &staged, &backups);
+                return Err(format!("Не удалось опубликовать том {}: {}", final_vol.display(), e));
+            }
+            published.push(final_vol.clone());
+        }
+
+        // Успех публикации: удаляем все бэкапы старых томов (включая read-only через remove_backup_file)
+        let mut cleanup_errors = Vec::new();
+        for (_, bak) in &backups {
+            if let Err(e) = remove_backup_file(bak) {
+                cleanup_errors.push(format!("{} ({})", bak.display(), e));
+            }
+        }
+        if !cleanup_errors.is_empty() {
+            return Err(format!(
+                "Тома обновлены, но не удалось удалить резервные копии: {}",
+                cleanup_errors.join("; ")
+            ));
+        }
+        Ok(target_vols)
     })();
 
     let _ = fs::remove_file(win_long_path(&tmp_full_path));
@@ -3124,8 +3476,18 @@ where
     let old_entries = old_nsca.entries;
     let old_chunks_start = if encrypted { 5 + 16 + 12 + 12 } else { 5 + 12 } as u64;
 
-    // 2. Собираем новые пути, запрещая перезапись самого архива и коллизии с существующими путями
+    // 2. Собираем новые пути, запрещая перезапись самого архива (включая жёсткие ссылки!) и коллизии имён
     let arc_key = canonical_compare_key(archive_path);
+    let arc_id = extraction_file_id(archive_path);
+    let is_same_as_archive = |p: &Path| -> bool {
+        if canonical_paths_equal(&canonical_compare_key(p), &arc_key) {
+            return true;
+        }
+        if let (Some(aid), Some(pid)) = (arc_id, extraction_file_id(p)) {
+            return aid == pid;
+        }
+        false
+    };
     let mut seen_rel = PackPathSet::new();
     for e in &old_entries {
         seen_rel.insert(&e.path);
@@ -3139,10 +3501,10 @@ where
         if meta.file_type().is_symlink() {
             return Err(format!("Архивация ссылок не поддерживается: {}", inp.display()));
         }
-        if canonical_paths_equal(&canonical_compare_key(inp), &arc_key) {
+        if is_same_as_archive(inp) {
             return Err(format!(
-                "Нельзя добавить архив в самого себя: {}",
-                archive_path.display()
+                "Нельзя добавить архив (или жёсткую ссылку на него) в самого себя: {}",
+                inp.display()
             ));
         }
         let base_name = inp
@@ -3164,8 +3526,6 @@ where
                     base_name
                 ));
             }
-            let inp_key = canonical_compare_key(inp);
-            let arc_inside_inp = canonical_path_inside_dir(&arc_key, &inp_key);
             collected.push((base_name.clone(), inp.clone(), true, file_mtime(&meta), 0));
             for entry in WalkDir::new(inp).min_depth(1) {
                 check_cancelled()?;
@@ -3174,10 +3534,10 @@ where
                 if m.file_type().is_symlink() || !(m.is_dir() || m.is_file()) {
                     return Err(format!("Неподдерживаемый тип исходного файла: {}", entry.path().display()));
                 }
-                if arc_inside_inp && canonical_paths_equal(&canonical_compare_key(entry.path()), &arc_key) {
+                if is_same_as_archive(entry.path()) {
                     return Err(format!(
-                        "Нельзя добавить архив внутрь самого себя: {}",
-                        archive_path.display()
+                        "Нельзя добавить архив (или жёсткую ссылку на него) внутрь самого себя: {}",
+                        entry.path().display()
                     ));
                 }
                 let rel = entry.path().strip_prefix(inp).map_err(|e| e.to_string())?;
@@ -3214,123 +3574,93 @@ where
     })?;
     let total_bytes_usize = total_input_bytes.min(usize::MAX as u64) as usize;
 
-    // 3. Сжимаем добавляемые файлы в новые solid-чанки (без пересжатия старых!)
-    let mut new_entries = old_entries;
-    let mut files_count = 0usize;
-    let mut dirs_count = 0usize;
-    let mut total_stats = BlockStats::default();
-    let mut new_chunks_comp: Vec<Vec<u8>> = Vec::new();
-    let solid_hard = if usize::BITS >= 64 {
-        let ram_gb = codec::total_system_ram_bytes() / (1024 * 1024 * 1024);
-        if ram_gb < 12 { 512 * 1024 * 1024 } else { 1024 * 1024 * 1024 }
-    } else {
-        256 * 1024 * 1024
-    };
-    let mut solid_buf = Vec::with_capacity(solid_hard.min(total_bytes_usize.max(4096)));
-    let mut read_buf = vec![0u8; STREAM_BUF_SIZE];
-    let mut processed = 0usize;
-
-    let mut flush_new_chunk = |buf: &mut Vec<u8>| -> Result<(), String> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        check_cancelled()?;
-        let base_done = processed;
-        let chunk_len = buf.len();
-        let (comp, st) = codec::compress_bytes_with_progress(buf, mode, block_size, |db, tb, dbytes, tbytes| {
-            let scaled = if tbytes > 0 {
-                ((chunk_len as u128 * dbytes as u128) / tbytes as u128) as usize
-            } else {
-                0
-            };
-            on_progress(db, tb, (base_done + scaled).min(total_bytes_usize), total_bytes_usize.max(1));
-        });
-        check_cancelled()?;
-        total_stats.raw += st.raw;
-        total_stats.bwt_ns += st.bwt_ns;
-        total_stats.lzp += st.lzp;
-        total_stats.lz += st.lz;
-        total_stats.precomp += st.precomp;
-        new_chunks_comp.push(comp);
-        processed = (base_done + chunk_len).min(total_bytes_usize);
-        buf.clear();
-        Ok(())
-    };
-
-    for (rel_path, full_path, is_dir, mtime, _est) in collected {
-        check_cancelled()?;
-        if is_dir {
-            dirs_count += 1;
-            new_entries.push(ArchiveEntry {
-                path: rel_path,
-                is_dir: true,
-                size: 0,
-                compressed_size: None,
-                mtime,
-                crc32: 0,
-                uses_aes_mac: false,
-            });
-        } else {
-            let f = open_input_file(&full_path)
-                .map_err(|e| format!("Не удалось открыть {}: {}", full_path.display(), e))?;
-            let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
-            let mut hasher = Crc32::new();
-            let mut file_sz = 0u64;
-            loop {
-                check_cancelled()?;
-                let n = reader
-                    .read(&mut read_buf)
-                    .map_err(|e| format!("Ошибка чтения {}: {}", full_path.display(), e))?;
-                if n == 0 {
-                    break;
-                }
-                let slice = &read_buf[..n];
-                hasher.update(slice);
-                file_sz += n as u64;
-                let mut off = 0usize;
-                while off < n {
-                    let space = solid_hard.saturating_sub(solid_buf.len()).max(1);
-                    let take = space.min(n - off);
-                    solid_buf.extend_from_slice(&slice[off..off + take]);
-                    off += take;
-                    if solid_buf.len() >= solid_hard {
-                        flush_new_chunk(&mut solid_buf)?;
-                    }
-                }
-            }
-            files_count += 1;
-            new_entries.push(ArchiveEntry {
-                path: rel_path,
-                is_dir: false,
-                size: file_sz,
-                compressed_size: None,
-                mtime,
-                crc32: hasher.finalize(),
-                uses_aes_mac: false,
-            });
-        }
-    }
-    flush_new_chunk(&mut solid_buf)?;
-
-    let new_chunk_count = old_chunk_count
-        .checked_add(new_chunks_comp.len() as u32)
-        .ok_or("Слишком много чанков NSCA")?;
-    let toc_raw = serialize_toc(&new_entries);
-    let (toc_comp, _) = codec::compress_bytes_with_progress(&toc_raw, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
-    check_cancelled()?;
-    if toc_comp.is_empty() {
-        return Err("Не удалось сжать обновлённое оглавление NSCA".into());
-    }
-
-    // 4. Записываем результат
+    // 3. Открываем потоковый приёмник чанков ДО сжатия новых файлов, чтобы каждый сжатый чанк
+    //    сразу записывался на диск и освобождался из ОЗУ (пиковая память O(1 чанк), а не O(добавление)).
     let new_flags = FLAG_CHUNKED
         | if encrypted { FLAG_ENCRYPTED } else { 0 }
         | if old_rr_pct.is_some() { FLAG_RECOVERY } else { 0 };
 
-    let archive_bytes = if !encrypted && !safe_atomic {
-        // Быстрый путь O(новые данные) с Write-Ahead журналом отката (.nscomp-journal):
-        // даже при SIGKILL или пропадании питания в любой точке записи исходный архив
-        // полностью восстанавливается командой `nscomp r <archive.nsc>`.
+    enum AppendSink {
+        Wal {
+            jpath: PathBuf,
+            rw: File,
+            written_chunks: u32,
+        },
+        SafePlain {
+            tmp_path: PathBuf,
+            writer: BufWriter<File>,
+            toc_meta_pos: u64,
+            written_chunks: u32,
+        },
+        Encrypted {
+            tmp_path: PathBuf,
+            writer: BufWriter<File>,
+            toc_meta_pos: u64,
+            cipher: ChaCha20Poly1305,
+            nonce_base: [u8; 12],
+            written_chunks: u32,
+        },
+    }
+
+    impl AppendSink {
+        fn write_chunk(&mut self, old_chunk_count: u32, comp: &[u8]) -> Result<(), String> {
+            match self {
+                AppendSink::Wal { rw, written_chunks, .. } => {
+                    let clen = u32::try_from(comp.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
+                    rw.write_all(&clen.to_le_bytes()).map_err(|e| e.to_string())?;
+                    rw.write_all(comp).map_err(|e| e.to_string())?;
+                    *written_chunks = written_chunks.checked_add(1).ok_or("Слишком много чанков NSCA")?;
+                    Ok(())
+                }
+                AppendSink::SafePlain { writer, written_chunks, .. } => {
+                    let clen = u32::try_from(comp.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
+                    writer.write_all(&clen.to_le_bytes()).map_err(|e| e.to_string())?;
+                    writer.write_all(comp).map_err(|e| e.to_string())?;
+                    *written_chunks = written_chunks.checked_add(1).ok_or("Слишком много чанков NSCA")?;
+                    Ok(())
+                }
+                AppendSink::Encrypted { writer, cipher, nonce_base, written_chunks, .. } => {
+                    let cidx = old_chunk_count
+                        .checked_add(*written_chunks)
+                        .ok_or("Слишком много чанков NSCA")? as u64;
+                    let new_nonce = derive_chunk_nonce(nonce_base, cidx);
+                    let enc = cipher
+                        .encrypt(Nonce::from_slice(&new_nonce), comp)
+                        .map_err(|_| "Ошибка шифрования нового чанка".to_string())?;
+                    let elen = u32::try_from(enc.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
+                    writer.write_all(&elen.to_le_bytes()).map_err(|e| e.to_string())?;
+                    writer.write_all(&enc).map_err(|e| e.to_string())?;
+                    *written_chunks = written_chunks.checked_add(1).ok_or("Слишком много чанков NSCA")?;
+                    Ok(())
+                }
+            }
+        }
+
+        fn written_chunks(&self) -> u32 {
+            match self {
+                AppendSink::Wal { written_chunks, .. }
+                | AppendSink::SafePlain { written_chunks, .. }
+                | AppendSink::Encrypted { written_chunks, .. } => *written_chunks,
+            }
+        }
+
+        fn abort(self, archive_path: &Path) {
+            match self {
+                AppendSink::Wal { rw, .. } => {
+                    drop(rw);
+                    let _ = recover_nsc_journal(archive_path);
+                }
+                AppendSink::SafePlain { tmp_path, writer, .. }
+                | AppendSink::Encrypted { tmp_path, writer, .. } => {
+                    drop(writer);
+                    let _ = fs::remove_file(win_long_path(&tmp_path));
+                }
+            }
+        }
+    }
+
+    let mut sink = if !encrypted && !safe_atomic {
+        // Быстрый путь O(новые данные) с Write-Ahead журналом отката (.nscomp-journal)
         existing.seek(SeekFrom::Start(old_toc_offset)).map_err(|e| e.to_string())?;
         let old_tail_bytes = read_nsca_bytes(&mut existing, (old_archive_size - old_toc_offset) as usize)?;
         drop(existing);
@@ -3343,7 +3673,6 @@ where
             old_chunk_count,
             &old_tail_bytes,
         )?;
-
         let mut rw = match OpenOptions::new()
             .read(true)
             .write(true)
@@ -3355,57 +3684,18 @@ where
                 return Err(format!("Не удалось открыть архив для записи {}: {}", archive_path.display(), e));
             }
         };
-
-        let write_res: Result<u64, String> = (|| {
-            rw.seek(SeekFrom::Start(old_toc_offset)).map_err(|e| e.to_string())?;
-            for chunk in &new_chunks_comp {
-                let clen = u32::try_from(chunk.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
-                rw.write_all(&clen.to_le_bytes()).map_err(|e| e.to_string())?;
-                rw.write_all(chunk).map_err(|e| e.to_string())?;
-            }
-            let new_toc_offset = rw.stream_position().map_err(|e| e.to_string())?;
-            let toc_len = u32::try_from(toc_comp.len()).map_err(|_| "Оглавление слишком велико для NSCA")?;
-            rw.write_all(&toc_len.to_le_bytes()).map_err(|e| e.to_string())?;
-            rw.write_all(&toc_comp).map_err(|e| e.to_string())?;
-            let payload_end = rw.stream_position().map_err(|e| e.to_string())?;
-
-            rw.seek(SeekFrom::Start(4)).map_err(|e| e.to_string())?;
-            rw.write_all(&[new_flags]).map_err(|e| e.to_string())?;
-            rw.write_all(&new_toc_offset.to_le_bytes()).map_err(|e| e.to_string())?;
-            rw.write_all(&new_chunk_count.to_le_bytes()).map_err(|e| e.to_string())?;
-            rw.flush().map_err(|e| e.to_string())?;
-
-            let final_len = if let Some(rr_pct) = old_rr_pct {
-                let rr_hdr = crate::ecc::append_recovery_record_to_file(&mut rw, payload_end, rr_pct)?;
-                payload_end + rr_hdr.total_rr_len
-            } else {
-                payload_end
-            };
-            rw.set_len(final_len).map_err(|e| e.to_string())?;
-            rw.flush().map_err(|e| e.to_string())?;
-            rw.sync_all().map_err(|e| e.to_string())?;
-            Ok(final_len)
-        })();
-
-        drop(rw);
-        match write_res {
-            Ok(len) => {
-                let _ = fs::remove_file(win_long_path(&jpath));
-                len
-            }
-            Err(e) => {
-                let _ = recover_nsc_journal(archive_path);
-                return Err(e);
-            }
+        if let Err(e) = rw.seek(SeekFrom::Start(old_toc_offset)) {
+            drop(rw);
+            let _ = fs::remove_file(win_long_path(&jpath));
+            return Err(e.to_string());
         }
+        AppendSink::Wal { jpath, rw, written_chunks: 0 }
     } else if !encrypted {
-        // Атомарный режим `--safe` для незашифрованных архивов: копируем сырые старые чанки
-        // без расжатия во временный файл, дописываем новые чанки + TOC (+ NSRR) и атомарно заменяем.
+        // Атомарный режим `--safe` для незашифрованных архивов
         let (tmp_path, tmp_file) = create_exclusive_temp_sibling(archive_path)
             .map_err(|e| format!("Не удалось создать временный архив: {}", e))?;
         let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, tmp_file);
-
-        let write_res: Result<u64, String> = (|| {
+        let init_res: Result<u64, String> = (|| {
             writer.write_all(ARCHIVE_MAGIC).map_err(|e| e.to_string())?;
             writer.write_all(&[new_flags]).map_err(|e| e.to_string())?;
             let toc_meta_pos = writer.stream_position().map_err(|e| e.to_string())?;
@@ -3422,48 +3712,18 @@ where
                 writer.write_all(&copy_buf[..want]).map_err(|e| e.to_string())?;
                 left -= want as u64;
             }
-            drop(existing);
-
-            for chunk in &new_chunks_comp {
-                let clen = u32::try_from(chunk.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
-                writer.write_all(&clen.to_le_bytes()).map_err(|e| e.to_string())?;
-                writer.write_all(chunk).map_err(|e| e.to_string())?;
-            }
-            let new_toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
-            let toc_len = u32::try_from(toc_comp.len()).map_err(|_| "Оглавление слишком велико для NSCA")?;
-            writer.write_all(&toc_len.to_le_bytes()).map_err(|e| e.to_string())?;
-            writer.write_all(&toc_comp).map_err(|e| e.to_string())?;
-            let payload_end = writer.stream_position().map_err(|e| e.to_string())?;
-
-            writer.seek(SeekFrom::Start(toc_meta_pos)).map_err(|e| e.to_string())?;
-            writer.write_all(&new_toc_offset.to_le_bytes()).map_err(|e| e.to_string())?;
-            writer.write_all(&new_chunk_count.to_le_bytes()).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
-            let mut out_file = writer
-                .into_inner()
-                .map_err(|e| format!("Ошибка сброса буфера: {}", e.error()))?;
-            let final_len = if let Some(rr_pct) = old_rr_pct {
-                let rr_hdr = crate::ecc::append_recovery_record_to_file(&mut out_file, payload_end, rr_pct)?;
-                payload_end + rr_hdr.total_rr_len
-            } else {
-                payload_end
-            };
-            let _ = out_file.sync_all();
-            Ok(final_len)
+            Ok(toc_meta_pos)
         })();
-
-        let final_len = match write_res {
-            Ok(l) => l,
+        drop(existing);
+        let toc_meta_pos = match init_res {
+            Ok(pos) => pos,
             Err(e) => {
+                drop(writer);
                 let _ = fs::remove_file(win_long_path(&tmp_path));
                 return Err(e);
             }
         };
-        if let Err(e) = replace_file_atomic(&tmp_path, archive_path) {
-            let _ = fs::remove_file(win_long_path(&tmp_path));
-            return Err(format!("Не удалось сохранить обновлённый архив: {}", e));
-        }
-        final_len
+        AppendSink::SafePlain { tmp_path, writer, toc_meta_pos, written_chunks: 0 }
     } else {
         // Зашифрованный путь: свежий случайный (salt, nonce_base) -> ноль повторов nonce ChaCha20-Poly1305!
         let pwd = password.filter(|p| !p.is_empty()).ok_or("PASSWORD_REQUIRED")?;
@@ -3478,8 +3738,7 @@ where
         let (tmp_path, tmp_file) = create_exclusive_temp_sibling(archive_path)
             .map_err(|e| format!("Не удалось создать временный архив: {}", e))?;
         let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, tmp_file);
-
-        let write_res: Result<u64, String> = (|| {
+        let init_res: Result<u64, String> = (|| {
             writer.write_all(ARCHIVE_MAGIC).map_err(|e| e.to_string())?;
             writer.write_all(&[new_flags]).map_err(|e| e.to_string())?;
             writer.write_all(&new_salt).map_err(|e| e.to_string())?;
@@ -3488,7 +3747,6 @@ where
             writer.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?;
             writer.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
 
-            // Перешифровываем старые чанки без расжатия/пересжатия (с проверкой границ old_toc_offset)
             existing.seek(SeekFrom::Start(old_chunks_start)).map_err(|e| e.to_string())?;
             let mut ex_reader = BufReader::with_capacity(STREAM_BUF_SIZE, existing);
             for cidx in 0..old_chunk_count {
@@ -3507,59 +3765,275 @@ where
                 writer.write_all(&re_enc).map_err(|e| e.to_string())?;
             }
             ensure_chunks_end(&mut ex_reader, old_toc_offset)?;
-            drop(ex_reader);
-
-            // Дописываем новые сжатые чанки
-            for (i, comp) in new_chunks_comp.iter().enumerate() {
-                let cidx = old_chunk_count as u64 + i as u64;
-                let new_nonce = derive_chunk_nonce(&new_nbase, cidx);
-                let enc = new_cipher
-                    .encrypt(Nonce::from_slice(&new_nonce), comp.as_ref())
-                    .map_err(|_| "Ошибка шифрования нового чанка".to_string())?;
-                let elen = u32::try_from(enc.len()).map_err(|_| "Чанк слишком велик для NSCA")?;
-                writer.write_all(&elen.to_le_bytes()).map_err(|e| e.to_string())?;
-                writer.write_all(&enc).map_err(|e| e.to_string())?;
-            }
-
-            let new_toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
-            let toc_nonce = derive_chunk_nonce(&new_nbase, u64::MAX);
-            let toc_enc = new_cipher
-                .encrypt(Nonce::from_slice(&toc_nonce), toc_comp.as_ref())
-                .map_err(|_| "Ошибка шифрования оглавления".to_string())?;
-            let tlen = u32::try_from(toc_enc.len()).map_err(|_| "Оглавление слишком велико для NSCA")?;
-            writer.write_all(&tlen.to_le_bytes()).map_err(|e| e.to_string())?;
-            writer.write_all(&toc_enc).map_err(|e| e.to_string())?;
-            let payload_end = writer.stream_position().map_err(|e| e.to_string())?;
-
-            writer.seek(SeekFrom::Start(toc_meta_pos)).map_err(|e| e.to_string())?;
-            writer.write_all(&new_toc_offset.to_le_bytes()).map_err(|e| e.to_string())?;
-            writer.write_all(&new_chunk_count.to_le_bytes()).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
-            let mut out_file = writer
-                .into_inner()
-                .map_err(|e| format!("Ошибка сброса буфера: {}", e.error()))?;
-            let final_len = if let Some(rr_pct) = old_rr_pct {
-                let rr_hdr = crate::ecc::append_recovery_record_to_file(&mut out_file, payload_end, rr_pct)?;
-                payload_end + rr_hdr.total_rr_len
-            } else {
-                payload_end
-            };
-            let _ = out_file.sync_all();
-            Ok(final_len)
+            Ok(toc_meta_pos)
         })();
-
-        let final_len = match write_res {
-            Ok(l) => l,
+        let toc_meta_pos = match init_res {
+            Ok(pos) => pos,
             Err(e) => {
+                drop(writer);
                 let _ = fs::remove_file(win_long_path(&tmp_path));
                 return Err(e);
             }
         };
-        if let Err(e) = replace_file_atomic(&tmp_path, archive_path) {
-            let _ = fs::remove_file(win_long_path(&tmp_path));
-            return Err(format!("Не удалось сохранить обновлённый архив: {}", e));
+        AppendSink::Encrypted {
+            tmp_path,
+            writer,
+            toc_meta_pos,
+            cipher: new_cipher,
+            nonce_base: new_nbase,
+            written_chunks: 0,
         }
-        final_len
+    };
+
+    // 4. Сжимаем добавляемые файлы и сразу пишем каждый готовый solid-чанк в sink
+    let mut new_entries = old_entries;
+    let mut files_count = 0usize;
+    let mut dirs_count = 0usize;
+    let mut total_stats = BlockStats::default();
+    let solid_hard = if usize::BITS >= 64 {
+        let ram_gb = codec::total_system_ram_bytes() / (1024 * 1024 * 1024);
+        if ram_gb <= 4 {
+            128 * 1024 * 1024
+        } else if ram_gb <= 8 {
+            256 * 1024 * 1024
+        } else if ram_gb < 12 {
+            512 * 1024 * 1024
+        } else {
+            1024 * 1024 * 1024
+        }
+    } else {
+        256 * 1024 * 1024
+    };
+    let mut solid_buf = Vec::with_capacity(solid_hard.min(total_bytes_usize.max(4096)));
+    let mut read_buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut processed = 0usize;
+
+    let stream_res: Result<(), String> = (|| {
+        let mut flush_new_chunk = |buf: &mut Vec<u8>| -> Result<(), String> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            check_cancelled()?;
+            let base_done = processed;
+            let chunk_len = buf.len();
+            let (comp, st) = codec::compress_bytes_with_progress(buf, mode, block_size, |db, tb, dbytes, tbytes| {
+                let scaled = if tbytes > 0 {
+                    ((chunk_len as u128 * dbytes as u128) / tbytes as u128) as usize
+                } else {
+                    0
+                };
+                on_progress(db, tb, (base_done + scaled).min(total_bytes_usize), total_bytes_usize.max(1));
+            });
+            check_cancelled()?;
+            total_stats.raw += st.raw;
+            total_stats.bwt_ns += st.bwt_ns;
+            total_stats.lzp += st.lzp;
+            total_stats.lz += st.lz;
+            total_stats.precomp += st.precomp;
+            sink.write_chunk(old_chunk_count, &comp)?;
+            processed = (base_done + chunk_len).min(total_bytes_usize);
+            buf.clear();
+            Ok(())
+        };
+
+        for (rel_path, full_path, is_dir, mtime, _est) in collected {
+            check_cancelled()?;
+            if is_dir {
+                dirs_count += 1;
+                new_entries.push(ArchiveEntry {
+                    path: rel_path,
+                    is_dir: true,
+                    size: 0,
+                    compressed_size: None,
+                    mtime,
+                    crc32: 0,
+                    uses_aes_mac: false,
+                });
+            } else {
+                let f = open_input_file(&full_path)
+                    .map_err(|e| format!("Не удалось открыть {}: {}", full_path.display(), e))?;
+                let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
+                let mut hasher = Crc32::new();
+                let mut file_sz = 0u64;
+                loop {
+                    check_cancelled()?;
+                    let n = reader
+                        .read(&mut read_buf)
+                        .map_err(|e| format!("Ошибка чтения {}: {}", full_path.display(), e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let slice = &read_buf[..n];
+                    hasher.update(slice);
+                    file_sz += n as u64;
+                    let mut off = 0usize;
+                    while off < n {
+                        let space = solid_hard.saturating_sub(solid_buf.len()).max(1);
+                        let take = space.min(n - off);
+                        solid_buf.extend_from_slice(&slice[off..off + take]);
+                        off += take;
+                        if solid_buf.len() >= solid_hard {
+                            flush_new_chunk(&mut solid_buf)?;
+                        }
+                    }
+                }
+                files_count += 1;
+                new_entries.push(ArchiveEntry {
+                    path: rel_path,
+                    is_dir: false,
+                    size: file_sz,
+                    compressed_size: None,
+                    mtime,
+                    crc32: hasher.finalize(),
+                    uses_aes_mac: false,
+                });
+            }
+        }
+        flush_new_chunk(&mut solid_buf)?;
+        Ok(())
+    })();
+
+    if let Err(e) = stream_res {
+        sink.abort(archive_path);
+        return Err(e);
+    }
+    drop(solid_buf);
+
+    let new_chunk_count = match old_chunk_count.checked_add(sink.written_chunks()) {
+        Some(v) => v,
+        None => {
+            sink.abort(archive_path);
+            return Err("Слишком много чанков NSCA".into());
+        }
+    };
+    let toc_raw = serialize_toc(&new_entries);
+    let (toc_comp, _) = codec::compress_bytes_with_progress(&toc_raw, CompressMode::Auto, 1_048_576, |_, _, _, _| {});
+    if let Err(e) = check_cancelled() {
+        sink.abort(archive_path);
+        return Err(e);
+    }
+    if toc_comp.is_empty() {
+        sink.abort(archive_path);
+        return Err("Не удалось сжать обновлённое оглавление NSCA".into());
+    }
+
+    // 5. Завершаем запись TOC, заголовка и (если был) NSRR
+    let archive_bytes = match sink {
+        AppendSink::Wal { jpath, mut rw, .. } => {
+            let write_res: Result<u64, String> = (|| {
+                let new_toc_offset = rw.stream_position().map_err(|e| e.to_string())?;
+                let toc_len = u32::try_from(toc_comp.len()).map_err(|_| "Оглавление слишком велико для NSCA")?;
+                rw.write_all(&toc_len.to_le_bytes()).map_err(|e| e.to_string())?;
+                rw.write_all(&toc_comp).map_err(|e| e.to_string())?;
+                let payload_end = rw.stream_position().map_err(|e| e.to_string())?;
+
+                rw.seek(SeekFrom::Start(4)).map_err(|e| e.to_string())?;
+                rw.write_all(&[new_flags]).map_err(|e| e.to_string())?;
+                rw.write_all(&new_toc_offset.to_le_bytes()).map_err(|e| e.to_string())?;
+                rw.write_all(&new_chunk_count.to_le_bytes()).map_err(|e| e.to_string())?;
+                rw.flush().map_err(|e| e.to_string())?;
+
+                let final_len = if let Some(rr_pct) = old_rr_pct {
+                    let rr_hdr = crate::ecc::append_recovery_record_to_file(&mut rw, payload_end, rr_pct)?;
+                    payload_end + rr_hdr.total_rr_len
+                } else {
+                    payload_end
+                };
+                rw.set_len(final_len).map_err(|e| e.to_string())?;
+                rw.flush().map_err(|e| e.to_string())?;
+                rw.sync_all().map_err(|e| e.to_string())?;
+                Ok(final_len)
+            })();
+            drop(rw);
+            match write_res {
+                Ok(len) => {
+                    let _ = fs::remove_file(win_long_path(&jpath));
+                    len
+                }
+                Err(e) => {
+                    let _ = recover_nsc_journal(archive_path);
+                    return Err(e);
+                }
+            }
+        }
+        AppendSink::SafePlain { tmp_path, mut writer, toc_meta_pos, .. } => {
+            let write_res: Result<u64, String> = (|| {
+                let new_toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
+                let toc_len = u32::try_from(toc_comp.len()).map_err(|_| "Оглавление слишком велико для NSCA")?;
+                writer.write_all(&toc_len.to_le_bytes()).map_err(|e| e.to_string())?;
+                writer.write_all(&toc_comp).map_err(|e| e.to_string())?;
+                let payload_end = writer.stream_position().map_err(|e| e.to_string())?;
+
+                writer.seek(SeekFrom::Start(toc_meta_pos)).map_err(|e| e.to_string())?;
+                writer.write_all(&new_toc_offset.to_le_bytes()).map_err(|e| e.to_string())?;
+                writer.write_all(&new_chunk_count.to_le_bytes()).map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())?;
+                let mut out_file = writer
+                    .into_inner()
+                    .map_err(|e| format!("Ошибка сброса буфера: {}", e.error()))?;
+                let final_len = if let Some(rr_pct) = old_rr_pct {
+                    let rr_hdr = crate::ecc::append_recovery_record_to_file(&mut out_file, payload_end, rr_pct)?;
+                    payload_end + rr_hdr.total_rr_len
+                } else {
+                    payload_end
+                };
+                let _ = out_file.sync_all();
+                Ok(final_len)
+            })();
+            let final_len = match write_res {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = fs::remove_file(win_long_path(&tmp_path));
+                    return Err(e);
+                }
+            };
+            if let Err(e) = replace_file_atomic(&tmp_path, archive_path) {
+                let _ = fs::remove_file(win_long_path(&tmp_path));
+                return Err(format!("Не удалось сохранить обновлённый архив: {}", e));
+            }
+            final_len
+        }
+        AppendSink::Encrypted { tmp_path, mut writer, toc_meta_pos, cipher, nonce_base, .. } => {
+            let write_res: Result<u64, String> = (|| {
+                let new_toc_offset = writer.stream_position().map_err(|e| e.to_string())?;
+                let toc_nonce = derive_chunk_nonce(&nonce_base, u64::MAX);
+                let toc_enc = cipher
+                    .encrypt(Nonce::from_slice(&toc_nonce), toc_comp.as_ref())
+                    .map_err(|_| "Ошибка шифрования оглавления".to_string())?;
+                let tlen = u32::try_from(toc_enc.len()).map_err(|_| "Оглавление слишком велико для NSCA")?;
+                writer.write_all(&tlen.to_le_bytes()).map_err(|e| e.to_string())?;
+                writer.write_all(&toc_enc).map_err(|e| e.to_string())?;
+                let payload_end = writer.stream_position().map_err(|e| e.to_string())?;
+
+                writer.seek(SeekFrom::Start(toc_meta_pos)).map_err(|e| e.to_string())?;
+                writer.write_all(&new_toc_offset.to_le_bytes()).map_err(|e| e.to_string())?;
+                writer.write_all(&new_chunk_count.to_le_bytes()).map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())?;
+                let mut out_file = writer
+                    .into_inner()
+                    .map_err(|e| format!("Ошибка сброса буфера: {}", e.error()))?;
+                let final_len = if let Some(rr_pct) = old_rr_pct {
+                    let rr_hdr = crate::ecc::append_recovery_record_to_file(&mut out_file, payload_end, rr_pct)?;
+                    payload_end + rr_hdr.total_rr_len
+                } else {
+                    payload_end
+                };
+                let _ = out_file.sync_all();
+                Ok(final_len)
+            })();
+            let final_len = match write_res {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = fs::remove_file(win_long_path(&tmp_path));
+                    return Err(e);
+                }
+            };
+            if let Err(e) = replace_file_atomic(&tmp_path, archive_path) {
+                let _ = fs::remove_file(win_long_path(&tmp_path));
+                return Err(format!("Не удалось сохранить обновлённый архив: {}", e));
+            }
+            final_len
+        }
     };
 
     on_progress(1, 1, total_bytes_usize, total_bytes_usize.max(1));
@@ -4705,6 +5179,111 @@ where
 }
 
 /// Проверяет целостность архива (распаковка всех блоков и сверка CRC32 каждого файла в памяти без записи на диск).
+fn verify_chunked_nsca_stream<R, F>(
+    mut f: R,
+    archive_size: u64,
+    encrypted: bool,
+    has_recovery: bool,
+    password: Option<&str>,
+    on_progress: F,
+) -> Result<(usize, u64), String>
+where
+    R: Read + Seek,
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    let archive = ChunkedNsca::read(&mut f, archive_size, encrypted, has_recovery, password)?;
+    let entries = &archive.entries;
+    let total_uncomp = checked_entries_total_size(entries)?.min(usize::MAX as u64) as usize;
+    let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
+
+    let mut entry_idx = 0usize;
+    let mut cur_rem = 0u64;
+    let mut cur_hasher = Crc32::new();
+    let mut cur_expected_crc = 0u32;
+    let mut cur_path = String::new();
+    let mut verified_files = 0usize;
+    let mut verified_bytes = 0u64;
+    let mut done_so_far = 0usize;
+
+    let advance_dirs_and_empty =
+        |entry_idx: &mut usize, verified_files: &mut usize| -> Result<(), String> {
+            while *entry_idx < entries.len() {
+                let e = &entries[*entry_idx];
+                if e.is_dir {
+                    *entry_idx += 1;
+                } else if e.size == 0 {
+                    if e.crc32 != 0 {
+                        return Err(format!(
+                            "Ошибка CRC32 для {}: ожидалось {:08X}, получено 00000000",
+                            e.path, e.crc32
+                        ));
+                    }
+                    *verified_files += 1;
+                    *entry_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        };
+
+    advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
+
+    for cidx in 0..archive.chunk_count {
+        if codec::is_cancelled() {
+            return Err("Операция отменена пользователем".into());
+        }
+        let cbuf = read_bounded_chunk(&mut reader, archive.toc_offset, cidx)?;
+        let comp = archive.decode_chunk(cbuf, cidx)?;
+
+        let base_done = done_so_far;
+        let plain = codec::decompress_bytes_with_progress(&comp, |db, tb, dbytes, _| {
+            let cur = base_done.saturating_add(dbytes).min(total_uncomp);
+            on_progress(db, tb, cur, total_uncomp.max(1));
+        })?;
+        done_so_far = base_done.saturating_add(plain.len()).min(total_uncomp);
+
+        let mut off = 0usize;
+        while off < plain.len() {
+            if cur_rem == 0 {
+                advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
+                if entry_idx >= entries.len() {
+                    return Err("Лишние байты в потоке данных NSCA".into());
+                }
+                let e = &entries[entry_idx];
+                cur_rem = e.size;
+                cur_expected_crc = e.crc32;
+                cur_path = e.path.clone();
+                cur_hasher = Crc32::new();
+                entry_idx += 1;
+            }
+            let take = cur_rem.min((plain.len() - off) as u64) as usize;
+            cur_hasher.update(&plain[off..off + take]);
+            cur_rem -= take as u64;
+            verified_bytes += take as u64;
+            off += take;
+
+            if cur_rem == 0 {
+                let calc = cur_hasher.clone().finalize();
+                if calc != cur_expected_crc {
+                    return Err(format!(
+                        "Ошибка CRC32 для {}: ожидалось {:08X}, получено {:08X}",
+                        cur_path, cur_expected_crc, calc
+                    ));
+                }
+                verified_files += 1;
+            }
+        }
+    }
+    ensure_chunks_end(&mut reader, archive.toc_offset)?;
+    advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
+    if cur_rem != 0 || entry_idx != entries.len() {
+        return Err("Неожиданный конец архива NSCA при проверке".into());
+    }
+    on_progress(1, 1, total_uncomp, total_uncomp.max(1));
+    Ok((verified_files, verified_bytes))
+}
+
 pub fn test_any_archive<F>(
     path: &Path,
     password: Option<&str>,
@@ -4727,97 +5306,7 @@ where
         let has_recovery = (flags & FLAG_RECOVERY) != 0;
 
         if chunked {
-            let archive = ChunkedNsca::read(&mut f, archive_size, encrypted, has_recovery, password)?;
-            let entries = &archive.entries;
-            let total_uncomp = checked_entries_total_size(entries)?.min(usize::MAX as u64) as usize;
-            let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, f);
-
-            let mut entry_idx = 0usize;
-            let mut cur_rem = 0u64;
-            let mut cur_hasher = Crc32::new();
-            let mut cur_expected_crc = 0u32;
-            let mut cur_path = String::new();
-            let mut verified_files = 0usize;
-            let mut verified_bytes = 0u64;
-            let mut done_so_far = 0usize;
-
-            let advance_dirs_and_empty =
-                |entry_idx: &mut usize, verified_files: &mut usize| -> Result<(), String> {
-                    while *entry_idx < entries.len() {
-                        let e = &entries[*entry_idx];
-                        if e.is_dir {
-                            *entry_idx += 1;
-                        } else if e.size == 0 {
-                            if e.crc32 != 0 {
-                                return Err(format!(
-                                    "Ошибка CRC32 для {}: ожидалось {:08X}, получено 00000000",
-                                    e.path, e.crc32
-                                ));
-                            }
-                            *verified_files += 1;
-                            *entry_idx += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Ok(())
-                };
-
-            advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
-
-            for cidx in 0..archive.chunk_count {
-                if codec::is_cancelled() {
-                    return Err("Операция отменена пользователем".into());
-                }
-                let cbuf = read_bounded_chunk(&mut reader, archive.toc_offset, cidx)?;
-                let comp = archive.decode_chunk(cbuf, cidx)?;
-
-                let base_done = done_so_far;
-                let plain = codec::decompress_bytes_with_progress(&comp, |db, tb, dbytes, _| {
-                    let cur = base_done.saturating_add(dbytes).min(total_uncomp);
-                    on_progress(db, tb, cur, total_uncomp.max(1));
-                })?;
-                done_so_far = base_done.saturating_add(plain.len()).min(total_uncomp);
-
-                let mut off = 0usize;
-                while off < plain.len() {
-                    if cur_rem == 0 {
-                        advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
-                        if entry_idx >= entries.len() {
-                            return Err("Лишние байты в потоке данных NSCA".into());
-                        }
-                        let e = &entries[entry_idx];
-                        cur_rem = e.size;
-                        cur_expected_crc = e.crc32;
-                        cur_path = e.path.clone();
-                        cur_hasher = Crc32::new();
-                        entry_idx += 1;
-                    }
-                    let take = cur_rem.min((plain.len() - off) as u64) as usize;
-                    cur_hasher.update(&plain[off..off + take]);
-                    cur_rem -= take as u64;
-                    verified_bytes += take as u64;
-                    off += take;
-
-                    if cur_rem == 0 {
-                        let calc = cur_hasher.clone().finalize();
-                        if calc != cur_expected_crc {
-                            return Err(format!(
-                                "Ошибка CRC32 для {}: ожидалось {:08X}, получено {:08X}",
-                                cur_path, cur_expected_crc, calc
-                            ));
-                        }
-                        verified_files += 1;
-                    }
-                }
-            }
-            ensure_chunks_end(&mut reader, archive.toc_offset)?;
-            advance_dirs_and_empty(&mut entry_idx, &mut verified_files)?;
-            if cur_rem != 0 || entry_idx != entries.len() {
-                return Err("Неожиданный конец архива NSCA при проверке".into());
-            }
-            on_progress(1, 1, total_uncomp, total_uncomp.max(1));
-            return Ok((verified_files, verified_bytes));
+            return verify_chunked_nsca_stream(f, archive_size, encrypted, has_recovery, password, on_progress);
         }
 
         // Классический (одночанковый) NSCA

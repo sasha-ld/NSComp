@@ -2717,11 +2717,17 @@ pub(crate) fn encode_cm_payload_pref_par(
     parallel: bool,
 ) -> Option<Vec<u8>> {
     let n = data.len();
-    let num_stripes = if n >= CM_STRIPE_MIN_LEN { 2usize } else { 1usize };
+    let num_stripes = if n >= 24 * 1024 * 1024 {
+        4usize
+    } else if n >= CM_STRIPE_MIN_LEN {
+        2usize
+    } else {
+        1usize
+    };
     let stripe_len = n / num_stripes;
     let mem_level: u8 = if stripe_len < 1024 * 1024 {
         0
-    } else if stripe_len < 16 * 1024 * 1024 {
+    } else if stripe_len < 8 * 1024 * 1024 {
         1
     } else {
         2

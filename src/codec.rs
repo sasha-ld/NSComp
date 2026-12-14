@@ -2498,7 +2498,7 @@ where
     // В Ultra на крупных потоках (>= 16 МиБ) не гоняем тяжёлый NS-CM v3 2–3 раза подряд ради выбора
     // между lrm_xor / lrm_exact / plain: сначала дёшево выбираем лучший вариант LRM через Fast,
     // а затем делаем один-единственный полный проход Ultra на победителе!
-    if mode == CompressMode::Ultra
+    let best = if mode == CompressMode::Ultra
         && (has_xor || possible_plain)
         && after_precomp.len() >= 16 * 1024 * 1024
     {
@@ -2540,80 +2540,101 @@ where
                 chosen_lrm = None;
             }
         }
-        let best = encode_variant(chosen_lrm.as_ref(), CompressMode::Ultra, &on_progress);
+        let res = encode_variant(chosen_lrm.as_ref(), CompressMode::Ultra, &on_progress);
         if is_cancelled() {
-            return (Vec::new(), best.stats);
+            return (Vec::new(), res.stats);
         }
-        return (best.bytes, best.stats);
-    }
-
-    let total_passes = 1 + usize::from(has_xor) + usize::from(possible_plain);
-    let encode_pass = |lrm: Option<&LrmEncoding>, completed: usize| {
-        if total_passes == 1 {
-            return encode_variant(lrm, mode, &on_progress);
-        }
-        let progress = |done_blocks, total_blocks, done_bytes, total_bytes| {
-            // Each pass occupies the same fraction even if its block count or byte count changes.
-            let scale = |done: usize, total: usize| {
-                let per_pass = total.clamp(1, usize::MAX / total_passes);
-                let partial = if total == 0 {
-                    per_pass
-                } else {
-                    (done as u128 * per_pass as u128 / total as u128) as usize
+        res
+    } else {
+        let total_passes = 1 + usize::from(has_xor) + usize::from(possible_plain);
+        let encode_pass = |lrm: Option<&LrmEncoding>, completed: usize| {
+            if total_passes == 1 {
+                return encode_variant(lrm, mode, &on_progress);
+            }
+            let progress = |done_blocks, total_blocks, done_bytes, total_bytes| {
+                // Each pass occupies the same fraction even if its block count or byte count changes.
+                let scale = |done: usize, total: usize| {
+                    let per_pass = total.clamp(1, usize::MAX / total_passes);
+                    let partial = if total == 0 {
+                        per_pass
+                    } else {
+                        (done as u128 * per_pass as u128 / total as u128) as usize
+                    };
+                    (completed * per_pass + partial, total_passes * per_pass)
                 };
-                (completed * per_pass + partial, total_passes * per_pass)
+                let (db, tb) = scale(done_blocks, total_blocks);
+                let (dbytes, tbytes) = scale(done_bytes, total_bytes);
+                on_progress(db, tb, dbytes, tbytes);
             };
-            let (db, tb) = scale(done_blocks, total_blocks);
-            let (dbytes, tbytes) = scale(done_bytes, total_bytes);
-            on_progress(db, tb, dbytes, tbytes);
+            encode_variant(lrm, mode, &progress)
         };
-        encode_variant(lrm, mode, &progress)
-    };
 
-    let mut best = encode_pass(lrm_prepared.as_ref(), 0);
-    if is_cancelled() {
-        return (Vec::new(), best.stats);
-    }
-    let mut compare_plain = first_borderline && best.has_non_raw_blocks;
-    let mut completed = 1;
-    drop(lrm_prepared);
-
-    if has_xor {
-        // Compare finished streams. Moving the gaps out of the literals can hurt their block
-        // compression enough to outweigh any savings from the XOR matches.
-        let exact = lrm_encode(after_precomp, None, is_cancelled).and_then(prepare_lrm);
+        let mut best = encode_pass(lrm_prepared.as_ref(), 0);
         if is_cancelled() {
             return (Vec::new(), best.stats);
         }
-        let baseline = encode_pass(exact.as_ref(), completed);
-        if is_cancelled() {
-            return (Vec::new(), baseline.stats);
+        let mut compare_plain = first_borderline && best.has_non_raw_blocks;
+        let mut completed = 1;
+        drop(lrm_prepared);
+
+        if has_xor {
+            // Compare finished streams. Moving the gaps out of the literals can hurt their block
+            // compression enough to outweigh any savings from the XOR matches.
+            let exact = lrm_encode(after_precomp, None, is_cancelled).and_then(prepare_lrm);
+            if is_cancelled() {
+                return (Vec::new(), best.stats);
+            }
+            let baseline = encode_pass(exact.as_ref(), completed);
+            if is_cancelled() {
+                return (Vec::new(), baseline.stats);
+            }
+            compare_plain = exact.as_ref().is_some_and(|lrm| {
+                compare_plain || (ultra_borderline(lrm) && baseline.has_non_raw_blocks)
+            });
+            if baseline.bytes.len() <= best.bytes.len() {
+                best = baseline;
+            }
+            completed += 1;
         }
-        compare_plain = exact.as_ref().is_some_and(|lrm| {
-            compare_plain || (ultra_borderline(lrm) && baseline.has_non_raw_blocks)
-        });
-        if baseline.bytes.len() <= best.bytes.len() {
-            best = baseline;
+        if compare_plain {
+            let plain = encode_pass(None, completed);
+            if is_cancelled() {
+                return (Vec::new(), plain.stats);
+            }
+            if plain.bytes.len() < best.bytes.len() {
+                best = plain;
+            }
+            completed += 1;
         }
-        completed += 1;
-    }
-    if compare_plain {
-        let plain = encode_pass(None, completed);
-        if is_cancelled() {
-            return (Vec::new(), plain.stats);
+        if completed < total_passes {
+            let bytes = best.total_bytes.max(1);
+            on_progress(best.total_blocks, best.total_blocks, bytes, bytes);
         }
-        if plain.bytes.len() < best.bytes.len() {
-            best = plain;
-        }
-        completed += 1;
-    }
-    if completed < total_passes {
-        let bytes = best.total_bytes.max(1);
-        on_progress(best.total_blocks, best.total_blocks, bytes, bytes);
-    }
+        best
+    };
     let EncodedStream { bytes: out, stats, flags: stream_flags, .. } = best;
     if is_cancelled() {
         return (Vec::new(), stats);
+    }
+
+    // Страховка на смешанных архивах с дубликатами JPEG/PNG: если после Precomp сжатие оказалось
+    // хуже 35%, пробуем быстрый проход без Precomp (сохраняет дедупликацию дубликатов).
+    if has_precomp_global
+        && out.len().saturating_mul(100) > input.len().saturating_mul(35)
+    {
+        fn noop_progress(_: usize, _: usize, _: usize, _: usize) {}
+        let (no_pre_out, no_pre_stats) = compress_bytes_with_progress(
+            input,
+            CompressMode::Fast,
+            block_size,
+            noop_progress as fn(usize, usize, usize, usize),
+        );
+        if is_cancelled() {
+            return (Vec::new(), stats);
+        }
+        if !no_pre_out.is_empty() && no_pre_out.len() < out.len() {
+            return (no_pre_out, no_pre_stats);
+        }
     }
 
     // Страховка: если Precomp/LRM на криптошуме раздул итоговый поток больше чистого RAW — откатываем в RAW!

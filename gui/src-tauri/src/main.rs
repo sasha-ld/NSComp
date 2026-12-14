@@ -567,7 +567,10 @@ async fn repair_archive(
         let t0 = Instant::now();
         emit_progress(&app, "Восстановление архива (WAL / Reed-Solomon)...", 0, 0, 0, 1, t0);
 
-        let rep = archive::repair_nsc_archive(&arc)?;
+        let app_c = app.clone();
+        let rep = archive::repair_nsc_archive_with_progress(&arc, move |dg, tg, dbytes, tbytes| {
+            emit_progress(&app_c, "Восстановление (Reed-Solomon ECC)...", dg, tg, dbytes, tbytes, t0);
+        })?;
         let dt = t0.elapsed().as_secs_f64();
 
         emit_progress(&app, "Восстановление завершено", 1, 1, 1, 1, t0);

@@ -54,15 +54,16 @@ jobs:
           Compress-Archive -Path target/release/nscomp.exe, gui/src-tauri/target/release/nscomp-gui.exe -DestinationPath release-artifacts/nscomp-windows-x86_64.zip -Force
 
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (Test-Path $iscc) {
-            try {
-              powershell -NoProfile -ExecutionPolicy Bypass -File installer\build_msix.ps1
-              & $iscc installer\nscomp.iss
-              Get-ChildItem dist\NSComp-Setup-*.exe | Copy-Item -Destination release-artifacts\
-            } catch {
-              Write-Warning "Inno Setup / MSIX build skipped: $_"
-            }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler not found at $iscc"
           }
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer\build_msix.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $iscc installer\nscomp.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setups = Get-ChildItem dist\NSComp-Setup-*.exe
+          if (-not $setups) { throw "NSComp-Setup installer was not produced" }
+          $setups | Copy-Item -Destination release-artifacts\
 
           $lines = Get-ChildItem release-artifacts\* -File | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
@@ -98,7 +99,6 @@ jobs:
           else
             gh release create "$TAG" * \
               --repo "$REPO" \
-              --draft \
               --title "NSComp $TAG" \
               --generate-notes
           fi

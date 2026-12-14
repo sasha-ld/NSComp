@@ -780,16 +780,26 @@ fn has_valid_append_journal(archive_path: &Path) -> bool {
 /// 2) при наличии записи восстановления `NSRR` (созданной с `-rr`) исправляет повреждённые сектора
 ///    кодом Рида–Соломона над `GF(2^8)` прямо на месте (в том числе по всем томам) и проверяет итоговый CRC32.
 pub fn repair_nsc_archive(archive_path: &Path) -> Result<crate::ecc::RepairReport, String> {
+    repair_nsc_archive_with_progress(archive_path, |_, _, _, _| {})
+}
+
+pub fn repair_nsc_archive_with_progress<F>(
+    archive_path: &Path,
+    on_progress: F,
+) -> Result<crate::ecc::RepairReport, String>
+where
+    F: Fn(usize, usize, usize, usize),
+{
     if let Some(vols) = detect_split_volumes(archive_path).filter(|v| v.len() > 1) {
         let mut mv = MultiVolumeRw::open(&vols)?;
         let total_len = mv.total_len;
-        let rep = crate::ecc::repair_stream_with_recovery_record(&mut mv, total_len)?;
+        let rep = crate::ecc::repair_stream_with_recovery_record_progress(&mut mv, total_len, on_progress)?;
         mv.sync_all();
         return Ok(rep);
     }
     let had_journal = recover_nsc_journal(archive_path)?;
     let lp = win_long_path(archive_path);
-    match crate::ecc::repair_file_with_recovery_record(&lp) {
+    match crate::ecc::repair_file_with_recovery_record_progress(&lp, on_progress) {
         Ok(mut rep) => {
             rep.had_journal_recovery = had_journal;
             Ok(rep)

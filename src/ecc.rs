@@ -697,13 +697,23 @@ pub fn verify_recovery_record_stream_strict<S: Read + Seek>(
 /// Исправляет повреждённые сектора данных (заголовок NSCA, чанки, TOC), а также повреждённые
 /// копии заголовка/CRC-таблиц/чётности внутри самой `NSRR`.
 pub fn repair_file_with_recovery_record(path: &Path) -> Result<RepairReport, String> {
+    repair_file_with_recovery_record_progress(path, |_, _, _, _| {})
+}
+
+pub fn repair_file_with_recovery_record_progress<F>(
+    path: &Path,
+    on_progress: F,
+) -> Result<RepairReport, String>
+where
+    F: Fn(usize, usize, usize, usize),
+{
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
         .map_err(|e| format!("Не удалось открыть архив для восстановления {}: {}", path.display(), e))?;
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
-    let rep = repair_stream_with_recovery_record(&mut file, file_len)?;
+    let rep = repair_stream_with_recovery_record_progress(&mut file, file_len, on_progress)?;
     let _ = file.sync_all();
     Ok(rep)
 }
@@ -713,6 +723,19 @@ pub fn repair_stream_with_recovery_record<S: Read + Write + Seek>(
     file: &mut S,
     file_len: u64,
 ) -> Result<RepairReport, String> {
+    repair_stream_with_recovery_record_progress(file, file_len, |_, _, _, _| {})
+}
+
+/// Обобщённый ремонт потока с отчётом о прогрессе `(done_groups, total_groups, done_bytes, total_bytes)`.
+pub fn repair_stream_with_recovery_record_progress<S, F>(
+    file: &mut S,
+    file_len: u64,
+    on_progress: F,
+) -> Result<RepairReport, String>
+where
+    S: Read + Write + Seek,
+    F: Fn(usize, usize, usize, usize),
+{
     let hdr = locate_valid_recovery_header(file, file_len)?;
 
     let t = gf_tables();
@@ -741,13 +764,16 @@ pub fn repair_stream_with_recovery_record<S: Read + Write + Seek>(
     };
 
     let groups = group_ranges(num_data, m);
+    let total_groups = groups.len().max(1);
+    let total_bytes_usize = hdr.protected_len.min(usize::MAX as u64) as usize;
     let mut sec_buf = vec![0u8; sector_size];
     let mut damaged_data_sectors = 0usize;
     let mut repaired_data_sectors = 0usize;
     let mut repaired_parity_sectors = 0usize;
     let mut stripe_base = 0usize;
+    let mut done_data_sectors = 0usize;
 
-    for (g_start, g_len, g_stripes) in groups {
+    for (g_idx, (g_start, g_len, g_stripes)) in groups.into_iter().enumerate() {
         // 1. Классифицируем сектора данных группы по их посекторным CRC32
         let mut bad_data_per_stripe: Vec<Vec<usize>> = vec![Vec::new(); g_stripes];
         for local_i in 0..g_len {
@@ -867,6 +893,14 @@ pub fn repair_stream_with_recovery_record<S: Read + Write + Seek>(
             }
         }
         stripe_base += g_stripes;
+        done_data_sectors += g_len;
+        // Фаза проверки/ремонта групп занимает 0..90%, оставшиеся 10% — метаданные NSRR и итоговый CRC32
+        let raw_done = (done_data_sectors as u64)
+            .saturating_mul(sector_size as u64)
+            .min(hdr.protected_len)
+            .min(usize::MAX as u64) as usize;
+        let scaled_done = ((raw_done as u128 * 9) / 10) as usize;
+        on_progress(g_idx + 1, total_groups + 1, scaled_done, total_bytes_usize.max(1));
     }
 
     // 5. Проверяем и восстанавливаем повреждённые копии заголовка и таблиц CRC32 (если пострадала одна из копий)
@@ -927,6 +961,7 @@ pub fn repair_stream_with_recovery_record<S: Read + Write + Seek>(
             hdr.protected_crc, actual_crc
         ));
     }
+    on_progress(total_groups + 1, total_groups + 1, total_bytes_usize, total_bytes_usize.max(1));
 
     Ok(RepairReport {
         had_journal_recovery: false,
